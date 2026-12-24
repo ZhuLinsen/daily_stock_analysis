@@ -12,7 +12,7 @@ from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.config import Config, get_config
-from src.repositories.portfolio_repo import FxQuoteChanged, PortfolioRepository
+from src.repositories.portfolio_repo import FxQuoteChanged, PortfolioRepository, SnapshotBasis, SnapshotChanged
 from src.services.decision_signal_service import DecisionSignalService
 from src.services.decision_signal_summary import summarize_decision_signal
 from src.services.portfolio_service import FxQuality, PortfolioService
@@ -86,18 +86,17 @@ class PortfolioRiskService:
             lookback_days=thresholds["lookback_days"],
         )
         for attempt in range(2):
-            self._ensure_drawdown_snapshot_window(**window, include_realtime=include_realtime)
             try:
+                self._ensure_drawdown_snapshot_window(**window, include_realtime=include_realtime)
                 with self.repo.drawdown_read_session() as session:
                     drawdown = self._build_drawdown(
                         **window, threshold_pct=thresholds["drawdown_alert_pct"], session=session,
                     )
                 break
-            except FxQuoteChanged:
+            except (FxQuoteChanged, SnapshotChanged):
+                # Retry the whole window so both prices and FX inputs are reloaded.
                 if attempt:
                     raise
-                # Refresh changed a previously checked day. Reconcile outside
-                # the read transaction before evaluating the whole window again.
         stop_loss = self._build_stop_loss(snapshot, thresholds)
         decision_signal_risk = self._build_decision_signal_risk(snapshot)
 
@@ -281,6 +280,7 @@ class PortfolioRiskService:
                     account_id=aid,
                     as_of=current_date,
                     snapshot_only=True,
+                    expected_snapshot=SnapshotBasis(row.id, row.payload) if row is not None else SnapshotBasis(),
                     saved_prices=saved_prices,
                     cost_method=cost_method,
                     include_realtime=include_realtime,

@@ -10,9 +10,9 @@ import logging
 import math
 from contextlib import contextmanager
 from datetime import date, datetime
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
-from sqlalchemy import and_, delete, desc, func, or_, select
+from sqlalchemy import and_, delete, desc, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, OperationalError
 
@@ -46,6 +46,17 @@ class PortfolioBusyError(Exception):
 
 class FxQuoteChanged(PortfolioBusyError):
     """A replay raced with a committed FX change and must be retried."""
+
+
+class SnapshotBasis(NamedTuple):
+    """Price-bearing row observed before replay. An empty basis expects no row."""
+
+    row_id: Optional[int] = None
+    payload: Optional[str] = None
+
+
+class SnapshotChanged(PortfolioBusyError):
+    """The snapshot used for a drawdown replay changed before the write."""
 
 
 class PortfolioRepository:
@@ -830,42 +841,49 @@ class PortfolioRepository:
     def save_fx_history(
         self, from_currency: str, to_currency: str, requested: date, quotes: Dict[date, float],
         *, fetch_started_at: Optional[datetime] = None,
-    ) -> None:
-        """Apply one provider batch, including revisions to its earlier daily quotes."""
+    ) -> bool:
+        """Commit the batch and report whether the requested day was actually saved."""
+        saved_requested = False
         with self.db.get_session() as session:
             for day, rate in quotes.items():
-                self._write_fx_rate(
+                saved = self._write_fx_rate(
                     session, from_currency, to_currency, day, rate, "yfinance_dated", False,
                     preserve_valid=day < requested, fetch_started_at=fetch_started_at,
                 )
+                if day == requested:
+                    saved_requested = saved
             session.commit()
+        return saved_requested
 
     @staticmethod
     def _write_fx_rate(
         session: Any, from_currency: str, to_currency: str, rate_date: date, rate: float,
         source: str, is_stale: bool, *, preserve_valid: bool, fetch_started_at: Optional[datetime] = None,
-    ) -> None:
+    ) -> bool:
         # Check the committed row at write time, including a concurrent insert.
         fx = PortfolioFxRate
-        values = dict(rate=rate, source=source, is_stale=is_stale, updated_at=datetime.now())
+        # Order provider observations by request start, independent of completion
+        # order. A same-value confirmation also advances this version.
+        values = dict(rate=rate, source=source, is_stale=is_stale, updated_at=fetch_started_at or datetime.now())
         statement = sqlite_insert(fx).values(
             from_currency=from_currency, to_currency=to_currency, rate_date=rate_date, **values,
         )
         replaceable = or_(fx.is_stale.is_(True), fx.rate <= 0, fx.rate >= math.inf)
         if source == "yfinance_dated":
             # A daily label confirms the date, not that the intraday Close was final.
-            # A delayed backfill must not undo a refresh committed during the fetch.
-            provider_row = fx.source.in_(("yfinance", "yfinance_dated"))
-            if fetch_started_at is not None:
-                provider_row = and_(provider_row, fx.updated_at <= fetch_started_at)
-            replaceable = or_(replaceable, provider_row)
-        changed = or_(fx.rate != rate, fx.is_stale != is_stale, fx.source != source)
+            replaceable = or_(replaceable, fx.source.in_(("yfinance", "yfinance_dated")))
+        # Apply the same ordering to the requested day and every backfill.
+        if fetch_started_at is not None:
+            allowed = fx.updated_at < fetch_started_at
+        else:
+            allowed = or_(fx.rate != rate, fx.is_stale != is_stale, fx.source != source)
+        if preserve_valid:
+            allowed = and_(allowed, replaceable)
         statement = statement.on_conflict_do_update(
             index_elements=[fx.from_currency, fx.to_currency, fx.rate_date],
-            set_=values,
-            where=and_(changed, replaceable) if preserve_valid else changed,
+            set_=values, where=allowed,
         )
-        session.execute(statement)
+        return session.execute(statement).rowcount == 1
 
     @staticmethod
     def _fx_unreliable():
@@ -1135,16 +1153,30 @@ class PortfolioRepository:
         return exc
 
     @staticmethod
-    def _write_daily_snapshot(session, *, account_id: int, snapshot_date: date, cost_method: str, **values) -> None:
-        # Concurrent drawdown backfills can both observe a missing day. Let
-        # SQLite resolve that race in the write, within the caller's transaction.
-        statement = sqlite_insert(PortfolioDailySnapshot).values(
-            account_id=account_id, snapshot_date=snapshot_date, cost_method=cost_method, **values,
-        )
-        session.execute(statement.on_conflict_do_update(
-            index_elements=["account_id", "snapshot_date", "cost_method"],
-            set_={**values, "updated_at": datetime.now()},
-        ))
+    def _write_daily_snapshot(
+        session, *, account_id: int, snapshot_date: date, cost_method: str,
+        expected_snapshot: Optional[SnapshotBasis] = None, **values,
+    ) -> None:
+        snapshot = PortfolioDailySnapshot
+        key = dict(account_id=account_id, snapshot_date=snapshot_date, cost_method=cost_method)
+        changes = {**values, "updated_at": datetime.now()}
+        if expected_snapshot is None:
+            # Normal valuation supplies its own observations.
+            statement = sqlite_insert(snapshot).values(**key, **values)
+            session.execute(statement.on_conflict_do_update(index_elements=list(key), set_=changes))
+            return
+
+        # A risk backfill must still see the row (or absence) it read. Compare
+        # the full payload including prices, not just the FX inputs or clock.
+        row_id, payload = expected_snapshot
+        if row_id is None:
+            statement = sqlite_insert(snapshot).values(**key, **values).on_conflict_do_nothing(
+                index_elements=list(key),
+            )
+        else:
+            statement = update(snapshot).filter_by(**key, id=row_id, payload=payload).values(**changes)
+        if session.execute(statement).rowcount != 1:
+            raise SnapshotChanged("Daily snapshot changed during risk backfill")
 
     def upsert_daily_snapshot(
         self,
@@ -1163,10 +1195,12 @@ class PortfolioRepository:
         fx_stale: bool,
         payload: str,
         fx_quotes: Optional[dict] = None,
+        expected_snapshot: Optional[SnapshotBasis] = None,
     ) -> None:
         with self.db.get_session() as session:
             self._write_daily_snapshot(
-                session, account_id=account_id, snapshot_date=snapshot_date, cost_method=cost_method,
+                session, expected_snapshot=expected_snapshot,
+                account_id=account_id, snapshot_date=snapshot_date, cost_method=cost_method,
                 base_currency=base_currency, total_cash=total_cash, total_market_value=total_market_value,
                 total_equity=total_equity, unrealized_pnl=unrealized_pnl, realized_pnl=realized_pnl,
                 fee_total=fee_total, tax_total=tax_total, fx_stale=fx_stale, payload=payload,

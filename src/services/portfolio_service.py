@@ -24,6 +24,7 @@ from src.repositories.portfolio_repo import (
     FxQuoteChanged,
     PortfolioBusyError as RepoPortfolioBusyError,
     PortfolioRepository,
+    SnapshotBasis,
 )
 
 logger = logging.getLogger(__name__)
@@ -714,6 +715,7 @@ class PortfolioService:
         include_realtime: bool = True,
         read_only: bool = False,
         snapshot_only: bool = False,
+        expected_snapshot: Optional[SnapshotBasis] = None,
         saved_prices: Optional[dict] = None,
     ) -> Dict[str, Any]:
         """Replay holdings. Historical risk backfills must leave current positions and lots intact."""
@@ -771,7 +773,7 @@ class PortfolioService:
                         payload=json.dumps(account_snapshot["payload"], ensure_ascii=False),
                     )
                     if snapshot_only:
-                        self.repo.upsert_daily_snapshot(**daily_snapshot)
+                        self.repo.upsert_daily_snapshot(**daily_snapshot, expected_snapshot=expected_snapshot)
                     else:
                         self.repo.replace_positions_lots_and_snapshot(
                             **daily_snapshot,
@@ -1988,10 +1990,10 @@ class PortfolioService:
                     from_currency=from_currency, to_currency=to_currency, as_of_date=as_of_date,
                 )
                 if quotes:
-                    self.repo.save_fx_history(
+                    saved_requested = self.repo.save_fx_history(
                         from_currency, to_currency, as_of_date, quotes, fetch_started_at=fetch_started_at,
                     )
-                    summary["updated_count" if as_of_date in quotes else "stale_count"] += 1
+                    summary["updated_count" if saved_requested else "stale_count"] += 1
                     continue
             except Exception as exc:
                 logger.warning(

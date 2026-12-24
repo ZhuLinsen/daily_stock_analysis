@@ -922,6 +922,99 @@ class PortfolioPr2TestCase(unittest.TestCase):
         drawdown = self.risk_service.get_risk_report(account_id=aid, as_of=monday)["drawdown"]
         self.assertEqual((weekend["total_equity"], drawdown["max_drawdown_pct"], drawdown["alert"]), (750, 0, False))
 
+    def test_fx_delayed_refresh_cannot_undo_same_value_confirmation(self) -> None:
+        aid = self._fx_cash_account("CNY")
+        self._refresh_usd(aid, 2, 2, 7.5)
+        self._usd_quote(5, 7.5)
+        self._check_delayed_fx_refresh(aid, slow_day=4, confirmation_days=[2])
+
+    def test_fx_delayed_refresh_for_requested_day_cannot_undo_monday_batch(self) -> None:
+        aid = self._fx_cash_account("CNY")
+        self._refresh_usd(aid, 2, 2, 9)
+        self._check_delayed_fx_refresh(aid, slow_day=2, confirmation_days=[2, 5])
+
+    def _check_delayed_fx_refresh(self, aid, slow_day, confirmation_days):
+        friday, sunday, monday = date(2026, 1, 2), date(2026, 1, 4), date(2026, 1, 5)
+        confirmations = []
+
+        def delayed_history(**kwargs):
+            with patch("src.services.portfolio_service.yf") as other:
+                dates = [date(2026, 1, day) for day in confirmation_days]
+                other.Ticker.return_value.history.return_value = pd.DataFrame({"Close": 7.5}, index=dates)
+                confirmations.append(self.service.refresh_fx_rates(account_id=aid, as_of=dates[-1]))
+            return pd.DataFrame({"Close": [9.0]}, index=[friday])
+
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.side_effect = delayed_history
+            result = self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, slow_day))
+        self.assertEqual(confirmations[0]["updated_count"], 1)
+        weekend = self.service.get_portfolio_snapshot(account_id=aid, as_of=sunday)
+        drawdown = self.risk_service.get_risk_report(account_id=aid, as_of=monday)["drawdown"]
+        self.assertEqual((weekend["total_equity"], drawdown["max_drawdown_pct"], drawdown["alert"]), (750, 0, False))
+        self.assertEqual((result["updated_count"], result["stale_count"], result["error_count"]), (0, 1, 0))
+
+    def test_fx_later_request_can_correct_an_earlier_response_that_finished_first(self) -> None:
+        from datetime import datetime, timedelta
+
+        aid = self._fx_cash_account("CNY")
+        friday = date(2026, 1, 2)
+        earlier_start = datetime.now() - timedelta(seconds=1)
+
+        def history_after_first_response(**kwargs):
+            self.service.repo.save_fx_history(
+                "USD", "CNY", friday, {friday: 9}, fetch_started_at=earlier_start,
+            )
+            return pd.DataFrame({"Close": [7.5]}, index=[friday])
+
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.side_effect = history_after_first_response
+            self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, 4))
+        self.assertEqual(self.service.get_portfolio_snapshot(account_id=aid, as_of=friday)["total_equity"], 750)
+
+    def test_fx_risk_backfill_preserves_concurrent_price_correction(self) -> None:
+        from sqlalchemy import event
+
+        friday, sunday = date(2026, 1, 2), date(2026, 1, 4)
+        aid = self.service.create_account(name="Race", broker="Demo", market="us", base_currency="CNY")["id"]
+        self.service.record_cash_ledger(
+            account_id=aid, event_date=friday, direction="in", amount=1000, currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid, symbol="AAPL", trade_date=friday, side="buy",
+            quantity=1, price=100, market="us", currency="USD",
+        )
+        self._save_close("AAPL", friday, 150)
+        self._usd_quote(2, 7)
+        old = self.service.get_portfolio_snapshot(account_id=aid, as_of=friday, include_realtime=False)
+        self.assertEqual(old["total_equity"], 1350)
+        self._save_close("AAPL", friday, 100)
+        self._usd_quote(2, 7.5)
+        with self.db.get_session() as session:
+            engine = session.get_bind()
+        corrected = []
+
+        def save_corrected_snapshot(conn, cursor, statement, parameters, context, executemany):
+            if (not corrected and (context.isinsert or context.isupdate)
+                    and "portfolio_daily_snapshots" in statement and friday.isoformat() in parameters):
+                corrected.append(None)
+                corrected[0] = self.service.get_portfolio_snapshot(
+                    account_id=aid, as_of=friday, include_realtime=False,
+                )["total_equity"]
+
+        event.listen(engine, "before_cursor_execute", save_corrected_snapshot)
+        try:
+            report = self.risk_service.get_risk_report(account_id=aid, as_of=sunday, include_realtime=False)
+        finally:
+            event.remove(engine, "before_cursor_execute", save_corrected_snapshot)
+        self.assertEqual(corrected, [1000])
+        rows = self.service.repo.list_daily_snapshots_for_risk(account_id=aid, as_of=friday, cost_method="fifo")
+        again = self.risk_service.get_risk_report(as_of=sunday, include_realtime=False)
+        self.assertEqual(
+            (rows[0].total_equity, report["drawdown"]["max_drawdown_pct"], report["drawdown"]["alert"],
+             again["drawdown"]["max_drawdown_pct"], again["drawdown"]["alert"]),
+            (1000, 0, False, 0, False),
+        )
+
     def test_fx_delayed_backfill_preserves_newer_provider_write(self) -> None:
         aid = self._fx_cash_account("CNY")
         friday = date(2026, 1, 2)
