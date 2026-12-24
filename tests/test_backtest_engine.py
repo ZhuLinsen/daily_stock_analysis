@@ -578,6 +578,121 @@ class BacktestEngineTestCase(unittest.TestCase):
                     expected_direction,
                 )
 
+    def _assert_korean_advice_cases(self, cases):
+        for advice, expected_position, expected_direction in cases:
+            with self.subTest(advice=advice):
+                self.assertEqual(
+                    BacktestEngine.infer_position_recommendation(advice),
+                    expected_position,
+                )
+                self.assertEqual(
+                    BacktestEngine.infer_direction_expected(advice),
+                    expected_direction,
+                )
+
+    def test_korean_avoidance_negation(self):
+        cases = (
+            ("추격 매수는 피하고 관망", "cash", "flat"),
+            ("추격 매수는 피하세요", "cash", "flat"),
+            ("추격 매수는 피하고 보유", "long", "not_down"),
+            ("분할 매수를 피하고 관망", "cash", "flat"),
+            ("매수는 피해야 한다", "cash", "flat"),
+            ("추격 매수는 피해주세요", "cash", "flat"),
+            ("추격 매수는 피해 주세요", "cash", "flat"),
+            ("추격 매수는 피해", "cash", "flat"),
+        )
+        self._assert_korean_advice_cases(cases)
+
+    def test_korean_fund_flow_terms_are_not_action_signals(self):
+        cases = (
+            ("순매수", "cash", "flat"),
+            ("순매도", "cash", "flat"),
+            ("외국인 순매수 증가, 관망", "cash", "flat"),
+            ("외국인 순매도 감소, 매수 고려", "long", "up"),
+            ("기관 순매수 감소, 매도 고려", "cash", "down"),
+        )
+        self._assert_korean_advice_cases(cases)
+
+    def test_korean_slash_action_group_negation(self):
+        cases = (
+            ("비중축소/매도", "cash", "down"),
+            ("비중축소/매도 추천", "cash", "down"),
+            ("비중축소/매도 금지", "cash", "flat"),
+            ("비중축소/매도 금지, 보유 유지", "long", "not_down"),
+            ("비중축소 / 매도 금지, 보유 유지", "long", "not_down"),
+            ("비중축소/매도 하지 마세요, 보유 유지", "long", "not_down"),
+            ("비중축소/분할 매도 금지, 보유 유지", "long", "not_down"),
+            ("비중축소/분할매도 금지, 보유 유지", "long", "not_down"),
+            ("비중축소/전량 매도 금지, 보유 유지", "long", "not_down"),
+            ("비중축소/손절 매도 금지, 보유 유지", "long", "not_down"),
+            ("비중축소/일부 매도 금지, 보유 유지", "long", "not_down"),
+            ("비중축소/절반 매도 금지, 보유 유지", "long", "not_down"),
+            ("매수 / 매도 금지, 보유 유지", "long", "not_down"),
+            ("매수/추가 매수", "long", "up"),
+            ("매수/추가 매수 금지", "cash", "flat"),
+            ("매수/추가매수 금지", "cash", "flat"),
+            ("보유/관망", "long", "not_down"),
+            ("매수/매도 금지", "cash", "flat"),
+        )
+        self._assert_korean_advice_cases(cases)
+
+    def test_korean_conditional_clause_does_not_override_stance(self):
+        cases = (
+            ("보유 유지, 이탈 시 매도", "long", "not_down"),
+            ("보유 유지, 이탈 시, 매도", "long", "not_down"),
+            ("보유 이탈 시 매도", "long", "not_down"),
+            ("보유 유지, 이탈 시 분할 매도", "long", "not_down"),
+            ("보유 유지, 이탈할 때 매도", "long", "not_down"),
+            ("보유 유지, 이탈할 경우 매도", "long", "not_down"),
+            ("보유 유지, 이탈하면 매도", "long", "not_down"),
+            ("보유 유지, 이탈 시엔 매도", "long", "not_down"),
+            ("보유 유지, 이탈할 때엔 매도", "long", "not_down"),
+            ("보유 유지, 이탈 시에만 매도", "long", "not_down"),
+            ("보유 유지, 이탈 시 전량 매도", "long", "not_down"),
+            ("보유 유지, 이탈 시 손절 매도", "long", "not_down"),
+            ("보유 유지, 이탈 시 무조건 매도", "long", "not_down"),
+            ("보유 유지, 이탈 시 즉시 매도", "long", "not_down"),
+            ("보유 유지, 이탈 시 일부 매도", "long", "not_down"),
+            ("보유 유지, 이탈 시 절반 매도", "long", "not_down"),
+            ("보유 유지, 오르면 매도", "long", "not_down"),
+            ("보유 유지, 깨면 매도", "long", "not_down"),
+            ("보유 유지, 지지선 깨면 매도", "long", "not_down"),
+            ("보유 유지, 반등이 나면 매도", "long", "not_down"),
+            ("보유 유지, 오면 매도", "long", "not_down"),
+            ("보유 유지, 이탈한다면 매도", "long", "not_down"),
+            ("보유 유지, 이탈할 거면 매도", "long", "not_down"),
+            ("보유 유지, 이탈시 매도", "long", "not_down"),
+            ("보유 유지, 이탈 시에는 매도", "long", "not_down"),
+            ("이탈 시 매도", "cash", "flat"),
+            ("이탈 시, 매도", "cash", "flat"),
+            ("관망, 돌파 시 매수", "cash", "flat"),
+            ("돌파 시 매수", "cash", "flat"),
+            ("단기 조정 시 매수하고 장기 보유", "long", "not_down"),
+            ("이탈 시 매도하고 현 수준 매수", "long", "up"),
+            ("위험 시 매도하지 말고 매수", "long", "up"),
+        )
+        self._assert_korean_advice_cases(cases)
+
+    def test_korean_lexical_si_myeon_words_are_not_conditional(self):
+        cases = (
+            ("즉시 매수", "long", "up"),
+            ("즉시 매도", "cash", "down"),
+            ("즉시 비중축소", "cash", "down"),
+            ("수시 매수", "long", "up"),
+            ("일시 매수", "long", "up"),
+            ("동시 매수", "long", "up"),
+            ("즉시 분할 매수", "long", "up"),
+            ("반면 매수", "long", "up"),
+            ("반드시 매수", "long", "up"),
+            ("화면 매수", "long", "up"),
+            ("당시 매수", "long", "up"),
+            ("무시 매수", "long", "up"),
+            ("공시 매수", "long", "up"),
+            ("평상시 매수", "long", "up"),
+            ("평상시 보유", "long", "not_down"),
+        )
+        self._assert_korean_advice_cases(cases)
+
     def test_wait_then_buy_classified_as_cash(self):
         # "wait" matches first in priority order → cash
         pos = BacktestEngine.infer_position_recommendation("wait for a dip then buy")
