@@ -101,6 +101,16 @@ class PortfolioOversellError(ValueError):
 class _AvgState:
     quantity: Fraction = Fraction(0)
     total_cost: Fraction = Fraction(0)
+    legacy_quantity: float = 0.0
+
+    def buy(self, quantity: float, cost: Fraction = Fraction(0)) -> None:
+        self.quantity += Fraction(str(quantity))
+        self.legacy_quantity += quantity
+        self.total_cost += cost
+
+    def split(self, ratio: float) -> None:
+        self.quantity *= Fraction(str(ratio))
+        self.legacy_quantity *= ratio
 
 
 @dataclass(frozen=True)
@@ -1080,10 +1090,8 @@ class PortfolioService:
                     raise ValueError(f"Invalid split_ratio for {key[0]}")
                 if abs(split_ratio - 1.0) <= EPS:
                     continue
-                ratio = Fraction(str(split_ratio))
-                for lot in fifo_lots:
-                    lot["remaining_quantity"] *= ratio
-                avg_state.quantity *= ratio
+                self._split_fifo_lots(fifo_lots, split_ratio)
+                avg_state.split(split_ratio)
                 continue
 
             qty = float(event.quantity or 0.0)
@@ -1091,9 +1099,10 @@ class PortfolioService:
                 raise ValueError(f"Invalid trade quantity for {key[0]}")
             side = (event.side or "").strip().lower()
             if side == "buy":
-                bought = Fraction(str(qty))
-                fifo_lots.append({"remaining_quantity": bought, "unit_cost": Fraction(0)})
-                avg_state.quantity += bought
+                fifo_lots.append({
+                    "remaining_quantity": Fraction(str(qty)), "legacy_quantity": qty, "unit_cost": Fraction(0),
+                })
+                avg_state.buy(qty)
                 continue
             if side != "sell":
                 raise ValueError(f"Unsupported trade side: {event.side}")
@@ -1178,14 +1187,13 @@ class PortfolioService:
                                 "currency": key[2],
                                 "open_date": event_date,
                                 "remaining_quantity": bought,
+                                "legacy_quantity": qty,
                                 "unit_cost": unit_cost,
                                 "source_trade_id": event.id,
                             }
                         )
                     else:
-                        state = avg_state[key]
-                        state.quantity += bought
-                        state.total_cost += purchase_cost
+                        avg_state[key].buy(qty, purchase_cost)
                 elif side == "sell":
                     cash_balances[key[2]] += (gross - fee - tax)
                     proceeds_net = gross - fee - tax
@@ -1257,13 +1265,10 @@ class PortfolioService:
                         raise ValueError(f"Invalid split_ratio for {event.symbol}")
                     if abs(split_ratio - 1.0) <= EPS:
                         continue
-                    ratio = Fraction(str(split_ratio))
                     if cost_method == "fifo":
-                        for lot in fifo_lots[key]:
-                            lot["remaining_quantity"] *= ratio
-                            lot["unit_cost"] /= ratio
+                        self._split_fifo_lots(fifo_lots[key], split_ratio)
                     else:
-                        avg_state[key].quantity *= ratio
+                        avg_state[key].split(split_ratio)
                 else:
                     raise ValueError(f"Unsupported corporate action type: {event.action_type}")
 
@@ -1396,7 +1401,7 @@ class PortfolioService:
                 qty = float(quantity)
                 total_cost = float(cost)
                 avg_cost = cost / quantity
-                lot_rows.extend(active_lots)
+                lot_rows.extend({k: v for k, v in lot.items() if k != "legacy_quantity"} for lot in active_lots)
             else:
                 state = avg_state[key]
                 qty = float(state.quantity)
@@ -1713,13 +1718,19 @@ class PortfolioService:
         return values
 
     @staticmethod
-    def _remaining_after_sale(held: Fraction, sold: Fraction) -> Fraction:
-        """Preserve the legacy pruning decision without carrying float error into a split."""
-        balance = held - sold
+    def _split_fifo_lots(lots: List[Dict[str, Any]], split_ratio: float) -> None:
+        ratio = Fraction(str(split_ratio))
+        for lot in lots:
+            lot["remaining_quantity"] *= ratio
+            lot["legacy_quantity"] *= split_ratio
+            lot["unit_cost"] /= ratio
+
+    @staticmethod
+    def _remaining_after_sale(balance: Fraction, legacy_balance: float) -> Fraction:
+        # Only a tie depends on the old ledger. Reconstructing the float from
+        # the exact balance would lose rounding from earlier buys, splits and sales.
         if balance == _QUANTITY_EPS:
-            # Legacy ledgers can fall on either side of EPS at the exact decimal
-            # boundary. Use the old subtraction only to break this tie.
-            return balance if float(held) - float(sold) > EPS else Fraction(0)
+            return balance if legacy_balance > EPS else Fraction(0)
         return balance if balance > _QUANTITY_EPS else Fraction(0)
 
     @staticmethod
@@ -1732,6 +1743,7 @@ class PortfolioService:
         # Keep fractional lot balances exact for subsequent weighted-cost calculations.
         requested = Fraction(str(quantity))
         remaining = requested
+        legacy_remaining = quantity
         cost_basis = Fraction(0)
         while remaining > 0:
             if not lots:
@@ -1746,7 +1758,13 @@ class PortfolioService:
             head = lots[0]
             take = min(remaining, head["remaining_quantity"])
             cost_basis += take * head["unit_cost"]
-            head["remaining_quantity"] = PortfolioService._remaining_after_sale(head["remaining_quantity"], take)
+            if legacy_remaining > EPS:
+                legacy_take = min(legacy_remaining, head["legacy_quantity"])
+                head["legacy_quantity"] -= legacy_take
+                legacy_remaining -= legacy_take
+            head["remaining_quantity"] = PortfolioService._remaining_after_sale(
+                head["remaining_quantity"] - take, head["legacy_quantity"],
+            )
             remaining -= take
             if not head["remaining_quantity"]:
                 lots.pop(0)
@@ -1769,7 +1787,10 @@ class PortfolioService:
             )
         sold = min(requested, state.quantity)
         cost_basis = state.total_cost * sold / state.quantity
-        state.quantity = PortfolioService._remaining_after_sale(state.quantity, sold)
+        state.legacy_quantity -= quantity
+        state.quantity = PortfolioService._remaining_after_sale(state.quantity - sold, state.legacy_quantity)
+        if not state.quantity:
+            state.legacy_quantity = 0.0
         state.total_cost = state.total_cost - cost_basis if state.quantity else Fraction(0)
         return float(cost_basis)
 

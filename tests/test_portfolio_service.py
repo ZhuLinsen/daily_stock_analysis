@@ -596,6 +596,44 @@ class PortfolioServiceTestCase(unittest.TestCase):
             snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 4), cost_method=method)
             self.assertEqual(snapshot["accounts"][0]["positions"], [])
 
+    def test_split_first_boundary_allows_only_the_remaining_sale(self) -> None:
+        aid = self.service.create_account(name="Split", broker="Demo", market="cn", base_currency="CNY")["id"]
+        key = dict(account_id=aid, symbol="600519", market="cn", currency="CNY")
+        self.service.record_trade(**key, trade_date=date(2026, 1, 2), side="buy", quantity=0.1, price=100)
+        self.service.record_corporate_action(
+            **key, effective_date=date(2026, 1, 3), action_type="split_adjustment", split_ratio=3,
+        )
+        self.service.record_trade(**key, trade_date=date(2026, 1, 4), side="sell", quantity=0.29999999, price=30)
+        self.service.record_corporate_action(
+            **key, effective_date=date(2026, 1, 5), action_type="split_adjustment", split_ratio=10,
+        )
+        day = date(2026, 1, 6)
+        with self.assertRaises(PortfolioOversellError):
+            self.service.record_trade(**key, trade_date=day, side="sell", quantity=1.2e-7, price=3)
+        self.service.record_trade(**key, trade_date=day, side="sell", quantity=1e-7, price=3)
+        for method in ("fifo", "avg"):
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=day, cost_method=method)
+            self.assertEqual(snapshot["accounts"][0]["positions"], [])
+
+    def test_fractional_boundary_preserves_prior_buys_and_sales(self) -> None:
+        # Both histories produced 0.30000000000000004 in the old average-cost ledger.
+        for first, side, second in [(0.1, "buy", 0.2), (0.4, "sell", 0.1)]:
+            aid = self.service.create_account(name=side, broker="Demo", market="cn", base_currency="CNY")["id"]
+            key = dict(account_id=aid, symbol="600519", market="cn", currency="CNY")
+            for day, action, qty in [(2, "buy", first), (3, side, second), (4, "sell", 0.29999999)]:
+                self.service.record_trade(**key, trade_date=date(2026, 1, day), side=action, quantity=qty, price=10)
+            day_after_split = date(2026, 1, 5)
+            self.service.record_corporate_action(
+                **key, effective_date=day_after_split, action_type="split_adjustment", split_ratio=10,
+            )
+            for method in ("fifo", "avg"):
+                with self.subTest(side=side, method=method):
+                    snapshot = self.service.get_portfolio_snapshot(
+                        account_id=aid, as_of=day_after_split, cost_method=method,
+                    )
+                    positions = snapshot["accounts"][0]["positions"]
+                    self.assertEqual([pos["quantity"] for pos in positions], [1e-7])
+
     def test_split_remainder_matches_legacy_pruning_without_rounding_kept_shares(self) -> None:
         # At exactly 1e-8 the old ledger kept 1 - 0.99999999 but pruned 2 - 1.99999999.
         for bought, sold, expected in [

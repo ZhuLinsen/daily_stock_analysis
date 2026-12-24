@@ -547,6 +547,33 @@ class PortfolioApiTestCase(unittest.TestCase):
         service.repo.add_trade(
             **key, trade_date=day, trade_uid=None, side="sell", quantity=2.00000002, price=5, fee=0, tax=0,
         )
+        self._assert_closed_ledger(aid)
+
+    def test_split_first_legacy_ledger_replays_through_api_and_alert(self) -> None:
+        service = PortfolioService()
+        aid = service.create_account(name="Split", broker="Demo", market="cn", base_currency="CNY")["id"]
+        key = {"account_id": aid, "market": "cn", "currency": "CNY", "symbol": "600519"}
+        day = date.today()
+        service.record_trade(**key, trade_date=day - timedelta(days=4), side="buy", quantity=0.1, price=100)
+        service.record_corporate_action(
+            **key, effective_date=day - timedelta(days=3), action_type="split_adjustment", split_ratio=3,
+        )
+        service.record_trade(**key, trade_date=day - timedelta(days=2), side="sell", quantity=0.29999999, price=30)
+        service.record_corporate_action(
+            **key, effective_date=day - timedelta(days=1), action_type="split_adjustment", split_ratio=10,
+        )
+        # The old ledger already accepted the closing trade.
+        service.repo.add_trade(
+            **key, trade_date=day, trade_uid=None, side="sell", quantity=1e-7, price=3, fee=0, tax=0,
+        )
+        self._assert_closed_ledger(aid)
+        alert = evaluate_portfolio_risk_alert(PortfolioRiskAlert(
+            target_scope="portfolio_account", target=str(aid),
+            alert_type="portfolio_stop_loss", parameters={"mode": "breach"},
+        ))
+        self.assertFalse(alert["triggered"])
+
+    def _assert_closed_ledger(self, aid: int) -> None:
         for method in ("fifo", "avg"):
             for endpoint in ("snapshot", "risk"):
                 with self.subTest(method=method, endpoint=endpoint):
