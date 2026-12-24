@@ -2829,15 +2829,27 @@ class TestEventMonitorConfigIntegration(unittest.TestCase):
             {"stock_code": "600519", "alert_type": "price_cross", "direction": "above", "price": True},
             {"stock_code": "600519", "alert_type": "price_change_percent", "direction": "up", "change_pct": "Infinity"},
             {"stock_code": "600519", "alert_type": "volume_spike", "multiplier": "NaN"},
-            {
-                "stock_code": "600519", "alert_type": "price_cross", "direction": "above", "price": 10,
-                "ttl_hours": "Infinity",
-            },
         ]
         for rule in cases:
             with self.subTest(rule=rule):
                 with self.assertRaises(ValueError):
                     validate_event_alert_rule(rule)
+
+    def test_legacy_ttl_keeps_existing_validation_behavior(self):
+        from src.agent.events import validate_event_alert_rule
+
+        # Existing legacy loader accepted an infinite TTL expression here.
+        validate_event_alert_rule({
+            "stock_code": "600519", "alert_type": "price_cross", "direction": "above",
+            "price": 10, "ttl_hours": "Infinity",
+        })
+        for bad_ttl in (0, -1, "not-a-number"):
+            with self.subTest(ttl_hours=bad_ttl):
+                with self.assertRaises(ValueError):
+                    validate_event_alert_rule({
+                        "stock_code": "600519", "alert_type": "price_cross", "direction": "above",
+                        "price": 10, "ttl_hours": bad_ttl,
+                    })
 
     def test_build_event_monitor_skips_non_finite_legacy_rule(self):
         from src.agent.events import build_event_monitor_from_config

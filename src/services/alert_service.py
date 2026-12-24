@@ -128,6 +128,11 @@ class AlertService:
         if not payload:
             raise AlertServiceError("No fields provided for update")
         self._validate_rule_update_payload(payload)
+        if set(payload) == {"enabled"} and payload.get("enabled") is False:
+            updated = self.repo.update_rule(rule_id, {"enabled": False})
+            if updated is None:
+                raise AlertNotFoundError(f"Alert rule not found: {rule_id}")
+            return self._serialize_rule(updated)
 
         merged = self._serialize_rule_base(row)
         merged.update(payload)

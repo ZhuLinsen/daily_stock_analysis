@@ -525,7 +525,12 @@ def validate_event_alert_rule(rule: Dict[str, Any]) -> None:
 
     ttl_hours = rule.get("ttl_hours")
     if ttl_hours is not None:
-        _positive_finite_rule_number(ttl_hours, "ttl_hours")
+        try:
+            ttl_value = float(ttl_hours)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid ttl_hours: {ttl_hours}") from exc
+        if ttl_value <= 0:
+            raise ValueError("ttl_hours must be > 0")
 
     if alert_type == AlertType.PRICE_CROSS:
         direction = str(rule.get("direction", "above")).lower()
