@@ -829,20 +829,21 @@ class PortfolioRepository:
 
     def save_fx_history(
         self, from_currency: str, to_currency: str, requested: date, quotes: Dict[date, float],
+        *, fetch_started_at: Optional[datetime] = None,
     ) -> None:
-        """Commit a provider response as one unit without overwriting valid historical rates."""
+        """Apply one provider batch, including revisions to its earlier daily quotes."""
         with self.db.get_session() as session:
             for day, rate in quotes.items():
                 self._write_fx_rate(
                     session, from_currency, to_currency, day, rate, "yfinance_dated", False,
-                    preserve_valid=day < requested,
+                    preserve_valid=day < requested, fetch_started_at=fetch_started_at,
                 )
             session.commit()
 
     @staticmethod
     def _write_fx_rate(
         session: Any, from_currency: str, to_currency: str, rate_date: date, rate: float,
-        source: str, is_stale: bool, *, preserve_valid: bool,
+        source: str, is_stale: bool, *, preserve_valid: bool, fetch_started_at: Optional[datetime] = None,
     ) -> None:
         # Check the committed row at write time, including a concurrent insert.
         fx = PortfolioFxRate
@@ -850,10 +851,14 @@ class PortfolioRepository:
         statement = sqlite_insert(fx).values(
             from_currency=from_currency, to_currency=to_currency, rate_date=rate_date, **values,
         )
-        # Old yfinance rows stored the request date, not a verified quote date.
         replaceable = or_(fx.is_stale.is_(True), fx.rate <= 0, fx.rate >= math.inf)
         if source == "yfinance_dated":
-            replaceable = or_(replaceable, fx.source == "yfinance")
+            # A daily label confirms the date, not that the intraday Close was final.
+            # A delayed backfill must not undo a refresh committed during the fetch.
+            provider_row = fx.source.in_(("yfinance", "yfinance_dated"))
+            if fetch_started_at is not None:
+                provider_row = and_(provider_row, fx.updated_at <= fetch_started_at)
+            replaceable = or_(replaceable, provider_row)
         changed = or_(fx.rate != rate, fx.is_stale != is_stale, fx.source != source)
         statement = statement.on_conflict_do_update(
             index_elements=[fx.from_currency, fx.to_currency, fx.rate_date],

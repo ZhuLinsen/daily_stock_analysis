@@ -1983,11 +1983,14 @@ class PortfolioService:
         }
         for from_currency, to_currency in refresh_pairs:
             try:
+                fetch_started_at = datetime.now()
                 quotes = self._fetch_fx_history_from_yfinance(
                     from_currency=from_currency, to_currency=to_currency, as_of_date=as_of_date,
                 )
                 if quotes:
-                    self.repo.save_fx_history(from_currency, to_currency, as_of_date, quotes)
+                    self.repo.save_fx_history(
+                        from_currency, to_currency, as_of_date, quotes, fetch_started_at=fetch_started_at,
+                    )
                     summary["updated_count" if as_of_date in quotes else "stale_count"] += 1
                     continue
             except Exception as exc:

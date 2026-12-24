@@ -881,6 +881,62 @@ class PortfolioPr2TestCase(unittest.TestCase):
             saved = session.query(PortfolioDailySnapshot).filter_by(account_id=aid, snapshot_date=friday).one()
             self.assertEqual(saved.total_equity, 1400)
 
+    def test_fx_later_refresh_corrects_intraday_quote_and_saved_drawdown(self) -> None:
+        from src.services.portfolio_alerts import PortfolioRiskAlert, _evaluate_drawdown
+
+        aid = self._fx_cash_account("CNY")
+        friday, sunday, monday = date(2026, 1, 2), date(2026, 1, 4), date(2026, 1, 5)
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account", target=str(aid), alert_type="portfolio_drawdown", parameters={},
+        )
+        self._refresh_usd(aid, 2, 2, 9)
+        self.assertEqual(self.service.get_portfolio_snapshot(account_id=aid, as_of=friday)["total_equity"], 900)
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=sunday)
+        self._refresh_usd(aid, 4, 2, 7.5)
+        with self.subTest(refresh="Sunday"):
+            weekend = self.service.get_portfolio_snapshot(account_id=aid, as_of=sunday)
+            self.assertEqual((weekend["total_equity"], weekend["fx_stale"]), (750, True))
+
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.return_value = pd.DataFrame(
+                {"Close": [7.5, 7.5]}, index=[friday, monday],
+            )
+            result = self.service.refresh_fx_rates(account_id=aid, as_of=monday)
+        self.assertEqual((result["updated_count"], result["stale_count"], result["error_count"]), (1, 0, 0))
+        report = self.risk_service.get_risk_report(account_id=aid, as_of=monday)
+        alert = _evaluate_drawdown(rule, report)
+        self.assertEqual((report["drawdown"]["max_drawdown_pct"], alert["triggered"]), (0, False))
+        rows = self.service.repo.list_daily_snapshots_for_risk(account_id=aid, as_of=monday, cost_method="fifo")
+        self.assertEqual([row.total_equity for row in rows], [750] * 4)
+
+    def test_fx_monday_batch_revises_friday_without_weekend_refresh(self) -> None:
+        aid = self._fx_cash_account("USD")
+        friday, monday = date(2026, 1, 2), date(2026, 1, 5)
+        self._refresh_usd(aid, 2, 2, 9)
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.return_value = pd.DataFrame(
+                {"Close": [7.5, 7.5]}, index=[monday, friday],
+            )
+            self.service.refresh_fx_rates(account_id=aid, as_of=monday)
+        weekend = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 4))
+        drawdown = self.risk_service.get_risk_report(account_id=aid, as_of=monday)["drawdown"]
+        self.assertEqual((weekend["total_equity"], drawdown["max_drawdown_pct"], drawdown["alert"]), (750, 0, False))
+
+    def test_fx_delayed_backfill_preserves_newer_provider_write(self) -> None:
+        aid = self._fx_cash_account("CNY")
+        friday = date(2026, 1, 2)
+        self._refresh_usd(aid, 2, 2, 9)
+
+        def delayed_history(**kwargs):
+            self._refresh_usd(aid, 2, 2, 7.5)
+            return pd.DataFrame({"Close": [8]}, index=[friday])
+
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.side_effect = delayed_history
+            self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, 4))
+            provider.Ticker.return_value.history.assert_called_once()
+        self.assertEqual(self.service.get_portfolio_snapshot(account_id=aid, as_of=friday)["total_equity"], 750)
+
     def test_fx_first_monday_refresh_retains_friday_from_same_batch(self) -> None:
         aid = self._fx_cash_account("CNY")
         friday, saturday, monday = date(2026, 1, 2), date(2026, 1, 3), date(2026, 1, 5)
