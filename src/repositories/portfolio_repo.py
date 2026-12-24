@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from datetime import date, datetime
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
-from sqlalchemy import and_, delete, desc, func, or_, select, update
+from sqlalchemy import and_, case, delete, desc, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, OperationalError
 
@@ -852,6 +852,20 @@ class PortfolioRepository:
                 )
                 if day == requested:
                     saved_requested = saved
+
+            # Legacy online rows used the request date. Only reconsider the
+            # exact day requested when this response contains an earlier quote.
+            # A gap elsewhere in the batch says nothing about that day's rate.
+            if quotes and max(quotes) < requested and requested.weekday() < 5:
+                fx = PortfolioFxRate
+                started = fetch_started_at or datetime.now()
+                session.execute(
+                    update(fx).where(
+                        fx.from_currency == from_currency, fx.to_currency == to_currency,
+                        fx.rate_date == requested, fx.source == "yfinance",
+                        fx.is_stale.is_(False), fx.updated_at < started,
+                    ).values(is_stale=True, updated_at=started)
+                )
             session.commit()
         return saved_requested
 
@@ -887,9 +901,8 @@ class PortfolioRepository:
 
     @staticmethod
     def _fx_unreliable():
-        # Legacy online rows used the request date. Weekend labels cannot
-        # establish a fresh quote. Missing provider rows prove nothing about
-        # weekdays, so never rewrite a range of cached rates on refresh.
+        # Weekend labels on legacy online rows cannot establish a fresh quote,
+        # even before the user explicitly refreshes that date.
         fx = PortfolioFxRate
         return or_(
             fx.is_stale.is_(True),
@@ -914,10 +927,15 @@ class PortfolioRepository:
         direct = and_(fx.from_currency == from_currency, fx.to_currency == to_currency)
         inverse = and_(fx.from_currency == to_currency, fx.to_currency == from_currency)
         unreliable = self._fx_unreliable()
+        # Among same-day online quotes prefer a dated observation, then the
+        # newest confirmation, regardless of direction. Keep manual rates
+        # ahead of online data and use direct conversion to break ties.
+        online = fx.source.in_(("yfinance", "yfinance_dated"))
+        confirmed_at = case((fx.source == "yfinance_dated", fx.updated_at))
         row = session.execute(
             select(fx.rate, unreliable.label("is_stale"), fx.from_currency, fx.rate_date)
             .where(or_(direct, inverse), fx.rate_date <= as_of, fx.rate > 0, fx.rate < math.inf)
-            .order_by(unreliable.asc(), fx.rate_date.desc(), direct.desc())
+            .order_by(unreliable.asc(), fx.rate_date.desc(), online.asc(), confirmed_at.desc(), direct.desc())
             .limit(1)
         ).first()
         if row is None:

@@ -150,6 +150,18 @@ class PortfolioServiceTestCase(unittest.TestCase):
                 (8.0, False, "inverse_rate") if stale else (7.1, False, "direct_rate"),
             )
 
+    def test_same_day_fx_order_prefers_manual_then_latest_dated_confirmation(self) -> None:
+        day = date(2026, 1, 2)
+        pair = dict(from_currency="USD", to_currency="CNY")
+        reverse = dict(from_currency="CNY", to_currency="USD")
+        repo = self.service.repo
+        repo.save_fx_rate(**reverse, rate_date=day, rate=0.125, source="yfinance_dated")
+        repo.save_fx_rate(**pair, rate_date=day, rate=7, source="yfinance_dated")
+        self.assertEqual(self.service.convert_amount(**pair, amount=1, as_of_date=day), (7, False, "direct_rate"))
+        repo.save_fx_rate(**reverse, rate_date=day, rate=0.125, source="manual")
+        repo.save_fx_rate(**pair, rate_date=day, rate=6, source="yfinance_dated")
+        self.assertEqual(self.service.convert_amount(**pair, amount=1, as_of_date=day), (8, False, "inverse_rate"))
+
     def test_event_writes_reject_non_finite_numbers_before_persistence(self) -> None:
         account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
         aid = account["id"]
