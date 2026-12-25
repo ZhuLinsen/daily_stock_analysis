@@ -1291,6 +1291,131 @@ class AlertWorkerTestCase(unittest.TestCase):
         self.assertEqual(len(notifications), 2)
         self.assertEqual(notifier.send_with_results.call_count, 2)
 
+    def test_invalid_cooldown_policy_does_not_block_later_valid_rules(self) -> None:
+        valid_one = self._create_rule(
+            name="Valid one",
+            target="000858",
+            cooldown_policy={"cooldown_seconds": 60},
+        )
+        valid_two = self._create_rule(
+            name="Valid two",
+            target="300750",
+            cooldown_policy={"cooldown_seconds": 60},
+        )
+        invalid = self._create_rule(
+            name="Invalid cooldown",
+            target="600519",
+            cooldown_policy={"cooldown_seconds": float("inf")},
+        )
+        self.assertEqual(
+            [rule.id for rule in self.service.repo.list_enabled_rules()[:3]],
+            [invalid["id"], valid_two["id"], valid_one["id"]],
+        )
+        notifier = self._notifier(self._dispatch_result(True), self._dispatch_result(True))
+        worker = AlertWorker(
+            config_provider=lambda: self._config(),
+            service=self.service,
+            notifier=notifier,
+        )
+
+        with self.assertLogs("src.services.alert_worker", level="WARNING") as logs:
+            with patch(
+                "src.agent.events.EventMonitor._get_realtime_quote",
+                new=AsyncMock(return_value=SimpleNamespace(price=1900.0)),
+            ):
+                stats = worker.run_once()
+
+        self.assertEqual(stats["loaded"], 3)
+        self.assertEqual(stats["evaluated"], 3)
+        self.assertEqual(stats["triggered"], 3)
+        self.assertEqual(stats["notified"], 2)
+        self.assertEqual(stats["notification_attempts"], 2)
+        self.assertEqual(notifier.send_with_results.call_count, 2)
+        self.assertTrue(any("Failed to apply alert cooldown" in line for line in logs.output))
+        for valid in (valid_one, valid_two):
+            triggers = self._triggers(rule_id=valid["id"], status="triggered")
+            self.assertEqual(len(triggers), 1)
+            self.assertEqual(len(self._notifications(trigger_id=triggers[0]["id"])), 1)
+        invalid_triggers = self._triggers(rule_id=invalid["id"], status="triggered")
+        self.assertEqual(len(invalid_triggers), 1)
+        self.assertEqual(self._notifications(trigger_id=invalid_triggers[0]["id"]), [])
+        self.assertIsNone(
+            self.service.repo.get_rule_cooldown_summary(
+                rule_id=invalid["id"], target="600519", severity="warning"
+            )
+        )
+
+    def test_unexpected_cooldown_error_is_not_swallowed(self) -> None:
+        self._create_rule(target="600519")
+        worker = AlertWorker(
+            config_provider=lambda: self._config(),
+            service=self.service,
+            notifier=self._notifier(),
+        )
+
+        with (
+            patch.object(worker, "_check_db_cooldown", side_effect=RuntimeError("cooldown logic bug")),
+            patch(
+                "src.agent.events.EventMonitor._get_realtime_quote",
+                new=AsyncMock(return_value=SimpleNamespace(price=1900.0)),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "cooldown logic bug"):
+                worker.run_once()
+
+    def test_repaired_cooldown_policy_recovers_on_later_cycle(self) -> None:
+        rule = self._create_rule(
+            name="Invalid cooldown",
+            target="600519",
+            cooldown_policy={"cooldown_seconds": float("inf")},
+        )
+        notifier = self._notifier()
+        worker = AlertWorker(
+            config_provider=lambda: self._config(),
+            service=self.service,
+            notifier=notifier,
+        )
+
+        with patch(
+            "src.agent.events.EventMonitor._get_realtime_quote",
+            new=AsyncMock(return_value=SimpleNamespace(price=1900.0)),
+        ):
+            first = worker.run_once()
+            with self.assertLogs("src.services.alert_worker", level="WARNING"):
+                second = worker.run_once()
+
+        self.assertEqual(first["loaded"], 1)
+        self.assertEqual(first["evaluated"], 1)
+        self.assertEqual(first["triggered"], 1)
+        self.assertEqual(first["notified"], 0)
+        self.assertEqual(second["loaded"], 1)
+        self.assertEqual(second["evaluated"], 1)
+        self.assertEqual(second["notified"], 0)
+        self.assertEqual(self._notifications(), [])
+        self.assertIsNone(
+            self.service.repo.get_rule_cooldown_summary(
+                rule_id=rule["id"], target="600519", severity="warning"
+            )
+        )
+
+        self.service.repo.update_rule(
+            rule["id"], {"cooldown_policy": json.dumps({"cooldown_seconds": 60})}
+        )
+        with patch(
+            "src.agent.events.EventMonitor._get_realtime_quote",
+            new=AsyncMock(return_value=SimpleNamespace(price=1900.0)),
+        ):
+            repaired = worker.run_once()
+
+        self.assertEqual(repaired["notified"], 1)
+        self.assertEqual(notifier.send_with_results.call_count, 1)
+        self.assertEqual(len(self._notifications()), 1)
+        self.assertIsNotNone(
+            self.service.repo.get_rule_cooldown_summary(
+                rule_id=rule["id"], target="600519", severity="warning"
+            )
+        )
+
     def test_db_triggered_history_deduplicates_per_rule_id(self) -> None:
         first_rule = self._create_rule(
             name="MA one",
