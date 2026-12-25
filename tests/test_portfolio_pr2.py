@@ -34,6 +34,45 @@ def _reset_auth_globals() -> None:
     auth._rate_limit = {}
 
 
+class PortfolioStopLossTestCase(unittest.TestCase):
+    def test_stop_loss_precision_at_both_thresholds(self) -> None:
+        thresholds = {"stop_loss_alert_pct": 10.0, "stop_loss_near_ratio": 0.8}
+        for price, near, triggered in [
+            (9.29201, 0, 0),
+            (9.292, 1, 0),
+            (9.09001, 1, 0),
+            (9.0900000001, 1, 0),  # Displays as 10%, but still below the threshold.
+            (9.09, 1, 1),
+            (9.08, 1, 1),
+        ]:
+            with self.subTest(price=price):
+                position = {"avg_cost": 10.10, "last_price": price}
+                snapshot = {"accounts": [{"positions": [position]}]}
+                result = PortfolioRiskService._build_stop_loss(snapshot, thresholds)
+                self.assertEqual(result["near_alert"], bool(near))
+                self.assertEqual(result["near_count"], near)
+                self.assertEqual(result["triggered_count"], triggered)
+
+    def test_stop_loss_precision_counts_all_accounts_before_truncation(self) -> None:
+        snapshot = {"accounts": [
+            {"account_id": 1, "positions": []},
+            {"account_id": 2, "positions": [
+                {"symbol": "ZERO", "avg_cost": 0, "last_price": 0},
+                {"symbol": "FIRST", "avg_cost": 10.10, "last_price": 9.09},
+            ]},
+            {"account_id": 3, "positions": [
+                {"symbol": f"S{i}", "avg_cost": 10.10, "last_price": 9.09} for i in range(20)
+            ]},
+        ]}
+        result = PortfolioRiskService._build_stop_loss(
+            snapshot, {"stop_loss_alert_pct": 10.0, "stop_loss_near_ratio": 0.8}
+        )
+        self.assertEqual(result["near_count"], 21)
+        self.assertEqual(result["triggered_count"], 21)
+        self.assertEqual(len(result["items"]), 20)
+        self.assertEqual({item["account_id"] for item in result["items"]}, {2, 3})
+
+
 class PortfolioPr2TestCase(unittest.TestCase):
     """End-to-end style tests for PR2 import, dedup, risk and fx behavior."""
 
