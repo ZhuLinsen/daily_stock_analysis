@@ -13,6 +13,7 @@ import time
 import re
 
 from src.config import Config
+from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 from src.formatters import (
     _custom_unit_to_index,
     escape_telegram_non_link_markdown_chars,
@@ -194,12 +195,21 @@ class TelegramSender:
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
                 if attempt < max_retries:
                     delay = 2 ** attempt  # 2s, 4s
-                    logger.warning(f"Telegram request failed (attempt {attempt}/{max_retries}): {e}, "
-                                   f"retrying in {delay}s...")
+                    logger.warning(
+                        "Telegram request failed (attempt %d/%d): %s, retrying in %ss...",
+                        attempt,
+                        max_retries,
+                        sanitize_webhook_log_text(api_url, e, exc=e, max_len=300),
+                        delay,
+                    )
                     time.sleep(delay)
                     continue
                 else:
-                    logger.error(f"Telegram request failed after {max_retries} attempts: {e}")
+                    logger.error(
+                        "Telegram request failed after %d attempts: %s",
+                        max_retries,
+                        sanitize_webhook_log_text(api_url, e, exc=e, max_len=300),
+                    )
                     return False
 
             if response.status_code == 200:
@@ -242,7 +252,10 @@ class TelegramSender:
                     ):
                         return True
                 logger.error(f"Telegram request failed: HTTP {response.status_code}")
-                logger.error(f"Response body: {response.text}")
+                logger.error(
+                    "Response body: %s",
+                    sanitize_webhook_log_text(api_url, response.text, response=response, max_len=500),
+                )
                 return False
 
         return False
@@ -297,7 +310,10 @@ class TelegramSender:
         try:
             response = requests.post(api_url, json=plain_payload, timeout=timeout_seconds or 10)
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
-            logger.error(f"Telegram plain-text fallback failed: {e}")
+            logger.error(
+                "Telegram plain-text fallback failed: %s",
+                sanitize_webhook_log_text(api_url, e, exc=e, max_len=300),
+            )
             return False
 
         if response.status_code == 200:
@@ -305,7 +321,10 @@ class TelegramSender:
                 result = response.json()
             except ValueError:
                 logger.error("Telegram plain-text fallback failed: response is not valid JSON")
-                logger.error(f"Response body: {response.text}")
+                logger.error(
+                    "Response body: %s",
+                    sanitize_webhook_log_text(api_url, response.text, response=response, max_len=500),
+                )
                 return False
 
             if result.get('ok'):
@@ -313,11 +332,17 @@ class TelegramSender:
                 return True
 
             logger.error("Telegram plain-text fallback failed: Telegram API returned ok=false")
-            logger.error(f"Response body: {response.text}")
+            logger.error(
+                    "Response body: %s",
+                    sanitize_webhook_log_text(api_url, response.text, response=response, max_len=500),
+                )
             return False
 
         logger.error(f"Telegram plain-text fallback failed: HTTP {response.status_code}")
-        logger.error(f"Response body: {response.text}")
+        logger.error(
+                    "Response body: %s",
+                    sanitize_webhook_log_text(api_url, response.text, response=response, max_len=500),
+                )
         return False
 
     def _send_telegram_chunked(
@@ -426,10 +451,16 @@ class TelegramSender:
             if response.status_code == 200 and response.json().get('ok'):
                 logger.info("Telegram image sent successfully")
                 return True
-            logger.error("Telegram image send failed: %s", response.text[:200])
+            logger.error(
+                "Telegram image send failed: %s",
+                sanitize_webhook_log_text(api_url, response.text, response=response),
+            )
             return False
         except Exception as e:
-            logger.error("Telegram image send exception: %s", e)
+            logger.error(
+                "Telegram image send exception: %s",
+                sanitize_webhook_log_text(api_url, e, exc=e, max_len=300),
+            )
             return False
 
     def _convert_to_telegram_markdown(self, text: str) -> str:

@@ -31,6 +31,11 @@ let desktopBackendOrigin = '';
 let desktopSessionToken = '';
 let isQuittingAfterBackendStop = false;
 let quitBackendStopInFlight = false;
+let startupLifecycleGeneration = 0;
+let activeStartupAbortCheck = null;
+let pendingStartupOptions = null;
+let pendingStartupPromise = null;
+let resolvePendingStartup = null;
 const guardedDesktopSessions = new WeakSet();
 
 const STARTUP_STAGE = {
@@ -67,6 +72,33 @@ const DESKTOP_HEALTH_PROOF_PREFIX = 'dsa-desktop-health-v1:';
 const ALLOWED_EXTERNAL_PROTOCOLS = Object.freeze(new Set(['http:', 'https:']));
 const DESKTOP_QUIT_STOP_TIMEOUT_MS = 5000;
 const DESKTOP_QUIT_SIGKILL_AFTER_MS = 2000;
+const DESKTOP_PORT_PROBE_TIMEOUT_MS = 150;
+const DESKTOP_STARTUP_PORT_RETRY_LIMIT = 5;
+const LOOPBACK_PROBE_HOSTS = Object.freeze(new Set(['127.0.0.1', '::1', 'localhost']));
+const DESKTOP_FATAL_BIND_HOST_ERROR_CODES = Object.freeze(
+  new Set([
+    'EADDRNOTAVAIL',
+    'EAFNOSUPPORT',
+    'EAI_AGAIN',
+    'EAI_FAIL',
+    'EAI_NODATA',
+    'EAI_NONAME',
+    'EINVAL',
+    'ENOTFOUND',
+  ])
+);
+const DESKTOP_FATAL_PORT_CHECK_ERROR_CODES = Object.freeze(new Set(['EMFILE', 'ENFILE']));
+const DESKTOP_BACKEND_TERMINAL_NON_CONFLICT_PATTERN =
+  /FastAPI server (?:failed to (?:bind|start:?)|exited during startup:)|Failed to start FastAPI server:(?!\s*FastAPI port is not available:)/i;
+const DESKTOP_BACKEND_NON_CONFLICT_BIND_PATTERN =
+  /\b(?:gaierror|getaddrinfo\s+failed|name or service not known|nodename nor servname provided|temporary failure in name resolution|address family for hostname not supported|cannot assign requested address|eaddrnotavail|permission denied|eacces)\b|(?:winerror|errno)\s*(?:13|49|99|10013|10049|11001|11002|11004|-2|-3|-5|-8|-9)\b/i;
+const DESKTOP_BACKEND_EXPLICIT_PORT_CONFLICT_PATTERN = /FastAPI port is not available:/i;
+const DESKTOP_BACKEND_PORT_CONFLICT_PATTERNS = Object.freeze([
+  DESKTOP_BACKEND_EXPLICIT_PORT_CONFLICT_PATTERN,
+  /\[(?:errno|winerror)\s*(?:48|98|10048)\b\][^\r\n]*error while attempting to bind on address/i,
+  /error while attempting to bind on address[^\r\n]*(?:address already in use|(?:winerror|errno)\s*(?:48|98|10048)\b|eaddrinuse|only one usage of each socket address|通常每个套接字地址)/i,
+  /\[(?:errno\s*(?:48|98)|(?:errno|winerror)\s*10048)\b\][^\r\n]*(?:address already in use|eaddrinuse|only one usage of each socket address|通常每个套接字地址)/i,
+]);
 const DESKTOP_SHARE_IMAGE_WIDTH = 1080;
 const DESKTOP_SHARE_IMAGE_INITIAL_HEIGHT = 720;
 const DESKTOP_SHARE_IMAGE_MAX_HEIGHT = 20000;
@@ -1651,13 +1683,22 @@ function normalizeBackendHost(value, fallback = '') {
   return normalized || fallback;
 }
 
+function stripIpv6Brackets(host) {
+  const normalized = normalizeBackendHost(host);
+  if (normalized.startsWith('[') && normalized.endsWith(']')) {
+    return normalized.slice(1, -1).trim();
+  }
+  return normalized;
+}
+
 function normalizeBackendBindHost(value, fallback = DESKTOP_BACKEND_DEFAULT_HOST) {
-  const host = normalizeBackendHost(value, fallback);
+  const rawHost = normalizeBackendHost(value, fallback);
+  const host = stripIpv6Brackets(rawHost) || fallback;
   const lowerHost = host.toLowerCase();
   if (lowerHost === '*') {
     return '0.0.0.0';
   }
-  if (lowerHost === '[::]') {
+  if (lowerHost === '::') {
     return '::';
   }
   return host;
@@ -1778,7 +1819,11 @@ function resolveBackendBindHost({
 
 function resolveDesktopConnectHost(bindHost) {
   const host = normalizeBackendBindHost(bindHost, DESKTOP_BACKEND_DEFAULT_HOST);
-  if (PUBLIC_BIND_HOSTS.has(host.toLowerCase())) {
+  const lowerHost = host.toLowerCase();
+  if (lowerHost === '::') {
+    return '::1';
+  }
+  if (PUBLIC_BIND_HOSTS.has(lowerHost)) {
     return DESKTOP_BACKEND_DEFAULT_HOST;
   }
   return host;
@@ -2125,12 +2170,12 @@ function logLine(message) {
   console.log(formatted);
 }
 
-function decodeBackendOutput(data, decoder) {
+function decodeBackendOutputRaw(data, decoder) {
   if (typeof data === 'string') {
-    return data.trim();
+    return data;
   }
   if (!Buffer.isBuffer(data)) {
-    return String(data).trim();
+    return String(data);
   }
 
   let decoded = decoder.decode(data, { stream: true });
@@ -2143,7 +2188,11 @@ function decodeBackendOutput(data, decoder) {
     }
   }
 
-  return decoded.trim();
+  return decoded;
+}
+
+function decodeBackendOutput(data, decoder) {
+  return decodeBackendOutputRaw(data, decoder).trim();
 }
 
 function formatCommand(command, args = []) {
@@ -2173,27 +2222,293 @@ function ensureEnvFile(envPath) {
   fs.writeFileSync(envPath, '# Configure your API keys and stock list here.\n', 'utf-8');
 }
 
-function findAvailablePort(startPort = 8000, endPort = 8100, host = DESKTOP_BACKEND_DEFAULT_HOST) {
-  const bindHost = normalizeBackendBindHost(host, DESKTOP_BACKEND_DEFAULT_HOST);
-  return new Promise((resolve, reject) => {
-    const tryPort = (port) => {
-      if (port > endPort) {
-        reject(new Error('No available port'));
+function isLoopbackProbeHost(host) {
+  return LOOPBACK_PROBE_HOSTS.has(stripIpv6Brackets(host).toLowerCase());
+}
+
+function extractReferencedSocketPorts(line) {
+  const ports = new Set();
+  const patterns = [
+    /FastAPI (?:port is not available:|server failed to (?:bind|start:?)|server exited during startup:)\s*\S+:(\d{1,5})\b/gi,
+    /\(\s*['"][^'"]*['"]\s*,\s*(\d{1,5})\s*[,)]/g,
+    /(?:\b(?:\d{1,3}\.){3}\d{1,3}|\[[0-9a-fA-F:%]+\]|\blocalhost):(\d{1,5})\b/gi,
+  ];
+  for (const pattern of patterns) {
+    let match = pattern.exec(line);
+    while (match) {
+      const parsed = Number(match[1]);
+      if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
+        ports.add(parsed);
+      }
+      match = pattern.exec(line);
+    }
+  }
+  return Array.from(ports);
+}
+
+function hasMismatchedReferencedPort(line, expectedPort) {
+  if (!Number.isInteger(expectedPort) || expectedPort <= 0) {
+    return false;
+  }
+  const referencedPorts = extractReferencedSocketPorts(line);
+  return referencedPorts.length > 0 && !referencedPorts.includes(expectedPort);
+}
+
+function createBackendPortConflictTracker({ port = null } = {}) {
+  const expectedPort = Number.isInteger(port) && port > 0 ? port : null;
+  let sawGenericConflict = false;
+  let terminalOutcome = null;
+  const lineBuffers = { stdout: '', stderr: '' };
+
+  const observeLine = (rawLine) => {
+    const line = String(rawLine || '').trim();
+    if (!line) {
+      return;
+    }
+    const mismatchedPort = hasMismatchedReferencedPort(line, expectedPort);
+    if (DESKTOP_BACKEND_TERMINAL_NON_CONFLICT_PATTERN.test(line)) {
+      if (!mismatchedPort) {
+        terminalOutcome = 'non_conflict';
+      }
+      return;
+    }
+    const hasNonConflictMarker = DESKTOP_BACKEND_NON_CONFLICT_BIND_PATTERN.test(line);
+    if (hasNonConflictMarker) {
+      if (
+        !mismatchedPort &&
+        (DESKTOP_BACKEND_EXPLICIT_PORT_CONFLICT_PATTERN.test(line) ||
+          /error while attempting to bind on address/i.test(line))
+      ) {
+        terminalOutcome = 'non_conflict';
+      }
+      return;
+    }
+    if (mismatchedPort) {
+      return;
+    }
+    if (DESKTOP_BACKEND_EXPLICIT_PORT_CONFLICT_PATTERN.test(line)) {
+      terminalOutcome = 'conflict';
+      return;
+    }
+    if (DESKTOP_BACKEND_PORT_CONFLICT_PATTERNS.some((pattern) => pattern.test(line))) {
+      sawGenericConflict = true;
+    }
+  };
+
+  const pushChunk = (chunkText, streamKey = 'stdout') => {
+    if (!chunkText) {
+      return;
+    }
+    const key = streamKey === 'stderr' ? 'stderr' : 'stdout';
+    const combined = `${lineBuffers[key]}${chunkText}`;
+    const parts = combined.split(/\r?\n/);
+    lineBuffers[key] = parts.pop() ?? '';
+    for (const part of parts) {
+      observeLine(part);
+    }
+  };
+
+  const flush = () => {
+    for (const key of ['stdout', 'stderr']) {
+      if (lineBuffers[key]) {
+        const trailing = lineBuffers[key];
+        lineBuffers[key] = '';
+        observeLine(trailing);
+      }
+    }
+  };
+
+  const isPortUnavailable = () => {
+    if (terminalOutcome === 'conflict') {
+      return true;
+    }
+    if (terminalOutcome === 'non_conflict') {
+      return false;
+    }
+    return sawGenericConflict;
+  };
+
+  return {
+    observeLine,
+    pushChunk,
+    flush,
+    isPortUnavailable,
+  };
+}
+
+function hasBackendPortConflictOutput(text, { port = null } = {}) {
+  if (!text) {
+    return false;
+  }
+  const tracker = createBackendPortConflictTracker({ port });
+  tracker.pushChunk(String(text), 'stdout');
+  tracker.flush();
+  return tracker.isPortUnavailable();
+}
+
+function resolvePortProbeHosts(bindHost) {
+  const normalized = normalizeBackendBindHost(bindHost, DESKTOP_BACKEND_DEFAULT_HOST);
+  const lowerHost = normalized.toLowerCase();
+  if (lowerHost === '0.0.0.0' || lowerHost === '127.0.0.1') {
+    return ['127.0.0.1'];
+  }
+  if (lowerHost === '::') {
+    return ['::1', '127.0.0.1'];
+  }
+  if (lowerHost === 'localhost') {
+    return ['127.0.0.1', '::1'];
+  }
+  return [stripIpv6Brackets(normalized) || DESKTOP_BACKEND_DEFAULT_HOST];
+}
+
+function isPortAcceptingConnection(port, probeHost, timeoutMs = DESKTOP_PORT_PROBE_TIMEOUT_MS) {
+  if (typeof net.createConnection !== 'function') {
+    return Promise.resolve(false);
+  }
+  const treatTimeoutAsBusy = isLoopbackProbeHost(probeHost);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let socket = null;
+
+    const finish = (busy) => {
+      if (settled) {
         return;
       }
-
-      const server = net.createServer();
-      server.once('error', () => {
-        tryPort(port + 1);
-      });
-      server.once('listening', () => {
-        server.close(() => resolve(port));
-      });
-      server.listen(port, bindHost);
+      settled = true;
+      if (socket && typeof socket.destroy === 'function') {
+        socket.destroy();
+      }
+      resolve(busy);
     };
 
-    tryPort(startPort);
+    try {
+      socket = net.createConnection({ port, host: probeHost });
+    } catch (_error) {
+      finish(false);
+      return;
+    }
+
+    // Keep an error listener attached for the lifetime of the socket so
+    // destroying it after connect/timeout never raises an unhandled error event.
+    socket.on('error', (error) => {
+      const code = error && typeof error.code === 'string' ? error.code : '';
+      if (code === 'ECONNRESET') {
+        finish(true);
+        return;
+      }
+      if (code === 'ETIMEDOUT') {
+        finish(treatTimeoutAsBusy);
+        return;
+      }
+      finish(false);
+    });
+    if (typeof socket.setTimeout === 'function') {
+      socket.setTimeout(timeoutMs);
+    }
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(treatTimeoutAsBusy));
+    socket.once('close', () => finish(false));
   });
+}
+
+function canBindPort(port, bindHost) {
+  const listenHost = stripIpv6Brackets(bindHost) || DESKTOP_BACKEND_DEFAULT_HOST;
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    let settled = false;
+    const finish = (available, fatalError = null) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (fatalError) {
+        reject(fatalError);
+        return;
+      }
+      resolve(available);
+    };
+    const buildFatalBindCheckError = (error) => {
+      const code = error && typeof error.code === 'string' ? error.code : '';
+      if (code && DESKTOP_FATAL_BIND_HOST_ERROR_CODES.has(code)) {
+        const hostError = new Error(
+          `Cannot bind backend host ${listenHost}: ${error.message || code}`
+        );
+        hostError.code = code;
+        return hostError;
+      }
+      if (code && DESKTOP_FATAL_PORT_CHECK_ERROR_CODES.has(code)) {
+        const resourceError = new Error(
+          `Port availability check failed on ${listenHost}:${port}: ${error.message || code}`
+        );
+        resourceError.code = code;
+        return resourceError;
+      }
+      return null;
+    };
+    server.once('error', (error) => {
+      const fatalError = buildFatalBindCheckError(error);
+      if (fatalError) {
+        finish(false, fatalError);
+        return;
+      }
+      finish(false);
+    });
+    server.once('listening', () => {
+      server.close(() => finish(true));
+    });
+    try {
+      server.listen(port, listenHost);
+    } catch (error) {
+      const fatalError = buildFatalBindCheckError(error);
+      if (fatalError) {
+        finish(false, fatalError);
+        return;
+      }
+      finish(false);
+    }
+  });
+}
+
+async function findAvailablePort(
+  startPort = 8000,
+  endPort = 8100,
+  host = DESKTOP_BACKEND_DEFAULT_HOST,
+  { shouldAbort = null } = {}
+) {
+  const bindHost = normalizeBackendBindHost(host, DESKTOP_BACKEND_DEFAULT_HOST);
+  const probeHosts = resolvePortProbeHosts(bindHost);
+  const isAborted = () => typeof shouldAbort === 'function' && Boolean(shouldAbort());
+
+  for (let port = startPort; port <= endPort; port += 1) {
+    if (isAborted()) {
+      return null;
+    }
+    let occupied = false;
+    for (const probeHost of probeHosts) {
+      if (isAborted()) {
+        return null;
+      }
+      if (await isPortAcceptingConnection(port, probeHost)) {
+        occupied = true;
+        break;
+      }
+    }
+    if (isAborted()) {
+      return null;
+    }
+    if (occupied) {
+      continue;
+    }
+    if (await canBindPort(port, bindHost)) {
+      return port;
+    }
+  }
+
+  if (isAborted()) {
+    return null;
+  }
+  throw new Error('No available port');
 }
 
 function waitForHealth(
@@ -2437,11 +2752,65 @@ function startBackend({ port, envFile, dbPath, logDir, host = null, sessionToken
     });
   }
 
+  const portConflictTracker = createBackendPortConflictTracker({ port: Number(port) });
+  let stdoutDecoder = null;
+  let stderrDecoder = null;
+
+  let outputDrained = !backendProcess;
+  let resolveOutputDrain = null;
+  const outputDrainPromise = new Promise((resolve) => {
+    if (outputDrained) {
+      resolve();
+      return;
+    }
+    resolveOutputDrain = resolve;
+  });
+  const flushRemainingDecoders = () => {
+    if (stdoutDecoder) {
+      const tail = stdoutDecoder.decode();
+      if (tail) {
+        portConflictTracker.pushChunk(tail, 'stdout');
+      }
+    }
+    if (stderrDecoder) {
+      const tail = stderrDecoder.decode();
+      if (tail) {
+        portConflictTracker.pushChunk(tail, 'stderr');
+      }
+    }
+    portConflictTracker.flush();
+  };
+  const markOutputDrained = () => {
+    flushRemainingDecoders();
+    if (outputDrained) {
+      return;
+    }
+    outputDrained = true;
+    if (resolveOutputDrain) {
+      resolveOutputDrain();
+    }
+  };
+  const waitForOutputDrain = (timeoutMs = 200) => {
+    if (outputDrained) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        portConflictTracker.flush();
+        resolve();
+      }, timeoutMs);
+      outputDrainPromise.then(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  };
+
   if (backendProcess) {
     let firstStdoutLogged = false;
     let firstStderrLogged = false;
-    const stdoutDecoder = new TextDecoder('utf-8', { fatal: false });
-    const stderrDecoder = new TextDecoder('utf-8', { fatal: false });
+    stdoutDecoder = new TextDecoder('utf-8', { fatal: false });
+    stderrDecoder = new TextDecoder('utf-8', { fatal: false });
 
     backendProcess.once('spawn', () => {
       logLine(`[backend] spawned pid=${backendProcess.pid} in ${Date.now() - launchStartedAt}ms`);
@@ -2449,24 +2818,34 @@ function startBackend({ port, envFile, dbPath, logDir, host = null, sessionToken
     backendProcess.on('error', (error) => {
       backendStartError = error;
       logLine(`[backend] failed to start: ${error.message}`);
+      markOutputDrained();
     });
     backendProcess.stdout.on('data', (data) => {
       if (!firstStdoutLogged) {
         firstStdoutLogged = true;
         logLine(`[backend] first stdout after ${Date.now() - launchStartedAt}ms`);
       }
-      logLine(`[backend] ${decodeBackendOutput(data, stdoutDecoder)}`);
+      const rawDecoded = decodeBackendOutputRaw(data, stdoutDecoder);
+      portConflictTracker.pushChunk(rawDecoded, 'stdout');
+      logLine(`[backend] ${rawDecoded.trim()}`);
     });
     backendProcess.stderr.on('data', (data) => {
       if (!firstStderrLogged) {
         firstStderrLogged = true;
         logLine(`[backend] first stderr after ${Date.now() - launchStartedAt}ms`);
       }
-      logLine(`[backend] ${decodeBackendOutput(data, stderrDecoder)}`);
+      const rawDecoded = decodeBackendOutputRaw(data, stderrDecoder);
+      portConflictTracker.pushChunk(rawDecoded, 'stderr');
+      logLine(`[backend] ${rawDecoded.trim()}`);
     });
     backendProcess.on('exit', (code, signal) => {
       logLine(`[backend] exited with code ${code}, signal ${signal || 'none'}`);
     });
+    if (typeof backendProcess.once === 'function') {
+      backendProcess.once('close', markOutputDrained);
+    } else {
+      markOutputDrained();
+    }
   }
 
   return {
@@ -2474,6 +2853,8 @@ function startBackend({ port, envFile, dbPath, logDir, host = null, sessionToken
     command: launchCommand,
     cwd: launchCwd,
     sessionToken: launchSessionToken,
+    isPortUnavailable: () => portConflictTracker.isPortUnavailable(),
+    waitForOutputDrain,
   };
 }
 
@@ -3287,10 +3668,42 @@ async function runDesktopStartupSequence({
   isRetry = false,
 } = {}) {
   if (startupLaunchInFlight) {
+    if (
+      !isQuittingAfterBackendStop &&
+      !quitBackendStopInFlight &&
+      typeof activeStartupAbortCheck === 'function' &&
+      activeStartupAbortCheck()
+    ) {
+      pendingStartupOptions = {
+        restoreFailed,
+        restoreResult,
+        macMigrationResult,
+        isRetry,
+      };
+      if (!pendingStartupPromise) {
+        pendingStartupPromise = new Promise((resolve) => {
+          resolvePendingStartup = resolve;
+        });
+      }
+      return pendingStartupPromise;
+    }
     return desktopStartupState || buildStartupState();
   }
   startupLaunchInFlight = true;
   lastStartupRestoreFailed = Boolean(restoreFailed);
+
+  const startupWindow = mainWindow;
+  const startupGeneration = startupLifecycleGeneration;
+  const isStartupAborted = () =>
+    isQuittingAfterBackendStop ||
+    quitBackendStopInFlight ||
+    startupGeneration !== startupLifecycleGeneration ||
+    Boolean(
+      startupWindow &&
+        ((typeof startupWindow.isDestroyed === 'function' && startupWindow.isDestroyed()) ||
+          mainWindow !== startupWindow)
+    );
+  activeStartupAbortCheck = isStartupAborted;
 
   const loadingPath = path.join(__dirname, 'renderer', 'loading.html');
   const startupStartedAt = Date.now();
@@ -3306,6 +3719,9 @@ async function runDesktopStartupSequence({
     if (isRetry) {
       logStartup('Retrying desktop startup sequence');
       const previousStopped = await stopBackend();
+      if (isStartupAborted()) {
+        return desktopStartupState;
+      }
       const previousStillRunning = Boolean(
         backendProcess && backendProcess.exitCode === null && !backendProcess.signalCode
       );
@@ -3386,139 +3802,266 @@ async function runDesktopStartupSequence({
     const backendConnectHost = resolveDesktopConnectHost(backendBindHost);
     logStartup(`Backend bind host=${backendBindHost}; desktop connect host=${backendConnectHost}`);
 
-    const portFindStartedAt = Date.now();
-    desktopBackendOrigin = '';
-    desktopSessionToken = '';
-    const port = await findAvailablePort(8000, 8100, backendBindHost);
-    logStartup(`Using port ${port} (selected in ${Date.now() - portFindStartedAt}ms)`);
-    logStartup(`App directory=${appDir}`);
-
     const dbPath = path.join(appDir, 'data', 'stock_analysis.db');
     const logDir = path.join(appDir, 'logs');
+    logStartup(`App directory=${appDir}`);
 
-    currentPhase = STARTUP_STAGE.STARTING_BACKEND;
-    setDesktopStartupState({
-      stage: STARTUP_STAGE.STARTING_BACKEND,
-      failedStage: null,
-      error: null,
-      port,
-      host: backendConnectHost,
-      logDir,
-      logFilePath: logFilePath || path.join(logDir, 'desktop.log'),
-    });
-
+    const startPortMin = 8000;
+    const startPortMax = 8100;
+    let nextStartPort = startPortMin;
+    let port = startPortMin;
     let launchSessionToken = '';
-    try {
-      const launchInfo = startBackend({ port, envFile: envPath, dbPath, logDir, host: backendBindHost });
-      launchSessionToken = launchInfo.sessionToken;
-      logStartup(`Backend launch mode=${launchInfo.mode}`);
-      logStartup(`Backend launch command=${launchInfo.command}`);
-      logStartup(`Backend launch cwd=${launchInfo.cwd}`);
-      logStartup('Waiting for backend health check');
-    } catch (error) {
+    let healthInfo = null;
+    let lastBackendPortConflict = null;
+
+    const buildExhaustedAfterConflictError = () =>
+      new Error(
+        `Backend port conflict persisted after ${lastBackendPortConflict.attempt} attempt(s) (last port ${lastBackendPortConflict.port}, no available port in remaining range ${nextStartPort}-${startPortMax} of ${startPortMin}-${startPortMax}): ${lastBackendPortConflict.message}`
+      );
+
+    for (let portAttempt = 1; portAttempt <= DESKTOP_STARTUP_PORT_RETRY_LIMIT; portAttempt += 1) {
+      if (isStartupAborted()) {
+        return desktopStartupState;
+      }
+      currentPhase = STARTUP_STAGE.INITIALIZING;
+      if (portAttempt > 1) {
+        setDesktopStartupState({
+          stage: STARTUP_STAGE.INITIALIZING,
+          failedStage: null,
+          error: null,
+          port: null,
+          host: backendConnectHost,
+          elapsedMs: Date.now() - startupStartedAt,
+          attempts: 0,
+        });
+      }
+      const portFindStartedAt = Date.now();
       desktopBackendOrigin = '';
       desktopSessionToken = '';
-      logStartup(`Backend launch failed: ${String(error)}`);
+      try {
+        port = await findAvailablePort(nextStartPort, startPortMax, backendBindHost, {
+          shouldAbort: isStartupAborted,
+        });
+      } catch (portFindError) {
+        if (
+          lastBackendPortConflict &&
+          portFindError &&
+          portFindError.message === 'No available port'
+        ) {
+          throw buildExhaustedAfterConflictError();
+        }
+        throw portFindError;
+      }
+      if (isStartupAborted()) {
+        return desktopStartupState;
+      }
+      if (!Number.isInteger(port)) {
+        if (lastBackendPortConflict) {
+          throw buildExhaustedAfterConflictError();
+        }
+        throw new Error('No available port');
+      }
+      logStartup(`Using port ${port} (selected in ${Date.now() - portFindStartedAt}ms)`);
+
+      currentPhase = STARTUP_STAGE.STARTING_BACKEND;
       setDesktopStartupState({
-        stage: STARTUP_STAGE.ERROR,
-        failedStage: STARTUP_STAGE.STARTING_BACKEND,
-        error: formatStartupError(error),
-        elapsedMs: Date.now() - startupStartedAt,
+        stage: STARTUP_STAGE.STARTING_BACKEND,
+        failedStage: null,
+        error: null,
+        port,
+        host: backendConnectHost,
+        logDir,
+        logFilePath: logFilePath || path.join(logDir, 'desktop.log'),
       });
-      if (mainWindow && !mainWindow.isDestroyed() && !isWindowOnLoadingPage()) {
-        await mainWindow.loadFile(loadingPath);
+
+      let launchInfo = null;
+      let launchedProcess = null;
+      try {
+        launchInfo = startBackend({ port, envFile: envPath, dbPath, logDir, host: backendBindHost });
+        launchedProcess = backendProcess;
+        launchSessionToken = launchInfo.sessionToken;
+        logStartup(`Backend launch mode=${launchInfo.mode}`);
+        logStartup(`Backend launch command=${launchInfo.command}`);
+        logStartup(`Backend launch cwd=${launchInfo.cwd}`);
+        logStartup('Waiting for backend health check');
+      } catch (error) {
+        desktopBackendOrigin = '';
+        desktopSessionToken = '';
+        logStartup(`Backend launch failed: ${String(error)}`);
+        setDesktopStartupState({
+          stage: STARTUP_STAGE.ERROR,
+          failedStage: STARTUP_STAGE.STARTING_BACKEND,
+          error: formatStartupError(error),
+          elapsedMs: Date.now() - startupStartedAt,
+        });
+        if (mainWindow && !mainWindow.isDestroyed() && !isWindowOnLoadingPage()) {
+          await mainWindow.loadFile(loadingPath);
+        }
+        return desktopStartupState;
       }
-      return desktopStartupState;
-    }
 
-    currentPhase = STARTUP_STAGE.WAITING_HEALTH;
-    setDesktopStartupState({
-      stage: STARTUP_STAGE.WAITING_HEALTH,
-      failedStage: null,
-      error: null,
-      elapsedMs: Date.now() - startupStartedAt,
-      attempts: 0,
-    });
-
-    const healthUrl = buildBackendUrl(backendConnectHost, port, '/api/health');
-    let lastHealthProgressLogAt = 0;
-    const healthProgressLogIntervalMs = 2000;
-
-    const onHealthProgress = (event) => {
-      if (!event || event.type === 'probe_start') {
-        return;
+      if (isStartupAborted()) {
+        if (launchedProcess && backendProcess === launchedProcess && hasRunningBackendProcess()) {
+          await stopBackend();
+        }
+        desktopBackendOrigin = '';
+        desktopSessionToken = '';
+        return desktopStartupState;
       }
 
-      if (event.type === 'ready') {
-        logStartup(`Health ready in ${event.elapsedMs}ms (attempts=${event.attempts})`);
+      currentPhase = STARTUP_STAGE.WAITING_HEALTH;
+      setDesktopStartupState({
+        stage: STARTUP_STAGE.WAITING_HEALTH,
+        failedStage: null,
+        error: null,
+        elapsedMs: Date.now() - startupStartedAt,
+        attempts: 0,
+      });
+
+      const healthUrl = buildBackendUrl(backendConnectHost, port, '/api/health');
+      let lastHealthProgressLogAt = 0;
+      const healthProgressLogIntervalMs = 2000;
+
+      const onHealthProgress = (event) => {
+        if (!event || event.type === 'probe_start') {
+          return;
+        }
+
+        if (event.type === 'ready') {
+          logStartup(`Health ready in ${event.elapsedMs}ms (attempts=${event.attempts})`);
+          setDesktopStartupState({
+            stage: STARTUP_STAGE.WAITING_HEALTH,
+            elapsedMs: event.elapsedMs,
+            attempts: event.attempts,
+          });
+          return;
+        }
+
+        if (event.type === 'aborted' || event.type === 'total_timeout' || event.type === 'final_error') {
+          const details = event.reason || event.message || '';
+          logStartup(`Health ${event.type} after ${event.elapsedMs}ms (attempts=${event.attempts}) ${details}`.trim());
+          setDesktopStartupState({
+            elapsedMs: event.elapsedMs,
+            attempts: event.attempts,
+          });
+          return;
+        }
+
+        const now = Date.now();
+        if (now - lastHealthProgressLogAt < healthProgressLogIntervalMs) {
+          return;
+        }
+
+        lastHealthProgressLogAt = now;
+        let detail = '';
+        if (event.type === 'probe_status') {
+          detail = `status=${event.statusCode}`;
+        } else if (event.type === 'probe_identity_mismatch') {
+          detail = 'identity=mismatch';
+        } else if (event.type === 'probe_timeout') {
+          detail = `probeTimeout=${event.requestTimeoutMs}ms`;
+        } else if (event.type === 'probe_error') {
+          detail = `error=${event.errorCode}:${event.errorMessage}`;
+        }
+
+        logStartup(
+          `Waiting for backend health... elapsed=${event.elapsedMs}ms attempts=${event.attempts}${detail ? ` ${detail}` : ''}`
+        );
         setDesktopStartupState({
           stage: STARTUP_STAGE.WAITING_HEALTH,
           elapsedMs: event.elapsedMs,
           attempts: event.attempts,
         });
-        return;
-      }
+      };
 
-      if (event.type === 'aborted' || event.type === 'total_timeout' || event.type === 'final_error') {
-        const details = event.reason || event.message || '';
-        logStartup(`Health ${event.type} after ${event.elapsedMs}ms (attempts=${event.attempts}) ${details}`.trim());
-        setDesktopStartupState({
-          elapsedMs: event.elapsedMs,
-          attempts: event.attempts,
-        });
-        return;
-      }
-
-      const now = Date.now();
-      if (now - lastHealthProgressLogAt < healthProgressLogIntervalMs) {
-        return;
-      }
-
-      lastHealthProgressLogAt = now;
-      let detail = '';
-      if (event.type === 'probe_status') {
-        detail = `status=${event.statusCode}`;
-      } else if (event.type === 'probe_identity_mismatch') {
-        detail = 'identity=mismatch';
-      } else if (event.type === 'probe_timeout') {
-        detail = `probeTimeout=${event.requestTimeoutMs}ms`;
-      } else if (event.type === 'probe_error') {
-        detail = `error=${event.errorCode}:${event.errorMessage}`;
-      }
-
-      logStartup(
-        `Waiting for backend health... elapsed=${event.elapsedMs}ms attempts=${event.attempts}${detail ? ` ${detail}` : ''}`
-      );
-      setDesktopStartupState({
-        stage: STARTUP_STAGE.WAITING_HEALTH,
-        elapsedMs: event.elapsedMs,
-        attempts: event.attempts,
-      });
-    };
-
-    const healthInfo = await waitForHealth(
-      healthUrl,
-      60000,
-      250,
-      1500,
-      () => {
-        if (backendStartError) {
-          return `backend start error: ${backendStartError.message}`;
+      try {
+        healthInfo = await waitForHealth(
+          healthUrl,
+          60000,
+          250,
+          1500,
+          () => {
+            if (isStartupAborted()) {
+              return 'desktop window closed or app quitting';
+            }
+            if (backendStartError) {
+              return `backend start error: ${backendStartError.message}`;
+            }
+            if (!backendProcess) {
+              return 'backend process is unavailable';
+            }
+            if (backendProcess.exitCode !== null) {
+              return `backend exited with code ${backendProcess.exitCode}`;
+            }
+            if (backendProcess.signalCode) {
+              return `backend exited by signal ${backendProcess.signalCode}`;
+            }
+            return null;
+          },
+          onHealthProgress,
+          { expectedSessionToken: launchSessionToken }
+        );
+        break;
+      } catch (healthError) {
+        if (isStartupAborted()) {
+          if (launchedProcess && backendProcess === launchedProcess && hasRunningBackendProcess()) {
+            await stopBackend();
+          }
+          desktopBackendOrigin = '';
+          desktopSessionToken = '';
+          return desktopStartupState;
         }
-        if (!backendProcess) {
-          return 'backend process is unavailable';
+        const backendExited = !backendProcess || backendProcess.exitCode !== null || Boolean(backendProcess.signalCode);
+        if (backendExited && launchInfo && typeof launchInfo.waitForOutputDrain === 'function') {
+          await launchInfo.waitForOutputDrain();
         }
-        if (backendProcess.exitCode !== null) {
-          return `backend exited with code ${backendProcess.exitCode}`;
+        if (isStartupAborted()) {
+          if (launchedProcess && backendProcess === launchedProcess && hasRunningBackendProcess()) {
+            await stopBackend();
+          }
+          desktopBackendOrigin = '';
+          desktopSessionToken = '';
+          return desktopStartupState;
         }
-        if (backendProcess.signalCode) {
-          return `backend exited by signal ${backendProcess.signalCode}`;
+        const reportedPortConflict =
+          backendExited &&
+          launchInfo &&
+          typeof launchInfo.isPortUnavailable === 'function' &&
+          launchInfo.isPortUnavailable();
+        const canRetryNextPort =
+          reportedPortConflict &&
+          port < startPortMax &&
+          portAttempt < DESKTOP_STARTUP_PORT_RETRY_LIMIT;
+
+        if (canRetryNextPort) {
+          lastBackendPortConflict = {
+            attempt: portAttempt,
+            port,
+            message: healthError.message,
+          };
+          logStartup(
+            `Backend reported port ${port} unavailable; retrying on port >= ${port + 1} (attempt ${portAttempt + 1}/${DESKTOP_STARTUP_PORT_RETRY_LIMIT})`
+          );
+          backendProcess = null;
+          nextStartPort = port + 1;
+          continue;
         }
-        return null;
-      },
-      onHealthProgress,
-      { expectedSessionToken: launchSessionToken }
-    );
+        if (reportedPortConflict) {
+          throw new Error(
+            `Backend port conflict persisted after ${portAttempt} attempt(s) (last port ${port}, range ${startPortMin}-${startPortMax}): ${healthError.message}`
+          );
+        }
+        throw healthError;
+      }
+    }
+    if (isStartupAborted()) {
+      if (hasRunningBackendProcess()) {
+        await stopBackend();
+      }
+      desktopBackendOrigin = '';
+      desktopSessionToken = '';
+      return desktopStartupState;
+    }
     logStartup(`Backend ready in ${healthInfo.elapsedMs}ms (${healthInfo.attempts} probes)`);
 
     currentPhase = STARTUP_STAGE.LOADING_UI;
@@ -3534,6 +4077,14 @@ async function runDesktopStartupSequence({
     const mainPageUrl = buildMainPageUrl(port, Date.now(), backendConnectHost);
     desktopBackendOrigin = new URL(mainPageUrl).origin;
     await configureDesktopSessionCookie(mainWindow, mainPageUrl, { token: launchSessionToken });
+    if (isStartupAborted()) {
+      if (hasRunningBackendProcess()) {
+        await stopBackend();
+      }
+      desktopBackendOrigin = '';
+      desktopSessionToken = '';
+      return desktopStartupState;
+    }
     await mainWindow.loadURL(mainPageUrl);
     logStartup(`Main page loadURL resolved in ${Date.now() - mainPageStartedAt}ms url=${mainPageUrl}`);
     logStartup(`Main UI loaded in ${Date.now() - startupStartedAt}ms`);
@@ -3564,6 +4115,30 @@ async function runDesktopStartupSequence({
     return desktopStartupState;
   } finally {
     startupLaunchInFlight = false;
+    activeStartupAbortCheck = null;
+    if (pendingStartupOptions) {
+      const nextOptions = pendingStartupOptions;
+      const resolveQueued = resolvePendingStartup;
+      pendingStartupOptions = null;
+      pendingStartupPromise = null;
+      resolvePendingStartup = null;
+      if (
+        !isQuittingAfterBackendStop &&
+        !quitBackendStopInFlight &&
+        mainWindow &&
+        (typeof mainWindow.isDestroyed !== 'function' || !mainWindow.isDestroyed())
+      ) {
+        const nextStatePromise = runDesktopStartupSequence(nextOptions);
+        if (resolveQueued) {
+          nextStatePromise.then(
+            resolveQueued,
+            () => resolveQueued(desktopStartupState || buildStartupState())
+          );
+        }
+      } else if (resolveQueued) {
+        resolveQueued(desktopStartupState || buildStartupState());
+      }
+    }
   }
 }
 
@@ -3872,6 +4447,7 @@ async function createWindow() {
   await mainWindow.loadFile(loadingPath);
   logStartup(`Loading page rendered in ${Date.now() - loadingPageStartedAt}ms`);
 
+  const createdWindow = mainWindow;
   const applyThemeBackground = () => {
     if (!mainWindow || mainWindow.isDestroyed()) {
       return;
@@ -3879,8 +4455,12 @@ async function createWindow() {
     mainWindow.setBackgroundColor(resolveWindowBackgroundColor());
   };
   nativeTheme.on('updated', applyThemeBackground);
-  mainWindow.once('closed', () => {
+  createdWindow.once('closed', () => {
     nativeTheme.removeListener('updated', applyThemeBackground);
+    if (mainWindow === createdWindow) {
+      mainWindow = null;
+    }
+    startupLifecycleGeneration += 1;
   });
 
   const webViewStartedAt = Date.now();
@@ -3958,6 +4538,7 @@ async function handleAppBeforeQuit(
     if (backendProcess) {
       clearBackendProcessIfCurrent(backendProcess);
     }
+    isQuittingAfterBackendStop = true;
     return true;
   }
 
@@ -3994,6 +4575,7 @@ app.on('activate', () => {
 });
 
 app.on('window-all-closed', () => {
+  startupLifecycleGeneration += 1;
   if (process.platform !== 'darwin') {
     app.quit();
     return;
@@ -4041,6 +4623,8 @@ module.exports = {
   extractReleaseMetadata,
   fetchLatestReleaseJson,
   findAvailablePort,
+  hasBackendPortConflictOutput,
+  resolvePortProbeHosts,
   buildMainPageUrl,
   buildDesktopShareImageUrl,
   handleAppBeforeQuit,

@@ -31,6 +31,13 @@ from src.config import (
     resolve_llm_channel_names,
     resolve_llm_channel_protocol,
 )
+from src.llm.native_resolve import (
+    BEDROCK_PROVIDERS,
+    Unsupported,
+    check_deployment_auth_readiness,
+    resolve_deployment,
+    scoped_env_mapping,
+)
 from src.llm.backend_registry import (
     LOCAL_CLI_GENERATION_BACKEND_IDS,
     LITELLM_BACKEND_ID,
@@ -537,12 +544,38 @@ class GenerationBackendStatusService:
             details={"reason": "unsupported_generation_backend"},
         )
 
+    def bedrock_route_issue(
+        self, model: str, model_list: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[Tuple[str, str]]:
+        """Check the actual channel or direct route without contacting AWS."""
+        if model_list is None:
+            model_list = self._build_litellm_model_list(self._effective_map)
+        entries = [entry for entry in model_list if entry.get("model_name") == model]
+        with scoped_env_mapping(self._effective_map):
+            for entry in entries or [model]:
+                target = (entry.get("litellm_params") or {}).get("model") if isinstance(entry, dict) else entry
+                if str(target).partition("/")[0] not in BEDROCK_PROVIDERS:
+                    continue
+                spec = resolve_deployment(entry)
+                if isinstance(spec, Unsupported):
+                    return spec.reason, spec.detail
+                if issue := check_deployment_auth_readiness(spec):
+                    return issue
+        return None
+
     def _litellm_route_error(self, config: Any) -> Optional[GenerationError]:
         model = str(getattr(config, "litellm_model", "") or "").strip()
         model_list = getattr(config, "llm_model_list", []) or []
         route_models = set(get_configured_llm_models(model_list))
         uses_legacy_router = any(str(route).startswith("__legacy_") for route in route_models)
         fallback_models = self._split_csv(self._effective_map.get("LITELLM_FALLBACK_MODELS") or "")
+
+        for candidate in [model, *fallback_models]:
+            if issue := self.bedrock_route_issue(candidate, model_list):
+                return self._litellm_runtime_source_error(
+                    field="LITELLM_MODEL" if candidate == model else "LITELLM_FALLBACK_MODELS",
+                    model=candidate, reason=issue[0],
+                )
 
         if route_models and not uses_legacy_router:
             invalid_primary = model and model not in route_models and not _uses_direct_env_provider(model)
@@ -945,7 +978,10 @@ class GenerationBackendStatusService:
             if find_incompatible_llm_channel_models(raw_models, protocol, api_surface, base_url):
                 continue
             models = [normalize_llm_channel_model(model, protocol, base_url) for model in raw_models]
-            if not api_keys and channel_allows_empty_api_key(protocol, base_url, models=models, env=effective_map):
+            if not api_keys and (
+                channel_allows_empty_api_key(protocol, base_url, models=models, env=effective_map)
+                or any(m.partition("/")[0] in BEDROCK_PROVIDERS for m in models)
+            ):
                 api_keys = [""]
             if not api_keys or not models:
                 continue
