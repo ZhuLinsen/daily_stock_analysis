@@ -165,3 +165,57 @@ def test_pe_band_marks_center_clamp_and_actual_edge_range():
     assert band["low_price"] == 48.0
     assert band["mid_price"] == 60.0
     assert band["high_price"] == 72.0
+
+
+def test_no_dividend_prompt_does_not_claim_zero_growth_scenario():
+    context = _context()
+    context["earnings"]["data"].pop("dividend", None)
+
+    metrics = compute_valuation_metrics(context, price=15.0)
+    assert metrics["ddm_growth_basis"] is None
+    assert metrics["ddm_fair_value"] is None
+
+    with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
+        analyzer = GeminiAnalyzer()
+    prompt_context = {
+        "code": "600519",
+        "stock_name": "测试",
+        "date": "2026-03-16",
+        "today": {"close": 15.0},
+        "realtime": {"price": 15.0},
+        "fundamental_context": context,
+    }
+    zh_prompt = analyzer._format_prompt(prompt_context, "测试", news_context=None)
+    en_prompt = analyzer._format_prompt(prompt_context, "测试", news_context=None, report_language="en")
+
+    assert "无可用现金分红，DDM 不可用" in zh_prompt
+    assert "零增长情景" not in zh_prompt
+    assert "no TTM cash dividend, DDM unavailable" in en_prompt
+    assert "zero-growth scenario" not in en_prompt
+
+
+def test_price_only_input_returns_insufficient_data_and_skips_prompt_table():
+    context = {
+        "valuation": {"status": "not_supported", "data": {}},
+        "growth": {"status": "not_supported", "data": {}},
+        "earnings": {"status": "not_supported", "data": {}},
+    }
+
+    metrics = compute_valuation_metrics(context, price=15.0)
+    assert metrics["status"] == "insufficient_data"
+    assert metrics["price"] == 15.0
+
+    with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
+        analyzer = GeminiAnalyzer()
+    prompt = analyzer._format_prompt(
+        {
+            "code": "000001",
+            "stock_name": "指数",
+            "date": "2026-03-16",
+            "today": {"close": 15.0},
+            "fundamental_context": context,
+        },
+        "指数",
+        news_context=None,
+    )
+    assert "代码计算估值指标" not in prompt

@@ -737,7 +737,12 @@ def _handle_get_stock_info(stock_code: str) -> dict:
             quote = quote_getter(stock_code, **({"analysis_target": target} if target is not None else {}))
         except Exception as exc:
             logger.warning("get_stock_info realtime quote failed for %s: %s", stock_code, exc)
-    quote_payload = _evaluate_realtime_quote(stock_code, quote, target) if quote is not None else {}
+    quote_payload: Dict[str, Any] = {}
+    if quote is not None:
+        try:
+            quote_payload = _evaluate_realtime_quote(stock_code, quote, target)
+        except Exception as exc:
+            logger.warning("get_stock_info quote session check failed for %s: %s", stock_code, exc)
     quote_ineligible = bool(
         quote_payload.get("is_stale_for_session")
         or quote_payload.get("is_unverified_for_session")

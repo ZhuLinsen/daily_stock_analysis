@@ -167,7 +167,22 @@ def compute_valuation_metrics(
     }
 
     core_complete = bool(pe and pb and growth_yoy is not None and current_price is not None)
-    has_any_value = any(value is not None for key, value in metrics.items() if key != "pe_band") or pe_band is not None
+    value_keys = (
+        "pe_ratio",
+        "pb_ratio",
+        "eps",
+        "book_value_per_share",
+        "growth_yoy_pct",
+        "roe_pct",
+        "dividend_yield_pct",
+        "ttm_cash_dividend_per_share",
+        "peg_ratio",
+        "graham_number",
+        "ddm_growth_assumption_pct",
+        "ddm_fair_value",
+        "ddm_upside_pct",
+    )
+    has_any_value = any(metrics.get(key) is not None for key in value_keys) or pe_band is not None
     if not has_any_value:
         status = "insufficient_data"
     elif core_complete:

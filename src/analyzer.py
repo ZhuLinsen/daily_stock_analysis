@@ -5480,16 +5480,15 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 else "N/A"
             )
             ddm_basis = valuation_metrics.get("ddm_growth_basis")
-            ddm_basis_zh = (
-                "净利润同比增速假设（限制 0~6%）"
-                if ddm_basis == "net_profit_yoy_capped_0_6"
-                else "增速缺失，按 0% 零增长情景"
-            )
-            ddm_basis_en = (
-                "net profit YoY growth assumption (capped 0-6%)"
-                if ddm_basis == "net_profit_yoy_capped_0_6"
-                else "growth missing, zero-growth scenario"
-            )
+            if ddm_basis == "net_profit_yoy_capped_0_6":
+                ddm_basis_zh = "净利润同比增速假设（限制 0~6%）"
+                ddm_basis_en = "net profit YoY growth assumption (capped 0-6%)"
+            elif ddm_basis == "zero_growth_assumption":
+                ddm_basis_zh = "增速缺失，按 0% 零增长情景"
+                ddm_basis_en = "growth missing, zero-growth scenario"
+            else:
+                ddm_basis_zh = "无可用现金分红，DDM 不可用"
+                ddm_basis_en = "no TTM cash dividend, DDM unavailable"
             raw_center_pe = pe_band.get("raw_center_pe")
             if pe_band.get("mid_pe") is None:
                 pe_clamp_zh = "PE 带不可用"
