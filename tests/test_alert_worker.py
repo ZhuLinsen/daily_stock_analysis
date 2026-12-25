@@ -787,6 +787,29 @@ class AlertWorkerTestCase(unittest.TestCase):
         self.assertTrue(all(item["data_timestamp"] is None for item in triggers))
         notifier.send_with_results.assert_called_once()
 
+    def test_legacy_rule_with_infinite_ttl_keeps_polling_behavior(self) -> None:
+        legacy_rules = (
+            '[{"stock_code":"600519","alert_type":"price_cross","direction":"above","price":1800,"ttl_hours":"Infinity"},'
+            '{"stock_code":"300750","alert_type":"price_cross","direction":"above","price":10}]'
+        )
+
+        async def _quote(_monitor, _stock_code):
+            return SimpleNamespace(price=1900.0)
+
+        worker = AlertWorker(
+            config_provider=lambda: self._config(legacy_rules),
+            service=self.service,
+            notifier=self._notifier(),
+        )
+        with patch("src.agent.events.EventMonitor._get_realtime_quote", new=_quote):
+            stats = worker.run_once()
+
+        self.assertEqual(stats["loaded"], 2)
+        self.assertEqual(stats["triggered"], 2)
+        self.assertEqual(worker.get_rule_sources(self._config(legacy_rules)), {
+            "legacy_configured": 2, "legacy_effective": 2,
+        })
+
     def test_legacy_json_parse_failure_does_not_crash_or_block_persisted_rules(self) -> None:
         before = self.env_path.read_text(encoding="utf-8")
         self._create_rule(target="600519")

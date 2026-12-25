@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional
@@ -127,6 +128,11 @@ class AlertService:
         if not payload:
             raise AlertServiceError("No fields provided for update")
         self._validate_rule_update_payload(payload)
+        if set(payload) == {"enabled"} and payload.get("enabled") is False:
+            updated = self.repo.update_rule(rule_id, {"enabled": False})
+            if updated is None:
+                raise AlertNotFoundError(f"Alert rule not found: {rule_id}")
+            return self._serialize_rule(updated)
 
         merged = self._serialize_rule_base(row)
         merged.update(payload)
@@ -1002,10 +1008,14 @@ class AlertService:
 
     @staticmethod
     def _positive_float(value: Any, field_name: str) -> float:
+        if isinstance(value, bool):
+            raise AlertServiceError(f"invalid {field_name}: {value}")
         try:
             number = float(value)
         except (TypeError, ValueError) as exc:
             raise AlertServiceError(f"invalid {field_name}: {value}") from exc
+        if not math.isfinite(number):
+            raise AlertServiceError(f"{field_name} must be finite")
         if number <= 0:
             raise AlertServiceError(f"{field_name} must be > 0")
         return number
