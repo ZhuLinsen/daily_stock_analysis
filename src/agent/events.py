@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -88,7 +89,7 @@ def _read_quote_float(quote: Any, *field_names: str) -> Optional[float]:
             except Exception:
                 raw_value = None
 
-        if raw_value is None:
+        if raw_value is None or isinstance(raw_value, bool):
             continue
 
         if isinstance(raw_value, str):
@@ -99,9 +100,11 @@ def _read_quote_float(quote: Any, *field_names: str) -> Optional[float]:
                 continue
 
         try:
-            return float(raw_value)
+            value = float(raw_value)
         except (TypeError, ValueError):
             continue
+        if math.isfinite(value):
+            return value
 
     return None
 

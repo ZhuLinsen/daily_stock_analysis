@@ -15,6 +15,8 @@
 """
 
 import logging
+from contextvars import ContextVar
+from http.client import RemoteDisconnected
 import time
 from threading import RLock
 from dataclasses import dataclass, field
@@ -22,6 +24,38 @@ from typing import Optional, Dict, Any, Union
 from enum import Enum
 
 logger = logging.getLogger(__name__)
+
+
+# Direct callers still receive None. A manager call captures only a bounded reason code.
+_chip_reason = ContextVar("chip_reason", default=None)
+
+
+def chip_unavailable(reason: str) -> None:
+    if _chip_reason.get() is not None:
+        _chip_reason.set(reason)
+
+
+def chip_error_code(error: Exception) -> str:
+    """Classify transport failures without including provider payloads or credentials."""
+    from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout
+
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, (RemoteDisconnected, ConnectionError, RequestsConnectionError, TimeoutError, Timeout)):
+            return "ConnectionFailure"
+        error = error.__cause__ or error.__context__
+    return "ProviderError"
+
+
+def fetch_chip_with_reason(fetch_chip, stock_code: str):
+    token = _chip_reason.set("empty")
+    try:
+        result = fetch_chip(stock_code)
+        return result, _chip_reason.get()
+    finally:
+        _chip_reason.reset(token)
+
 
 
 # ============================================
@@ -209,17 +243,17 @@ class ChipDistribution:
     source: str = "akshare"
     
     # 获利情况
-    profit_ratio: float = 0.0     # 获利比例(0-1)
+    profit_ratio: Optional[float] = 0.0     # 获利比例(0-1)
     avg_cost: float = 0.0         # 平均成本
     
     # 筹码集中度
     cost_90_low: float = 0.0      # 90%筹码成本下限
     cost_90_high: float = 0.0     # 90%筹码成本上限
-    concentration_90: float = 0.0  # 90%筹码集中度（越小越集中）
+    concentration_90: Optional[float] = 0.0  # 90%筹码集中度（越小越集中）
     
     cost_70_low: float = 0.0      # 70%筹码成本下限
     cost_70_high: float = 0.0     # 70%筹码成本上限
-    concentration_70: float = 0.0  # 70%筹码集中度
+    concentration_70: Optional[float] = 0.0  # 70%筹码集中度
     
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -247,6 +281,9 @@ class ChipDistribution:
         """
         status_parts = []
         
+        if self.profit_ratio is None or self.concentration_90 is None:
+            return "筹码数据不完整"
+
         # 获利比例分析
         if self.profit_ratio >= 0.9:
             status_parts.append("获利盘极高(获利盘>90%)")
@@ -317,7 +354,7 @@ class CircuitBreaker:
         self.cooldown_seconds = cooldown_seconds
         self.half_open_max_calls = half_open_max_calls
         
-        # 各数据源状态 {source_name: {state, failures, last_failure_time, half_open_calls}}
+        # probe_tokens 只保存当前轮次仍在途、需要核验归属的请求。
         self._states: Dict[str, Dict[str, Any]] = {}
         self._lock = RLock()
     
@@ -328,14 +365,16 @@ class CircuitBreaker:
                 'state': self.CLOSED,
                 'failures': 0,
                 'last_failure_time': 0.0,
-                'half_open_calls': 0
+                'half_open_calls': 0,
+                'probe_tokens': set(),
             }
         return self._states[source]
     
-    def is_available(self, source: str) -> bool:
+    def is_available(self, source: str, *, probe_token: Optional[object] = None) -> bool:
         """
         检查数据源是否可用
-        
+
+        传入每次请求独有的 probe_token 时，归还名额或上报结果必须使用同一标识。
         返回 True 表示可以尝试请求
         返回 False 表示应跳过该数据源
         """
@@ -343,13 +382,11 @@ class CircuitBreaker:
             state = self._get_state_locked(source)
             current_time = time.time()
 
-            if state['state'] == self.CLOSED:
-                return True
-
             if state['state'] == self.OPEN:
                 # 检查冷却时间
                 time_since_failure = current_time - state['last_failure_time']
-                if time_since_failure >= self.cooldown_seconds:
+                cooldown = state.get('cooldown_seconds', self.cooldown_seconds)
+                if time_since_failure >= cooldown:
                     # 冷却完成，进入半开状态（不预占名额，由 HALF_OPEN 分支统一管理）
                     state['state'] = self.HALF_OPEN
                     state['half_open_calls'] = 0
@@ -357,61 +394,98 @@ class CircuitBreaker:
                     logger.info(f"[CircuitBreaker] {source} cooldown complete, entering half-open state")
                     # Fall through to HALF_OPEN check below
                 else:
-                    remaining = self.cooldown_seconds - time_since_failure
+                    remaining = cooldown - time_since_failure
                     logger.debug(f"[CircuitBreaker] {source} is open, remaining cooldown: {remaining:.0f}s")
                     return False
 
             if state['state'] == self.HALF_OPEN:
-                if state['half_open_calls'] < self.half_open_max_calls:
-                    state['half_open_calls'] += 1
-                    return True
-                # 所有探测名额已用完；若冷却时间再次到期仍未收到
-                # record_success/record_failure 回调，重置名额允许重新探测，
-                # 避免永久卡在 HALF_OPEN。
-                time_since_failure = current_time - state['last_failure_time']
-                if time_since_failure >= self.cooldown_seconds:
-                    state['half_open_calls'] = 1
-                    state['last_failure_time'] = current_time
+                if state['half_open_calls'] >= self.half_open_max_calls:
+                    if current_time - state['last_failure_time'] < self.cooldown_seconds:
+                        return False
+                    # 超时重探：过期请求不再拥有新一轮的探测名额。
+                    state['half_open_calls'] = 0
+                    state['probe_tokens'].clear()
                     logger.info(f"[CircuitBreaker] {source} half-open probe timed out, re-probing")
-                    return True
-                return False
+                # 全部名额归还后，下次真正探测应有完整的超时窗口。
+                if state['half_open_calls'] == 0:
+                    state['last_failure_time'] = current_time
+                state['half_open_calls'] += 1
 
+            # CLOSED 请求也可能晚于熔断、恢复甚至下一轮探测才返回。
+            if probe_token is not None:
+                state['probe_tokens'].add(probe_token)
             return True
-    
-    def record_inconclusive(self, source: str) -> None:
+
+    def _consume_attempt_locked(self, source: str, probe_token: Optional[object]) -> Optional[Dict[str, Any]]:
+        """在状态更新所持的锁内一次性核销请求；过期或已归还的请求不能再改变状态。"""
+        if probe_token is None:
+            return self._get_state_locked(source)  # 保留未使用请求标识的调用方式。
+        state = self._states.get(source)
+        if state is None or probe_token not in state['probe_tokens']:
+            return None
+        state['probe_tokens'].remove(probe_token)
+        return state
+
+    def release_unused_probe(self, source: str, probe_token: object) -> None:
+        """归还本次请求未使用的半开名额，不重置失败计数，也不重新冷却。"""
+        if probe_token is None:
+            return
+        with self._lock:
+            state = self._consume_attempt_locked(source, probe_token)
+            if state is not None and state['state'] == self.HALF_OPEN:
+                state['half_open_calls'] -= 1
+
+    def acquire_for_call(self, source: str, reservation: object) -> Optional[object]:
+        """拿到调用锁后，原子地将排队名额换成本轮调用标识；未获准则返回 None。"""
+        # 等锁期间可能熔断、恢复或已有其他探测者。只归还自己的旧名额，
+        # 复用原有准入规则；同一把 RLock 保证归还和重新申请之间不会被抢占。
+        with self._lock:
+            self.release_unused_probe(source, reservation)
+            token = object()
+            return token if self.is_available(source, probe_token=token) else None
+
+    def record_inconclusive(self, source: str, *, probe_token: Optional[object] = None) -> None:
         """记录不确定的探测结果（如返回 None）。
 
         仅影响 HALF_OPEN 状态：将其转回 OPEN 以便冷却后重新探测。
         CLOSED 状态下为空操作，不影响失败计数。
         """
         with self._lock:
-            state = self._get_state_locked(source)
-            if state['state'] == self.HALF_OPEN:
+            state = self._consume_attempt_locked(source, probe_token)
+            if state is not None and state['state'] == self.HALF_OPEN and state['half_open_calls'] > 0:
                 state['state'] = self.OPEN
                 state['half_open_calls'] = 0
+                state['probe_tokens'].clear()
                 state['last_failure_time'] = time.time()
                 logger.info(f"[CircuitBreaker] {source} half-open probe inconclusive, re-entering cooldown")
 
-    def record_success(self, source: str) -> None:
+    def record_success(self, source: str, *, probe_token: Optional[object] = None) -> None:
         """记录成功请求"""
         with self._lock:
-            state = self._get_state_locked(source)
+            state = self._consume_attempt_locked(source, probe_token)
+            if state is None:
+                return
 
             if state['state'] == self.HALF_OPEN:
-                # 半开状态下成功，完全恢复
+                # 只有半开恢复才结束整轮探测；正常状态下其他并发请求仍有效。
+                state['probe_tokens'].clear()
                 logger.info(f"[CircuitBreaker] {source} half-open request succeeded, recovered")
 
             # 重置状态
             state['state'] = self.CLOSED
             state['failures'] = 0
             state['half_open_calls'] = 0
-    
-    def record_failure(self, source: str, error: Optional[str] = None) -> None:
+
+    def record_failure(self, source: str, error: Optional[str] = None, *,
+                       probe_token: Optional[object] = None, cooldown_seconds: Optional[float] = None) -> None:
         """记录失败请求"""
         with self._lock:
-            state = self._get_state_locked(source)
+            state = self._consume_attempt_locked(source, probe_token)
+            if state is None:
+                return
             current_time = time.time()
 
+            state['cooldown_seconds'] = self.cooldown_seconds if cooldown_seconds is None else cooldown_seconds
             state['failures'] += 1
             state['last_failure_time'] = current_time
 
@@ -419,16 +493,18 @@ class CircuitBreaker:
                 # 半开状态下失败，继续熔断
                 state['state'] = self.OPEN
                 state['half_open_calls'] = 0
+                state['probe_tokens'].clear()
                 logger.warning(
                     f"[CircuitBreaker] {source} half-open request failed, "
-                    f"keeping circuit open for {self.cooldown_seconds}s"
+                    f"keeping circuit open for {state['cooldown_seconds']}s"
                 )
             elif state['failures'] >= self.failure_threshold:
-                # 达到阈值，进入熔断
+                # 熔断前放行的在途请求不再有权结算后续探测。
                 state['state'] = self.OPEN
+                state['probe_tokens'].clear()
                 logger.warning(
                     f"[CircuitBreaker] {source} failed {state['failures']} consecutive times, "
-                    f"opening circuit (cooldown {self.cooldown_seconds}s)"
+                    f"opening circuit (cooldown {state['cooldown_seconds']}s)"
                 )
                 if error:
                     logger.warning(f"[CircuitBreaker] Last error: {error}")

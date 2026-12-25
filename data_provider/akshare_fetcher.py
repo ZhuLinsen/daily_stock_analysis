@@ -50,7 +50,7 @@ from src.services.stock_list_parser import ParseStatus, parse_analysis_target
 from .base import BaseFetcher, DataFetchError, RateLimitError, STANDARD_COLUMNS, is_bse_code, is_st_stock, is_kc_cy_stock, normalize_stock_code
 from .board_rankings import BOARD_MOVERS_SAMPLE_SOURCE, is_broad_hotspot_board
 from .realtime_types import (
-    UnifiedRealtimeQuote, ChipDistribution, RealtimeSource,
+    UnifiedRealtimeQuote, ChipDistribution, RealtimeSource, chip_unavailable, chip_error_code,
     get_realtime_circuit_breaker, get_chip_circuit_breaker,
     safe_float, safe_int  # 使用统一的类型转换函数
 )
@@ -1942,17 +1942,17 @@ class AkshareFetcher(BaseFetcher):
         # 美股没有筹码分布数据（Akshare 不支持）
         if _is_us_code(stock_code):
             logger.debug(f"[API Skip] {stock_code} is a US stock, no chip distribution data")
-            return None
+            return chip_unavailable('Unsupported')
 
         # 港股没有筹码分布数据（stock_cyq_em 是 A 股专属接口）
         if _is_hk_code(stock_code):
             logger.debug(f"[API Skip] {stock_code} is an HK stock, no chip distribution data")
-            return None
+            return chip_unavailable('Unsupported')
 
         # ETF/指数没有筹码分布数据
         if _is_etf_code(stock_code):
             logger.debug(f"[API Skip] {stock_code} is an ETF/index, no chip distribution data")
-            return None
+            return chip_unavailable('Unsupported')
         
         try:
             # 防封禁策略
@@ -1991,6 +1991,8 @@ class AkshareFetcher(BaseFetcher):
                 concentration_70=safe_float(latest.get('70集中度')),
             )
             
+            if None in (chip.avg_cost, chip.profit_ratio, chip.concentration_90, chip.concentration_70):
+                return chip_unavailable("empty")
             logger.info(
                 f"[Chip Distribution] {stock_code} date={chip.date}: profit_ratio={chip.profit_ratio:.1%}, "
                 f"avg_cost={chip.avg_cost}, 90%_concentration={chip.concentration_90:.2%}, "
@@ -1999,8 +2001,9 @@ class AkshareFetcher(BaseFetcher):
             return chip
             
         except Exception as e:
-            logger.error(f"[API Error] Failed to fetch chip distribution for {stock_code}: {e}")
-            return None
+            reason = chip_error_code(e)
+            logger.warning("Chip distribution failed for %s (%s)", stock_code, reason)
+            return chip_unavailable(reason)
     
     def get_enhanced_data(self, stock_code: str, days: int = 60) -> Dict[str, Any]:
         """

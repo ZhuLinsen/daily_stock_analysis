@@ -251,7 +251,7 @@ P5 支持的 `alert_type` 与 `parameters`：
 - 边缘触发包含前一根刚好等于阈值或零轴的情况：`above` / `bullish_cross` 使用 `prev <= threshold < current`，`below` / `bearish_cross` 使用 `prev >= threshold > current`。
 - partial bar 过滤按已映射市场与未映射回退两条分支处理，均在整列可解析日期上过滤（行序无关仅适用于可解析日期；缺少可解析日期的 `NaT`/不可解析行仍按既定物理尾行兜底并被保留或丢弃）：已映射市场（`cn`/`hk`/`us`/`jp`/`kr`/`tw`）使用对应市场时区与交易日历（启用 `exchange_calendars` 时取 `get_effective_trading_date`，否则按收盘时间回退）过滤晚于 `effective_date` 的行（收盘前遇到不可解析尾行亦丢弃）；未映射市场（如未传 `stock_code`）回退到服务器本地时间 `< 16:00`，遇到不可解析尾行时丢弃并按整列日期过滤等于本地今日的行；对混合日期格式列，仅对向量化解析失败的非空元素回退逐项解析，不改写已成功解析的日期。
 - `src/services/alert_indicators.py` 自行归一化 OHLCV 并计算 MA、RSI、MACD、KDJ、CCI，不依赖 fetcher 预计算的 MA5/MA10/MA20。
-- RSI 使用共享的 `src/utils/rsi.py`（`wilder_rsi`，基于 `fin-primitives`，与 TA-Lib 一致）：`avg_gain` / `avg_loss` 先以前 `period` 个涨跌幅的简单均值起算，之后按 Wilder's SMMA 递推（`alpha=1/period`，即 `avg = (avg * (period - 1) + 当前值) / period`），不使用 rolling SMA。告警穿越判断使用 `fill_warmup=False`，预热期为 NaN，不参与穿越判断。
+- RSI 使用共享的 `src/utils/rsi.py`（`wilder_rsi`，基于 TA-Lib，未安装时使用等价的 NumPy 回退）：`avg_gain` / `avg_loss` 先以前 `period` 个涨跌幅的简单均值起算，之后按 Wilder's SMMA 递推（`alpha=1/period`，即 `avg = (avg * (period - 1) + 当前值) / period`），不使用 rolling SMA。平盘时两个均值按相同比例衰减，RSI 保持上一根的值。告警穿越判断使用 `fill_warmup=False`，预热期为 NaN，不参与穿越判断。
 - MACD 使用 `EMA(fast_period) - EMA(slow_period)` 得到 DIF，DEA 为 DIF 的 `EMA(signal_period)`；金叉/死叉比较 DIF-DEA 相对 0 的边缘穿越。
 - KDJ 使用最近 `period` 日最高/最低价计算 RSV，并用 `alpha=1/k_period`、`alpha=1/d_period` 的 EMA 得到 K/D；金叉/死叉比较 K-D 相对 0 的边缘穿越。
 - CCI 使用典型价格 `(high + low + close) / 3`，按 `period` 日均值和平均绝对偏差计算 `(TP - MA(TP)) / (0.015 * mean_deviation)`。
