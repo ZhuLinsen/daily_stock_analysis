@@ -1,0 +1,78 @@
+name: Human review declaration
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, edited, synchronize, ready_for_review, converted_to_draft, closed]
+  workflow_dispatch:
+
+permissions:
+  pull-requests: read
+  statuses: write
+
+jobs:
+  declaration:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: human-review-${{ github.event.pull_request.head.sha || github.run_id }}
+      cancel-in-progress: false
+    steps:
+      # Use only API metadata and the workflow from the trusted base. Never
+      # check out a PR or interpolate contributor text into executable code.
+      - uses: actions/github-script@v8
+        with:
+          retries: 3
+          script: |
+            function confirmed(body) {
+              const declarations = [];
+              let fence = null;
+              for (const line of (body || '').replace(/<!--[\s\S]*?(?:-->|$)/g, '').split(/\r?\n/)) {
+                if (fence) {
+                  const end = line.trim();
+                  if (end.length >= fence.length && [...end].every(c => c === fence[0])) fence = null;
+                  continue;
+                }
+                const start = line.match(/^ {0,3}(\x60{3,}|~{3,})/);
+                if (start) {
+                  fence = start[1];
+                  continue;
+                }
+                const task = line.match(/^ {0,3}[-*+] \[([ xX])\]\s+(.+)$/);
+                if (!task) continue;
+                const label = task[2].replace(/[*_\x60]/g, '').trim();
+                if (/^真人核验(?:（必填\s*\/\s*Required）)?\s*[:：]\s*我已逐行阅读并理解本次全部 git diff/i.test(label)
+                    || /^Human review(?: \(required\))?\s*[:：]\s*I have read and understood every line of the final git diff/i.test(label)
+                    || /^The human author has reviewed the complete diff, verified the key behavior and accepted maintenance responsibility\.?$/i.test(label)) {
+                  declarations.push(task[1].toLowerCase() === 'x');
+                }
+              }
+              return declarations.length === 1 && declarations[0];
+            }
+
+            const repo = context.repo;
+            const event = context.payload.pull_request;
+            const publish = (sha, state, description) => github.rest.repos.createCommitStatus({
+              ...repo, sha, state, description, context: 'human-review',
+              target_url: context.serverUrl + '/' + repo.owner + '/' + repo.repo + '/blob/main/.github/PULL_REQUEST_TEMPLATE.md',
+            });
+            if (event && context.payload.action !== 'closed') {
+              await publish(event.head.sha, 'pending', 'Checking the current human review declaration');
+            }
+            // Target events run on the base SHA. Explicitly publish to the PR
+            // head and read current declarations even when rerunning old events.
+            const pulls = await github.paginate(github.rest.pulls.list, {
+              ...repo, state: 'open', base: 'main', per_page: 100,
+            });
+            const heads = new Map();
+            for (const pr of pulls) {
+              const sha = pr.head.sha;
+              if (event && sha !== event.head.sha) continue;
+              // Commit statuses are shared by PRs with the same head.
+              heads.set(sha, (heads.get(sha) ?? true) && confirmed(pr.body));
+            }
+            for (const [sha, ok] of heads) {
+              await publish(sha, ok ? 'success' : 'failure',
+                ok ? 'Human review declared' : '请在 PR 正文勾选真人核验 / Check Human review in the PR description');
+            }

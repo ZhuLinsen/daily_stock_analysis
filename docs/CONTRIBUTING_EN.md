@@ -58,7 +58,11 @@ Use the PR title to describe what changes when it lands. Explain who benefits, w
 Following mainstream open-source practices (such as Ghostty, LLVM, curl, and the Rust ecosystem), this project takes a **"welcome assistance, require human ownership, keep friction low"** approach:
 
 - **Human review & ownership are required**: AI-assisted coding and test drafting are welcome, but the human submitter must **read and understand every line of the `git diff`**, verify key behavior, be able to explain the changes without AI, and take full responsibility for correctness and follow-up maintenance.
-- **No unnecessary bureaucracy for genuine contributors**: We do not require lengthy AI questionnaires, special commit trailers (please do not add AI `Co-Authored-By` trailers), or rigid prose-checking CI gates—simply complete the brief AI disclosure and human-review checkbox in the PR template.
+- **Required for merging**. After reviewing the changes yourself, check the human review box in the PR description. Keep the template wording or replace that line with the English equivalent below. Missing, unchecked or duplicate declarations fail `human-review`. Saving an edit rechecks the description without a new commit. Review any further changes yourself. Please omit AI `Co-Authored-By` trailers.
+
+  ```markdown
+  - [ ] **Human review (required)**: I have read and understood every line of the final `git diff`, can explain the change independently, and take maintenance responsibility.
+  ```
 - **PRs that may be closed directly without deep review**:
   1. Unreviewed autonomous AI PRs, or drive-by bots/agents batch-opening PRs across open issues;
   2. Commercial/promotional PRs, links with marketing tracking parameters (e.g. `utm_*`), or undisclosed transmission of user data to third-party services;
