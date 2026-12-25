@@ -66,13 +66,17 @@ def test_manual_backfill_checks_only_explicit_declarations():
     valid = [
         CHECKED,
         "intro\r\n" + CHECKED.replace("[x]", "[X]"),
+        CHECKED.replace("必填 / Required", "必填"),
+        "- [x] 真人已逐行阅读并理解全部 diff，能独立解释改动并承担维护责任。",
         "- [x] **Human review (required)**: I have read and understood every line of the final "
         "`git diff`, can explain the change independently, and take maintenance responsibility.",
         "- [x] The human author has reviewed the complete diff, verified the key behavior "
         "and accepted maintenance responsibility.",
     ]
     invalid = [
-        None, "", BOX, "- [x] AI assistance used", "- [x] Human review: pending",
+        None, "", BOX, BOX.replace("必填 / Required", "必填"),
+        "- [ ] 真人已逐行阅读并理解全部 diff，能独立解释改动并承担维护责任。",
+        "- [x] AI assistance used", "- [x] Human review: pending",
         "- [x] Tests passed\n" + BOX, CHECKED + "\n" + BOX, "> " + CHECKED,
         "    " + CHECKED, "<!--\n" + CHECKED + "\n-->", "```md\n" + CHECKED + "\n```",
         "~~~\n" + CHECKED + "\n~~~", "~~" + CHECKED + "~~",

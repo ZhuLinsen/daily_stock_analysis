@@ -42,7 +42,8 @@ jobs:
                 const task = line.match(/^ {0,3}[-*+] \[([ xX])\]\s+(.+)$/);
                 if (!task) continue;
                 const label = task[2].replace(/[*_\x60]/g, '').trim();
-                if (/^真人核验(?:（必填\s*\/\s*Required）)?\s*[:：]\s*我已逐行阅读并理解本次全部 git diff/i.test(label)
+                if (/^真人核验(?:（必填(?:\s*\/\s*Required)?）)?\s*[:：]\s*我已逐行阅读并理解本次全部 git diff/i.test(label)
+                    || /^真人已逐行阅读并理解全部 diff，能独立解释改动并承担维护责任。/i.test(label)
                     || /^Human review(?: \(required\))?\s*[:：]\s*I have read and understood every line of the final git diff/i.test(label)
                     || /^The human author has reviewed the complete diff, verified the key behavior and accepted maintenance responsibility\.?$/i.test(label)) {
                   declarations.push(task[1].toLowerCase() === 'x');
