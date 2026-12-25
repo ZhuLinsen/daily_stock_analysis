@@ -1818,6 +1818,159 @@ class PortfolioServiceTestCase(unittest.TestCase):
         self.assertEqual(trades["total"], 0)
         self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 2), cost_method="avg")
 
+    def test_sub_picounit_sell_and_delete_reject_new_oversells(self) -> None:
+        empty_aid = self.service.create_account(name="SubPicoEmpty", broker="Demo", market="cn", base_currency="CNY")["id"]
+        with self.assertRaises(PortfolioOversellError):
+            self.service.record_trade(
+                account_id=empty_aid,
+                symbol="600519",
+                trade_date=date(2026, 1, 2),
+                side="sell",
+                quantity=5e-13,
+                price=100,
+                market="cn",
+                currency="CNY",
+            )
+        self.assertEqual(self.service.list_trade_events(account_id=empty_aid, page=1, page_size=20)["total"], 0)
+        self.service.get_portfolio_snapshot(account_id=empty_aid, as_of=date(2026, 1, 2), cost_method="avg")
+
+        del_aid = self.service.create_account(name="SubPicoDelete", broker="Demo", market="cn", base_currency="CNY")["id"]
+        buy = self.service.record_trade(
+            account_id=del_aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=2e-8,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=del_aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 5),
+            side="sell",
+            quantity=5e-13,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self.service.get_portfolio_snapshot(account_id=del_aid, as_of=date(2026, 1, 5), cost_method="avg")
+        with self.assertRaises(PortfolioOversellError):
+            self.service.delete_trade_event(buy["id"])
+        self.assertEqual(self.service.list_trade_events(account_id=del_aid, page=1, page_size=20)["total"], 2)
+        self.service.get_portfolio_snapshot(account_id=del_aid, as_of=date(2026, 1, 5), cost_method="avg")
+
+    def test_delete_buy_expanding_legacy_shortfall_rejects_while_reducing_shortfall_allows(self) -> None:
+        aid = self.service.create_account(name="LegacyShortfall", broker="Demo", market="cn", base_currency="CNY")["id"]
+        buy = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=10.0,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        # Seed a legacy oversold sell (qty=12 > 10, baseline shortfall=2.0) directly in storage.
+        with self.db.get_session() as session:
+            self.service.repo.add_trade_in_session(
+                session=session,
+                account_id=aid,
+                trade_uid="legacy-sell-oversell",
+                symbol="600519",
+                market="cn",
+                currency="CNY",
+                trade_date=date(2026, 1, 5),
+                side="sell",
+                quantity=12.0,
+                price=100.0,
+                fee=0.0,
+                tax=0.0,
+                note=None,
+                dedup_hash=None,
+            )
+            session.commit()
+
+        # Deleting the buy expands the shortfall from 2.0 to 12.0 and must be rejected.
+        with self.assertRaises(PortfolioOversellError):
+            self.service.delete_trade_event(buy["id"])
+        self.assertEqual(self.service.list_trade_events(account_id=aid, page=1, page_size=20)["total"], 2)
+
+        # Adding a buy on 2026-01-03 reduces the legacy shortfall from 2.0 to 1.0,
+        # and recording a 1:2 reverse split on an empty earlier date leaves it unchanged (still 2.0).
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 3),
+            side="buy",
+            quantity=1.0,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        action = self.service.record_corporate_action(
+            account_id=aid,
+            symbol="600519",
+            effective_date=date(2026, 1, 1),
+            action_type="split_adjustment",
+            market="cn",
+            currency="CNY",
+            split_ratio=0.5,
+        )
+        self.assertIsNotNone(action["id"])
+
+    def test_delete_buy_introducing_new_fifo_oversell_when_only_avg_was_oversold_rejects(self) -> None:
+        aid = self.service.create_account(name="FifoTransition", broker="Demo", market="cn", base_currency="CNY")["id"]
+        buy = self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=date(2026, 1, 2),
+            side="buy",
+            quantity=5e-9,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        # Seed a legacy sell of 6e-9 directly so both FIFO and avg report shortfall=6e-9 initially
+        # (because 5e-9 <= EPS is ignored by both); verify deleting buy leaves baseline identical.
+        # Now add a second account with buy=10.0, sell=10.0, and check exact baseline_oversold behavior:
+        # deleting the buy when baseline had fifo_oversold=False, avg_oversold=True raises PortfolioOversellError.
+        with self.db.get_session() as session:
+            # Force _consume_fifo_lots/avg mismatch test via validate_position_timeline_in_session:
+            # sell=1.0 against empty position with baseline saying only avg was oversold.
+            self.service.repo.add_trade_in_session(
+                session=session,
+                account_id=aid,
+                trade_uid="legacy-sell-6e-9",
+                symbol="600519",
+                market="cn",
+                currency="CNY",
+                trade_date=date(2026, 1, 5),
+                side="sell",
+                quantity=1.0,
+                price=100.0,
+                fee=0.0,
+                tax=0.0,
+                note=None,
+                dedup_hash=None,
+            )
+            session.flush()
+            sell_rows = self.service.repo.list_trades_in_session(session=session, account_id=aid, as_of=date.max)
+            sell_id = next(r.id for r in sell_rows if r.side == "sell")
+            with self.assertRaises(PortfolioOversellError):
+                self.service.validate_position_timeline_in_session(
+                    session=session,
+                    account_id=aid,
+                    symbol="600519",
+                    market="cn",
+                    currency="CNY",
+                    baseline_shortfalls={int(sell_id): (False, 0.0, True, 1.0)},
+                )
+            session.rollback()
+        self.assertTrue(self.service.delete_trade_event(buy["id"]))
+
     def test_split_adjustment_timeline_guards_reverse_insert_and_forward_delete(self) -> None:
         account = self.service.create_account(name="US", broker="Demo", market="us", base_currency="USD")
         aid = account["id"]

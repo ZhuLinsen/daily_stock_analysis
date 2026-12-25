@@ -33,7 +33,7 @@ except Exception:  # pragma: no cover - optional dependency path
     yf = None
 
 EPS = 1e-8
-SHORTFALL_EPS = 1e-12
+SHORTFALL_REL_TOL = 1e-12
 VALID_MARKETS = {"cn", "hk", "us", "jp", "kr", "tw", "au"}
 PARTIAL_VALUATION_MARKETS = {"jp", "kr", "tw", "au"}
 VALID_COST_METHODS = {"fifo", "avg"}
@@ -58,9 +58,15 @@ def _portfolio_limitations_for_market(market: str) -> List[str]:
     ]
 
 
-def _shortfall_not_expanded(current: float, baseline: float) -> bool:
-    """Treat a shortfall as allowed only when it is not newly introduced or expanded."""
-    return math.isclose(current, baseline, rel_tol=1e-12, abs_tol=SHORTFALL_EPS)
+def _shortfall_not_expanded(
+    current: float,
+    baseline_oversold: bool,
+    baseline: float,
+) -> bool:
+    """Allow an oversell only when the same sell was already oversold and did not expand."""
+    if not baseline_oversold:
+        return False
+    return current <= baseline * (1.0 + SHORTFALL_REL_TOL)
 
 
 def _merge_portfolio_limitations(*groups: Iterable[str]) -> List[str]:
@@ -1124,8 +1130,8 @@ class PortfolioService:
         market: str,
         currency: str,
         strict: bool = True,
-    ) -> Dict[int, Tuple[float, float]]:
-        shortfalls: Dict[int, Tuple[float, float]] = {}
+    ) -> Dict[int, Tuple[bool, float, bool, float]]:
+        shortfalls: Dict[int, Tuple[bool, float, bool, float]] = {}
         self._replay_position_quantities(
             account_id=account_id,
             key=self._position_key(symbol, market, currency, strict=strict),
@@ -1139,7 +1145,7 @@ class PortfolioService:
         self, *, session: Any, account_id: int, symbol: str, market: str, currency: str,
         strict: bool = True,
         validate_from_key: Optional[Tuple[date, int, int]] = None,
-        baseline_shortfalls: Optional[Dict[int, Tuple[float, float]]] = None,
+        baseline_shortfalls: Optional[Dict[int, Tuple[bool, float, bool, float]]] = None,
     ) -> None:
         """Check the staged position and all later sales under both FIFO and avg replay."""
         self._replay_position_quantities(
@@ -1174,8 +1180,8 @@ class PortfolioService:
         as_of_date: date,
         session: Optional[Any] = None,
         validate_from_key: Optional[Tuple[date, int, int]] = None,
-        baseline_shortfalls: Optional[Dict[int, Tuple[float, float]]] = None,
-        shortfalls_out: Optional[Dict[int, Tuple[float, float]]] = None,
+        baseline_shortfalls: Optional[Dict[int, Tuple[bool, float, bool, float]]] = None,
+        shortfalls_out: Optional[Dict[int, Tuple[bool, float, bool, float]]] = None,
     ) -> Tuple[List[Dict[str, Any]], _AvgState]:
         if session is None:
             trades = self.repo.list_trades(account_id, as_of=as_of_date)
@@ -1240,41 +1246,66 @@ class PortfolioService:
             if side != "sell":
                 raise ValueError(f"Unsupported trade side: {event.side}")
 
-            fifo_available = sum(
-                float(lot["remaining_quantity"])
-                for lot in fifo_lots
-                if float(lot["remaining_quantity"]) > EPS
-            )
-            fifo_shortfall = max(0.0, qty - fifo_available)
-            avg_shortfall = max(0.0, qty - float(avg_state.quantity))
+            fifo_copy = [dict(lot) for lot in fifo_lots]
+            fifo_exc: Optional[PortfolioOversellError] = None
+            try:
+                self._consume_fifo_lots(fifo_copy, qty, key[0], event_date)
+                fifo_oversold = False
+                fifo_shortfall = 0.0
+                next_fifo = fifo_copy
+            except PortfolioOversellError as exc:
+                fifo_oversold = True
+                fifo_shortfall = max(0.0, float(exc.requested_quantity) - float(exc.available_quantity))
+                fifo_exc = exc
+                next_fifo = []
+
+            avg_copy = _AvgState(quantity=avg_state.quantity, total_cost=avg_state.total_cost)
+            avg_exc: Optional[PortfolioOversellError] = None
+            try:
+                self._consume_avg_position(avg_copy, qty, key[0], event_date)
+                avg_oversold = False
+                avg_shortfall = 0.0
+                next_avg = avg_copy
+            except PortfolioOversellError as exc:
+                avg_oversold = True
+                avg_shortfall = max(0.0, float(exc.requested_quantity) - float(exc.available_quantity))
+                avg_exc = exc
+                next_avg = _AvgState()
+
             sell_key = int(event_id or 0)
-            if shortfalls_out is not None and sell_key > 0:
-                shortfalls_out[sell_key] = (fifo_shortfall, avg_shortfall)
-
-            should_clamp = shortfalls_out is not None
-            if not should_clamp:
-                if baseline_shortfalls is not None:
-                    base_fifo, base_avg = baseline_shortfalls.get(sell_key, (0.0, 0.0))
-                    should_clamp = (
-                        _shortfall_not_expanded(fifo_shortfall, base_fifo)
-                        and _shortfall_not_expanded(avg_shortfall, base_avg)
+            if shortfalls_out is not None:
+                if sell_key > 0:
+                    shortfalls_out[sell_key] = (
+                        fifo_oversold,
+                        fifo_shortfall,
+                        avg_oversold,
+                        avg_shortfall,
                     )
-                elif validate_from_key is not None and event_key < validate_from_key:
-                    should_clamp = True
-
-            if should_clamp:
-                try:
-                    self._consume_fifo_lots(fifo_lots, qty, key[0], event_date)
-                except PortfolioOversellError:
-                    fifo_lots.clear()
-                try:
-                    self._consume_avg_position(avg_state, qty, key[0], event_date)
-                except PortfolioOversellError:
-                    avg_state.quantity = 0.0
-                    avg_state.total_cost = 0.0
+                fifo_lots = next_fifo
+                avg_state = next_avg
+            elif not fifo_oversold and not avg_oversold:
+                fifo_lots = next_fifo
+                avg_state = next_avg
+            elif baseline_shortfalls is not None:
+                base_fifo_oversold, base_fifo_shortfall, base_avg_oversold, base_avg_shortfall = (
+                    baseline_shortfalls.get(sell_key, (False, 0.0, False, 0.0))
+                )
+                fifo_ok = (not fifo_oversold) or _shortfall_not_expanded(
+                    fifo_shortfall, base_fifo_oversold, base_fifo_shortfall
+                )
+                avg_ok = (not avg_oversold) or _shortfall_not_expanded(
+                    avg_shortfall, base_avg_oversold, base_avg_shortfall
+                )
+                if fifo_ok and avg_ok:
+                    fifo_lots = next_fifo
+                    avg_state = next_avg
+                else:
+                    raise fifo_exc if not fifo_ok else avg_exc
+            elif validate_from_key is not None and event_key < validate_from_key:
+                fifo_lots = next_fifo
+                avg_state = next_avg
             else:
-                self._consume_fifo_lots(fifo_lots, qty, key[0], event_date)
-                self._consume_avg_position(avg_state, qty, key[0], event_date)
+                raise fifo_exc or avg_exc
 
         return fifo_lots, avg_state
 
@@ -1645,6 +1676,8 @@ class PortfolioService:
                     "price_available": price_info.is_available,
                     "data_quality": "partial" if limitations else "ok",
                     "limitations": limitations,
+                    "_raw_avg_cost": avg_cost,
+                    "_raw_last_price": float(last_price),
                 }
             )
 

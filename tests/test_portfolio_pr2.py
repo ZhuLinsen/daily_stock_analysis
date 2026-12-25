@@ -1652,6 +1652,59 @@ class StopLossMissingPriceTestCase(unittest.TestCase):
         self.assertEqual(stop_loss["unavailable_count"], 0)
         self.assertEqual(stop_loss["items"], [])
 
+        from src.services.portfolio_alerts import PortfolioRiskAlert, evaluate_portfolio_risk_alert
+        alert_res = evaluate_portfolio_risk_alert(
+            PortfolioRiskAlert(
+                target_scope="portfolio_account",
+                target=str(aid),
+                alert_type="portfolio_stop_loss",
+                parameters={"mode": "breach"},
+                metadata={"persisted_rule_id": 99, "effective_target": f"account:{aid}"},
+            ),
+            risk_service=self.risk_service,
+        )
+        self.assertFalse(alert_res["triggered"])
+        self.assertEqual(alert_res["observed_value"], 0.0)
+
+        from fastapi.testclient import TestClient
+        from api.app import create_app
+        app = create_app()
+        client = TestClient(app)
+        resp = client.get(f"/api/v1/portfolio/snapshot?account_id={aid}&as_of=2026-01-02&cost_method=fifo")
+        self.assertEqual(resp.status_code, 200)
+        api_positions = resp.json()["accounts"][0]["positions"]
+        self.assertEqual(len(api_positions), 1)
+        self.assertNotIn("_raw_avg_cost", api_positions[0])
+        self.assertNotIn("_raw_last_price", api_positions[0])
+
+    def test_tiny_cost_and_price_rounding_cliff_uses_unrounded_values(self) -> None:
+        aid = self.service.create_account(name="MicroCliff", broker="Demo", market="us", base_currency="USD")["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="AAPL",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=100,
+            price=5.1e-9,
+            market="us",
+            currency="USD",
+        )
+        df = pd.DataFrame(
+            [{"date": date(2026, 1, 2), "open": 4.9e-9, "high": 4.9e-9, "low": 4.9e-9, "close": 4.9e-9, "volume": 1.0, "amount": 4.9e-7, "pct_chg": -3.92}]
+        )
+        self.db.save_daily_data(df, code="AAPL", data_source="test")
+
+        with patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]):
+            report = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
+
+        stop_loss = report["stop_loss"]
+        self.assertFalse(stop_loss["near_alert"])
+        self.assertEqual(stop_loss["triggered_count"], 0)
+        self.assertEqual(stop_loss["near_count"], 0)
+        self.assertEqual(stop_loss["evaluated_count"], 1)
+        self.assertEqual(stop_loss["unavailable_count"], 0)
+        self.assertEqual(stop_loss["items"], [])
+
     def test_all_missing_quotes_reports_zero_evaluated_and_unavailable_symbols(self) -> None:
         aid = self.service.create_account(name="NoQuotes", broker="Demo", market="cn", base_currency="CNY")["id"]
         self.service.record_trade(

@@ -596,8 +596,13 @@ class PortfolioRiskService:
         unavailable_symbols: List[str] = []
         for account in snapshot.get("accounts", []):
             for pos in account.get("positions", []):
+                raw_avg_cost_val = pos.get("_raw_avg_cost")
                 try:
-                    avg_cost = float(pos.get("avg_cost", 0.0) or 0.0)
+                    avg_cost = float(
+                        raw_avg_cost_val
+                        if raw_avg_cost_val is not None
+                        else (pos.get("avg_cost", 0.0) or 0.0)
+                    )
                 except (TypeError, ValueError):
                     continue
                 if math.isfinite(avg_cost) and avg_cost == 0.0:
@@ -612,7 +617,11 @@ class PortfolioRiskService:
                     continue
 
                 price_available = pos.get("price_available")
-                raw_last_price = pos.get("last_price")
+                raw_last_price = (
+                    pos.get("_raw_last_price")
+                    if pos.get("_raw_last_price") is not None
+                    else pos.get("last_price")
+                )
                 parsed_price: Optional[float] = None
                 if raw_last_price is not None:
                     try:
@@ -640,12 +649,13 @@ class PortfolioRiskService:
                 if loss_pct < near_threshold:
                     continue
                 rounded_warn_avg_cost = round(avg_cost, 8)
+                rounded_warn_last_price = round(last_price, 8)
                 warnings.append(
                     {
                         "account_id": account.get("account_id"),
                         "symbol": pos.get("symbol"),
                         "avg_cost": rounded_warn_avg_cost if rounded_warn_avg_cost > 0 else avg_cost,
-                        "last_price": round(last_price, 8),
+                        "last_price": rounded_warn_last_price if rounded_warn_last_price > 0 else last_price,
                         "loss_pct": round(loss_pct, 4),
                         "near_threshold_pct": round(near_threshold, 4),
                         "is_triggered": bool(loss_pct >= stop_loss_pct),
