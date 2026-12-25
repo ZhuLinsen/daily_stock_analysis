@@ -33,14 +33,24 @@ def main() -> int:
         from src.logging_config import setup_logging
 
         # Explicit process settings, including legacy aliases, precede template defaults.
-        env_host = os.getenv("WEBUI_HOST") or os.getenv("API_HOST")
-        env_port = os.getenv("API_PORT") or os.getenv("WEBUI_PORT")
+        env_host = (os.getenv("WEBUI_HOST") or "").strip() or (os.getenv("API_HOST") or "").strip()
+        env_port = (os.getenv("API_PORT") or "").strip() or (os.getenv("WEBUI_PORT") or "").strip()
         setup_env()
         setup_logging(log_prefix="web_server")
 
         # 兼容旧版环境变量名（在 setup_env 加载 .env 之后再读取）
-        host = env_host or os.getenv("API_HOST") or os.getenv("WEBUI_HOST") or "127.0.0.1"
-        port = int(env_port or os.getenv("API_PORT") or os.getenv("WEBUI_PORT") or "8000")
+        host = (
+            env_host
+            or (os.getenv("API_HOST") or "").strip()
+            or (os.getenv("WEBUI_HOST") or "").strip()
+            or "127.0.0.1"
+        )
+        port = int(
+            env_port
+            or (os.getenv("API_PORT") or "").strip()
+            or (os.getenv("WEBUI_PORT") or "").strip()
+            or "8000"
+        )
 
         print(f"正在启动 Web 服务: http://{host}:{port}")
         print(f"API 文档: http://{host}:{port}/docs")

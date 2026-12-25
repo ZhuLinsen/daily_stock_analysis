@@ -43,7 +43,7 @@ daily_stock_analysis/
 
 可将多行配置保存在 Actions 的 `DSA_ENV_FILE` Secret 中。单独设置的非空变量或 Secret 优先，`STOCK_LIST` 还会优先使用运行器注入的值。其余键从文件读取，最后应用工作流原有默认值（单次运行工作流始终强制 `SCHEDULE_ENABLED=false` 与 `RUN_IMMEDIATELY=true`，避免粘贴本地定时配置导致任务常驻挂起或静默跳过分析）。可用 `${NAME}` 引用上方已定义的配置，Webhook 正文模板中的占位符保留给通知程序处理。带引号的多行 `LITELLM_CONFIG_YAML` 会被写入 runner 临时文件（不会写入 `reports/`、`logs/` 等上传产物目录，运行结束自动清理），无论 `LITELLM_CONFIG` 指向何处。请勿将密钥放进 Variables。
 
-Docker Compose 兼容旧配置。若同时设置 `API_PORT` 与 `WEBUI_PORT`，服务、端口映射、健康检查，以及 `main.py`、`server.py`、`webui.py` 均统一采用 `API_PORT` 优先于 `WEBUI_PORT`，缺省 `8000`。直接运行 `python server.py` 仅从进程读取监听参数，缺省仍监听所有网卡。运行 `python webui.py` 时进程参数先于配置文件，默认仅监听本机。桌面端保留监听地址设置。
+Docker Compose 兼容旧配置。`main.py` 与 `webui.py` 均以进程显式端口优先于 `.env` 配置文件；同层级同时设置 `API_PORT` 与 `WEBUI_PORT` 时，Docker Compose、健康检查、`main.py`、`server.py`、`webui.py` 均统一采用 `API_PORT` 优先于 `WEBUI_PORT`（缺省 `8000`），且 Compose `server` 健康检查也会自动适配 `command` 中覆盖的 `--port`。直接运行 `python server.py` 仅从进程读取监听参数，缺省仍监听所有网卡；`python webui.py` 默认仅监听本机；桌面端保留监听地址设置。
 
 ### 1. Fork 本仓库
 

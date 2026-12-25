@@ -106,8 +106,10 @@ def test_docker_port_backward_compatibility() -> None:
     port = "${API_PORT:-${WEBUI_PORT:-8000}}"
     assert server["command"][-1] == port
     assert server["ports"] == [f"{port}:{port}"]
-    assert f"localhost:{port}/api/health" in server["healthcheck"]["test"][1]
-    assert "exit(0)" not in server["healthcheck"]["test"][1]
+    healthcheck_cmd = server["healthcheck"]["test"][1]
+    assert f"PORT=\"$${{PORT:-{port}}}\"" in healthcheck_cmd
+    assert 'http://localhost:$${PORT}/api/health' in healthcheck_cmd
+    assert "exit(0)" not in healthcheck_cmd
     assert "ENV WEBUI_PORT=" not in dockerfile_text
     assert "ENV API_PORT=" not in dockerfile_text
     assert "${API_PORT:-${WEBUI_PORT:-8000}}" in dockerfile_text
@@ -126,7 +128,7 @@ def test_docker_port_backward_compatibility() -> None:
     )
     assert dockerfile_envs.get("WEBUI_HOST") == "0.0.0.0"
 
-    assert 'PORT="${API_PORT:-${WEBUI_PORT:-8000}}"' in dockerfile_text
+    assert 'PORT="${PORT:-${API_PORT:-${WEBUI_PORT:-8000}}}"' in dockerfile_text
     for runtime_overrides, expected_port in (
         ({}, 8000),
         ({"API_PORT": "9321"}, 9321),
@@ -819,3 +821,203 @@ def test_entrypoints_keep_process_aliases_ahead_of_template_defaults():
             runpy.run_path(str(ROOT_DIR / "server.py"), run_name="__main__")
         assert serve.call_args.kwargs["host"] == "localhost"
         assert serve.call_args.kwargs["port"] == 9321
+
+
+def test_process_webui_port_overrides_file_api_port_consistently(tmp_path: Path) -> None:
+    """Explicit process WEBUI_PORT must beat legacy API_PORT from .env across main.py and webui.py."""
+    from types import SimpleNamespace
+
+    import main as main_module
+    import webui
+    from src.config import Config, setup_env
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("API_PORT=9321\nWEBUI_PORT=8000\n", encoding="utf-8")
+
+    # 1. Process WEBUI_PORT=9456 + file API_PORT=9321 (including import-time setup_env() first)
+    Config.reset_instance()
+    try:
+        with patch.dict(
+            os.environ,
+            {"ENV_FILE": str(env_file), "WEBUI_PORT": "9456"},
+            clear=True,
+        ):
+            setup_env()
+            assert "API_PORT" not in os.environ
+            cfg = Config._load_from_env()
+            assert cfg.webui_port == 9456
+            _, resolved_port = main_module._resolve_web_service_bind(
+                SimpleNamespace(host=None, port=None), cfg
+            )
+            assert resolved_port == 9456
+
+        with patch.dict(
+            os.environ,
+            {"ENV_FILE": str(env_file), "WEBUI_PORT": "9456"},
+            clear=True,
+        ), patch("src.logging_config.setup_logging"), patch("uvicorn.run") as serve:
+            webui.main()
+            assert serve.call_args.kwargs["port"] == 9456
+
+        # 2. Even if setup_env is mocked to populate API_PORT, Config._load_from_env keeps process WEBUI_PORT
+        with patch.dict(os.environ, {"WEBUI_PORT": "9456"}, clear=True), patch(
+            "src.config.setup_env",
+            side_effect=lambda: os.environ.setdefault("API_PORT", "9321"),
+        ):
+            assert Config._load_from_env().webui_port == 9456
+
+        # 3. Without process ports, .env API_PORT still takes precedence over .env WEBUI_PORT
+        with patch.dict(os.environ, {"ENV_FILE": str(env_file)}, clear=True):
+            setup_env()
+            assert Config._load_from_env().webui_port == 9321
+
+        # 4. Reload with override=True still loads updated file API_PORT
+        with patch.dict(
+            os.environ,
+            {"ENV_FILE": str(env_file), "WEBUI_PORT": "9456"},
+            clear=True,
+        ):
+            setup_env(override=True)
+            assert Config._load_from_env().webui_port == 9321
+    finally:
+        Config.reset_instance()
+
+
+def test_compose_and_dockerfile_healthcheck_follow_custom_cli_port(tmp_path: Path) -> None:
+    """Compose server healthcheck and Dockerfile HEALTHCHECK must probe an overridden --port."""
+    import http.server
+    import re
+    import shutil
+    import socket
+    import subprocess
+    import sys
+    import threading
+
+    import pytest
+
+    sh_bin = shutil.which("sh")
+    curl_bin = shutil.which("curl")
+    if os.name == "nt" or not sh_bin or not curl_bin:
+        pytest.skip("POSIX sh and curl are required to exercise Docker healthcheck commands")
+
+    class _HealthHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path in ("/api/health", "/health"):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"status":"ok"}')
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
+    listen_port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    # Reserve an unused port so we can verify unhealthy status is NOT masked.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+
+    try:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        python_link = bin_dir / "python"
+        python_link.symlink_to(sys.executable)
+
+        compose = yaml.safe_load((ROOT_DIR / "docker" / "docker-compose.yml").read_text(encoding="utf-8"))
+        raw_cmd = compose["services"]["server"]["healthcheck"]["test"][1]
+        # Simulate Docker Compose interpolation with default host env (API_PORT/WEBUI_PORT unset -> 8000)
+        rendered_cmd = raw_cmd.replace("${API_PORT:-${WEBUI_PORT:-8000}}", "8000").replace("$$", "$")
+
+        def run_healthcheck(proc_dir: Path, extra_env: dict[str, str]) -> subprocess.CompletedProcess:
+            env = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "DSA_HEALTHCHECK_PROC": str(proc_dir),
+                "NO_PROXY": "localhost,127.0.0.1",
+                "no_proxy": "localhost,127.0.0.1",
+                **extra_env,
+            }
+            return subprocess.run(
+                [sh_bin, "-c", rendered_cmd],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+
+        def write_proc(name: str, pid1_args: list[str], children: dict[str, list[str]] | None = None) -> Path:
+            proc_dir = tmp_path / name
+            (proc_dir / "1").mkdir(parents=True)
+            (proc_dir / "1" / "cmdline").write_bytes(b"\0".join(a.encode() for a in pid1_args) + b"\0")
+            for pid, child_args in (children or {}).items():
+                (proc_dir / pid).mkdir(parents=True)
+                (proc_dir / pid / "status").write_text("Name:\tpython\nPPid:\t1\n", encoding="utf-8")
+                (proc_dir / pid / "cmdline").write_bytes(b"\0".join(a.encode() for a in child_args) + b"\0")
+            return proc_dir
+
+        # Case 1: Host-mode FAQ override with `--port <custom_port>` while env keeps default 8000
+        proc_split = write_proc(
+            "proc_split",
+            ["python", "main.py", "--serve-only", "--host", "0.0.0.0", "--port", str(listen_port)],
+        )
+        res = run_healthcheck(proc_split, {"API_PORT": "8000", "WEBUI_PORT": "8000"})
+        assert res.returncode == 0, res.stderr
+
+        # Case 2: `--port=<custom_port>` syntax
+        proc_eq = write_proc(
+            "proc_eq",
+            ["python", "main.py", "--serve-only", f"--port={listen_port}"],
+        )
+        res = run_healthcheck(proc_eq, {"API_PORT": "8000"})
+        assert res.returncode == 0, res.stderr
+
+        # Case 3: Shell wrapper as PID 1 spawning python child with `--port <custom_port>`
+        proc_child = write_proc(
+            "proc_child",
+            ["sh", "-c", f"python main.py --serve-only --port {listen_port}"],
+            children={"42": ["python", "main.py", "--serve-only", "--port", str(listen_port)]},
+        )
+        res = run_healthcheck(proc_child, {"API_PORT": "8000"})
+        assert res.returncode == 0, res.stderr
+
+        # Case 4: No `--port` flag in command falls back to container API_PORT over WEBUI_PORT
+        proc_env = write_proc("proc_env", ["python", "main.py", "--serve-only"])
+        res = run_healthcheck(proc_env, {"API_PORT": str(listen_port), "WEBUI_PORT": "8000"})
+        assert res.returncode == 0, res.stderr
+
+        # Case 5: Custom `--port` pointing to a dead port must fail (no exit(0) masking)
+        proc_dead = write_proc(
+            "proc_dead",
+            ["python", "main.py", "--serve-only", "--port", str(closed_port)],
+        )
+        res = run_healthcheck(proc_dead, {"API_PORT": str(listen_port)})
+        assert res.returncode != 0
+
+        # Case 6: Dockerfile HEALTHCHECK also resolves PID 1 `--port` ahead of API_PORT/WEBUI_PORT
+        dockerfile_text = (ROOT_DIR / "docker" / "Dockerfile").read_text(encoding="utf-8")
+        hc_match = re.search(r"CMD sh -c '(.+)'\s*$", dockerfile_text, flags=re.MULTILINE)
+        assert hc_match is not None
+        hc_script = hc_match.group(1).replace("'\\''", "'")
+        port_only_cmd = hc_script.split("; curl -f ")[0] + '; printf "%s" "$PORT"'
+        df_res = subprocess.run(
+            [sh_bin, "-c", port_only_cmd],
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "DSA_HEALTHCHECK_PROC": str(proc_split),
+                "API_PORT": "8000",
+                "WEBUI_PORT": "8000",
+            },
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert df_res.returncode == 0, df_res.stderr
+        assert df_res.stdout == str(listen_port)
+    finally:
+        server.shutdown()
+        server.server_close()

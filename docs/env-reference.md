@@ -4,7 +4,7 @@
 > 本文件汇总全部进阶配置、所有 LLM 渠道示例、多通知渠道、数据源与运维参数；未配置的项均会使用代码内置的合理默认值。
 > **向后兼容说明**：老用户的 .env、GitHub Actions Secrets 和 Docker 配置无需改动即可继续运行；GitHub Actions 可用 `DSA_ENV_FILE` Secret 保存多行配置（单次运行工作流会强制 `SCHEDULE_ENABLED=false` 与 `RUN_IMMEDIATELY=true`，防止本地定时配置挂起或静默跳过；`LITELLM_CONFIG_YAML` 仅写入 runner 临时文件，不进入上传产物）。非空单项设置优先，自选股还会优先使用 runner 已注入的 `STOCK_LIST`。最后才应用工作流默认值。含密钥时请勿使用 Variables。
 
-同时设置两个端口时，Docker Compose、健康检查、`main.py`、`server.py` 与 `webui.py` 一致以旧版 `API_PORT` 为准（缺省 `8000`）。直接启动 `server.py` 仅使用进程中的 `WEBUI_HOST` 和 `WEBUI_PORT` 或旧版 `API_HOST` 和 `API_PORT`，缺省仍为全网卡监听。启动 `webui.py` 时进程设置优先于配置文件，默认只监听本机。桌面端保留监听地址设置。
+`main.py` 与 `webui.py` 均以进程显式端口优先于 `.env` 文件；同层级同时设置两个端口时，Docker Compose、健康检查、`main.py`、`server.py` 与 `webui.py` 一致以旧版 `API_PORT` 为准（缺省 `8000`），且 Compose `server` 健康检查也会跟随 `command` 覆盖的 `--port`。直接启动 `server.py` 仅使用进程中的 `WEBUI_HOST` 和 `WEBUI_PORT` 或旧版 `API_HOST` 和 `API_PORT`，缺省仍为全网卡监听；`webui.py` 默认仅监听本机；桌面端保留监听地址设置。
 
 ```dotenv
 # ===================================

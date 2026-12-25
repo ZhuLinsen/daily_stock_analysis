@@ -68,8 +68,50 @@ services:
     container_name: stock-server
     command: ["python", "main.py", "--serve-only", "--host", "0.0.0.0", "--port", "${API_PORT:-${WEBUI_PORT:-8000}}"]
     # 仅服务模式要求 HTTP 就绪。定时分析容器没有 HTTP 服务。
+    # 优先从容器主进程（或其直接子进程）参数解析 --port（兼容 host 模式覆盖 command），再回退环境变量端口。
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://localhost:${API_PORT:-${WEBUI_PORT:-8000}}/api/health || curl -fsS http://localhost:${API_PORT:-${WEBUI_PORT:-8000}}/health"]
+      test:
+        - CMD-SHELL
+        - |-
+          PORT="$$(python -c '
+          import os, pathlib
+          proc = pathlib.Path(os.getenv("DSA_HEALTHCHECK_PROC", "/proc"))
+          def read_args(d):
+              try:
+                  return [x.decode("utf-8", "ignore") for x in (d / "cmdline").read_bytes().split(b"\0") if x]
+              except OSError:
+                  return []
+          def parse_port(args):
+              port = ""
+              for i, arg in enumerate(args):
+                  if arg == "--port" and i + 1 < len(args):
+                      port = args[i + 1]
+                  elif arg.startswith("--port="):
+                      port = arg.split("=", 1)[1]
+              return port if port.isdigit() and 1 <= int(port) <= 65535 else ""
+          def is_child_of_pid1(d):
+              try:
+                  return any(
+                      line.startswith("PPid:") and line.split(":", 1)[1].strip() == "1"
+                      for line in (d / "status").read_text("utf-8", "ignore").splitlines()
+                  )
+              except OSError:
+                  return False
+          port = parse_port(read_args(proc / "1"))
+          if not port and proc.is_dir():
+              skip = {str(os.getpid()), str(os.getppid()), "1"}
+              for d in sorted(
+                  (p for p in proc.iterdir() if p.name.isdigit() and p.name not in skip),
+                  key=lambda p: int(p.name),
+              ):
+                  if is_child_of_pid1(d):
+                      port = parse_port(read_args(d))
+                      if port:
+                          break
+          print(port or (os.getenv("API_PORT") or "").strip() or (os.getenv("WEBUI_PORT") or "").strip())
+          ' 2>/dev/null || true)"
+          PORT="$${PORT:-${API_PORT:-${WEBUI_PORT:-8000}}}"
+          curl -fsS "http://localhost:$${PORT}/api/health" || curl -fsS "http://localhost:$${PORT}/health"
     # 若使用 network_mode: host，则以下 ports 映射无效，端口由 command 中的 --port 指定
     ports:
       - "${API_PORT:-${WEBUI_PORT:-8000}}:${API_PORT:-${WEBUI_PORT:-8000}}"

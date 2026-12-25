@@ -1311,8 +1311,12 @@ def setup_env(override: bool = False):
     preexisting_compose_sensitive_keys = {
         key for key in compose_sensitive_keys if key in os.environ
     }
+    preexisting_webui_port = bool((os.environ.get("WEBUI_PORT") or "").strip())
+    had_api_port = "API_PORT" in os.environ
     if load_dotenv is not _dotenv_load_dotenv:
         load_dotenv(dotenv_path=env_path, override=override)
+        if not override and preexisting_webui_port and not had_api_port:
+            os.environ.pop("API_PORT", None)
         try:
             raw_env_values = dotenv_values(env_path, interpolate=False)
         except Exception as exc:  # pragma: no cover - defensive branch
@@ -1334,6 +1338,13 @@ def setup_env(override: bool = False):
             if env_value is None:
                 continue
             if env_key in os.environ and not override:
+                continue
+            if (
+                not override
+                and env_key == "API_PORT"
+                and preexisting_webui_port
+                and not had_api_port
+            ):
                 continue
             os.environ[env_key] = env_value
 
@@ -1905,6 +1916,10 @@ class Config:
         """
         cls._capture_bootstrap_runtime_env_overrides()
         preexisting_report_language = os.environ.get("REPORT_LANGUAGE")
+        preexisting_webui_port = (
+            (os.getenv('API_PORT') or '').strip()
+            or (os.getenv('WEBUI_PORT') or '').strip()
+        )
 
         # 确保环境变量已加载
         setup_env()
@@ -2779,7 +2794,15 @@ class Config:
             trading_day_check_enabled=os.getenv('TRADING_DAY_CHECK_ENABLED', 'true').lower() != 'false',
             webui_enabled=os.getenv('WEBUI_ENABLED', 'false').lower() == 'true',
             webui_host=os.getenv('WEBUI_HOST', '127.0.0.1'),
-            webui_port=parse_env_int(os.getenv('API_PORT') or os.getenv('WEBUI_PORT'), 8000, field_name='WEBUI_PORT', minimum=1, maximum=65535),
+            webui_port=parse_env_int(
+                preexisting_webui_port
+                or (os.getenv('API_PORT') or '').strip()
+                or (os.getenv('WEBUI_PORT') or '').strip(),
+                8000,
+                field_name='WEBUI_PORT',
+                minimum=1,
+                maximum=65535,
+            ),
             # 机器人配置
             bot_enabled=os.getenv('BOT_ENABLED', 'true').lower() == 'true',
             bot_command_prefix=os.getenv('BOT_COMMAND_PREFIX', '/'),
