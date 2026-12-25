@@ -546,7 +546,9 @@ class BaseFetcher(ABC):
         stock_code: str, 
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
-        days: int = 30
+        days: int = 30,
+        *,
+        preserve_missing: bool = False,
     ) -> pd.DataFrame:
         """
         获取日线数据（统一入口）
@@ -562,9 +564,10 @@ class BaseFetcher(ABC):
             start_date: 开始日期（可选）
             end_date: 结束日期（可选，默认今天）
             days: 获取天数（当 start_date 未指定时使用）
+            preserve_missing: 保留缺失记录供质量审计，跳过技术指标计算。
             
         Returns:
-            标准化的 DataFrame，包含技术指标
+            标准化的 DataFrame，默认包含技术指标
         """
         # 计算日期范围
         if end_date is None:
@@ -600,10 +603,11 @@ class BaseFetcher(ABC):
             preserved_attrs = dict(getattr(df, "attrs", {}))
             
             # Step 3: 数据清洗
-            df = self._clean_data(df)
-            
-            # Step 4: 计算技术指标
-            df = self._calculate_indicators(df)
+            df = self._clean_data(df, preserve_missing=preserve_missing)
+
+            # Step 4: 质量审计需要原始记录，指标由调用方基于可用价格计算。
+            if not preserve_missing:
+                df = self._calculate_indicators(df)
             if preserved_attrs:
                 df.attrs.update(preserved_attrs)
 
@@ -624,7 +628,7 @@ class BaseFetcher(ABC):
             )
             raise DataFetchError(f"[{self.name}] {stock_code}: {error_reason}") from e
     
-    def _clean_data(self, df: pd.DataFrame) -> pd.DataFrame:
+    def _clean_data(self, df: pd.DataFrame, *, preserve_missing: bool = False) -> pd.DataFrame:
         """
         数据清洗
         
@@ -647,7 +651,13 @@ class BaseFetcher(ABC):
                 df[col] = pd.to_numeric(df[col], errors='coerce')
         
         # 去除关键列为空的行
-        df = df.dropna(subset=['close', 'volume'])
+        if preserve_missing:
+            # A provider with no usable close must still yield to the next source.
+            df['close'] = df['close'].replace([np.inf, -np.inf], np.nan)
+            if df['close'].isna().all():
+                return df.iloc[:0]
+        else:
+            df = df.dropna(subset=['close', 'volume'])
         
         # 按日期升序排序
         df = df.sort_values('date', ascending=True).reset_index(drop=True)
@@ -1097,9 +1107,7 @@ class DataFetcherManager:
     def _get_cn_index_daily_data(
         self,
         target: AnalysisTarget,
-        start_date: Optional[str],
-        end_date: Optional[str],
-        days: int,
+        **fetch_kwargs: Any,
     ) -> Tuple[pd.DataFrame, str]:
         source_order = self._CN_INDEX_DAILY_SOURCE_ORDER
         fetchers_by_name = {
@@ -1210,9 +1218,7 @@ class DataFetcherManager:
                     fetcher,
                     "get_daily_data",
                     stock_code=provider_symbol,
-                    start_date=start_date,
-                    end_date=end_date,
-                    days=days,
+                    **fetch_kwargs,
                 )
                 duration_ms = int((time.time() - attempt_start) * 1000)
                 if df is not None and not df.empty:
@@ -2109,6 +2115,7 @@ class DataFetcherManager:
         *,
         analysis_target: Optional[AnalysisTarget] = None,
         daily_validator: Optional[Callable[[pd.DataFrame], None]] = None,
+        preserve_missing: bool = False,
     ) -> Tuple[pd.DataFrame, str]:
         """
         获取日线数据（自动切换数据源）
@@ -2125,6 +2132,7 @@ class DataFetcherManager:
             start_date: 开始日期
             end_date: 结束日期
             days: 获取天数
+            preserve_missing: 保留缺失记录供质量审计，跳过技术指标计算。
             daily_validator: 可选校验回调。拿到非空结果后调用，抛异常视为该数据源
                 不适合本次消费者，继续尝试下一个源（不计入数据源健康度）。
             
@@ -2146,13 +2154,11 @@ class DataFetcherManager:
         if target.asset_type == ParseStatus.UNSUPPORTED:
             reason = target.unsupported_reason or "unsupported analysis target"
             raise DataFetchError(f"{raw_stock_code}: {reason}")
+        fetch_kwargs = {"start_date": start_date, "end_date": end_date, "days": days}
+        if preserve_missing:
+            fetch_kwargs["preserve_missing"] = True
         if target.asset_type == ParseStatus.INDEX:
-            return self._get_cn_index_daily_data(
-                target,
-                start_date=start_date,
-                end_date=end_date,
-                days=days,
-            )
+            return self._get_cn_index_daily_data(target, **fetch_kwargs)
 
         # Normalize code (strip SH/SZ prefix etc.)
         stock_code = normalize_stock_code(stock_code)
@@ -2238,9 +2244,7 @@ class DataFetcherManager:
                             fetcher,
                             "get_daily_data",
                             stock_code=stock_code,
-                            start_date=start_date,
-                            end_date=end_date,
-                            days=days,
+                            **fetch_kwargs,
                         )
                         if df is not None and not df.empty:
                             duration_ms = int((time.time() - attempt_start) * 1000)
@@ -2325,9 +2329,7 @@ class DataFetcherManager:
                     fetcher,
                     "get_daily_data",
                     stock_code=stock_code,
-                    start_date=start_date,
-                    end_date=end_date,
-                    days=days
+                    **fetch_kwargs,
                 )
                 
                 if df is not None and not df.empty:

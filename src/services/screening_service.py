@@ -3513,7 +3513,7 @@ def get_dsa_daily_history(stock_code: str, *, lookback_days: int = 120) -> Tuple
     raw = _env_text(stock_code)
     normalized_code = raw.zfill(6) if raw.isdigit() else raw.upper()
     days = max(int(lookback_days or 0), 30)
-    return load_history_df(normalized_code, days=days)
+    return load_history_df(normalized_code, days=days, preserve_missing=True)
 
 
 def _normalize_dsa_daily_history(raw_df: Any) -> Any:
@@ -3521,6 +3521,7 @@ def _normalize_dsa_daily_history(raw_df: Any) -> Any:
         return None
 
     import pandas as pd
+    from src.services.screening.daily import _finite_daily_values
 
     df = raw_df.copy() if isinstance(raw_df, pd.DataFrame) else pd.DataFrame(raw_df)
     if df.empty:
@@ -3537,26 +3538,29 @@ def _normalize_dsa_daily_history(raw_df: Any) -> Any:
     }
     normalized = pd.DataFrame(index=df.index)
     normalized.attrs.update(df.attrs)
+    synthesized = df.attrs.get("synthesized_ohlc_columns", ())
     for target, candidates in aliases.items():
+        if target in synthesized or (target == "volume" and df.attrs.get("volume_unavailable")):
+            continue
         source_column = next((column for column in candidates if column in df.columns), None)
         if source_column is not None:
             normalized[target] = df[source_column]
 
     if "close" not in normalized.columns:
         return pd.DataFrame()
-    for column in ("open", "high", "low"):
-        if column not in normalized.columns:
-            normalized[column] = normalized["close"]
-    if "volume" not in normalized.columns:
-        normalized["volume"] = 0
 
     if "date" in normalized.columns:
         normalized["date"] = normalized["date"].map(_normalize_daily_date_value)
 
     for column in ("open", "high", "low", "close", "volume", "amount"):
         if column in normalized.columns:
-            normalized[column] = pd.to_numeric(normalized[column], errors="coerce")
-    normalized = normalized.dropna(subset=["close"])
+            normalized[column] = _finite_daily_values(normalized[column])
+    missing_dates = df.attrs.get("volume_missing_dates")
+    if missing_dates and "volume" in normalized and "date" in normalized:
+        normalized.loc[normalized["date"].str[:10].isin(missing_dates), "volume"] = float("nan")
+    # Keep missing values for screening's quality audit, including cache reads.
+    if normalized["close"].isna().all():
+        return normalized.iloc[:0]
     return normalized.reset_index(drop=True)
 
 
