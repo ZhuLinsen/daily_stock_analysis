@@ -181,6 +181,28 @@ class StockAnalyzerBiasTestCase(unittest.TestCase):
         self._assert_contains(result.risk_factors, "严禁追高")
 
     @patch("src.stock_analyzer.get_config")
+    def test_strong_trend_boundary_at_base_threshold(self, mock_get_config: MagicMock) -> None:
+        """STRONG_BULL at exact base_threshold (5.0%) uses strong-trend relief instead of 5.0%>5.0% risk."""
+        mock_get_config.return_value.bias_threshold = 5.0
+        at_base = _make_result(
+            trend_status=TrendStatus.STRONG_BULL,
+            trend_strength=80.0,
+            bias_ma5=5.0,
+        )
+        above_base = _make_result(
+            trend_status=TrendStatus.STRONG_BULL,
+            trend_strength=80.0,
+            bias_ma5=5.01,
+        )
+        self.analyzer._generate_signal(at_base)
+        self.analyzer._generate_signal(above_base)
+
+        self._assert_contains(at_base.signal_reasons, "强势趋势中乖离率偏高")
+        self._assert_not_contains(at_base.risk_factors, "严禁追高")
+        self.assertEqual(at_base.signal_score, above_base.signal_score)
+        self.assertEqual(at_base.buy_signal, above_base.buy_signal)
+
+    @patch("src.stock_analyzer.get_config")
     def test_signal_thresholds_follow_canonical_score_scale(self, mock_get_config: MagicMock) -> None:
         mock_get_config.return_value.bias_threshold = 5.0
         cases = [
