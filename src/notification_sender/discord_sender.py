@@ -18,7 +18,7 @@ from src.formatters import (
     markdown_tables_to_key_value_rows,
     strip_hidden_markdown_metadata,
 )
-from src.utils.sanitize import sanitize_notification_error
+from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 
 
 logger = logging.getLogger(__name__)
@@ -229,11 +229,15 @@ class DiscordSender:
             try:
                 response = requests.post(url, **request_kwargs)
             except requests.exceptions.RequestException as e:
-                safe_err = sanitize_notification_error(
-                    e,
+                safe_err = sanitize_webhook_log_text(
                     url,
-                    self._discord_config.get('webhook_url'),
-                    self._discord_config.get('bot_token'),
+                    e,
+                    exc=e,
+                    extra_secrets=(
+                        self._discord_config.get('webhook_url'),
+                        self._discord_config.get('bot_token'),
+                    ),
+                    max_len=300,
                 )
                 if attempt < DISCORD_MAX_RETRIES:
                     delay = 2 ** attempt
@@ -247,7 +251,11 @@ class DiscordSender:
                     )
                     time.sleep(delay)
                     continue
-                logger.error("Discord %s request failed after retries: %s", channel_name, safe_err)
+                logger.error(
+                    "Discord %s request failed after retries: %s",
+                    channel_name,
+                    safe_err,
+                )
                 return False
 
             if response.status_code in success_statuses:
@@ -283,12 +291,15 @@ class DiscordSender:
                 "Discord %s send failed: %s %s",
                 channel_name,
                 response.status_code,
-                sanitize_notification_error(
-                    response.text,
+                sanitize_webhook_log_text(
                     url,
-                    self._discord_config.get('webhook_url'),
-                    self._discord_config.get('bot_token'),
-                    max_length=200,
+                    response.text,
+                    response=response,
+                    extra_secrets=(
+                        self._discord_config.get('webhook_url'),
+                        self._discord_config.get('bot_token'),
+                    ),
+                    max_len=300,
                 ),
             )
             return False

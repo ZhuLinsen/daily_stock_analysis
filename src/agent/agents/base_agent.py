@@ -378,6 +378,9 @@ class BaseAgent(ABC):
         analysis_context_pack_summary = ctx.meta.get("analysis_context_pack_summary")
         if isinstance(analysis_context_pack_summary, str) and analysis_context_pack_summary:
             messages.append({"role": "user", "content": analysis_context_pack_summary})
+        analysis_memory_section = ctx.meta.get("analysis_memory_section")
+        if isinstance(analysis_memory_section, str) and analysis_memory_section.strip():
+            messages.append({"role": "user", "content": analysis_memory_section})
 
         # Inject pre-fetched data as a synthetic assistant context
         cached_data = self._inject_cached_data(ctx)
@@ -447,7 +450,8 @@ class BaseAgent(ABC):
         if not self.memory.enabled or not ctx.stock_code:
             return ""
 
-        entries = self.memory.get_stock_history(ctx.stock_code, limit=3)
+        has_structured_memory = bool(str(ctx.meta.get("analysis_memory_section") or "").strip())
+        entries = [] if has_structured_memory else self.memory.get_stock_history(ctx.stock_code, limit=3)
         review = self.memory.get_decision_signal_review(ctx.stock_code)
         if not entries and review is None:
             return ""

@@ -12,7 +12,7 @@ import requests
 
 from src.config import Config
 from src.formatters import chunk_content_by_max_words, markdown_to_plain_text
-from src.utils.sanitize import sanitize_notification_error
+from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 
 
 logger = logging.getLogger(__name__)
@@ -146,10 +146,12 @@ class PushoverSender:
                     errors = result.get('errors', ['unknown error'])
                     logger.error(
                         "Pushover returned error: %s",
-                        sanitize_notification_error(
+                        sanitize_webhook_log_text(
+                            api_url,
                             errors,
-                            self._pushover_config.get('api_token'),
-                            self._pushover_config.get('user_key'),
+                            response=response,
+                            extra_secrets=(api_token, user_key),
+                            max_len=300,
                         ),
                     )
                     return False
@@ -157,11 +159,8 @@ class PushoverSender:
                 logger.error("Pushover request failed: HTTP %s", response.status_code)
                 logger.debug(
                     "Response body: %s",
-                    sanitize_notification_error(
-                        response.text,
-                        self._pushover_config.get('api_token'),
-                        self._pushover_config.get('user_key'),
-                        max_length=200,
+                    sanitize_webhook_log_text(
+                        api_url, response.text, response=response, extra_secrets=(api_token, user_key), max_len=300
                     ),
                 )
                 return False
@@ -169,10 +168,12 @@ class PushoverSender:
         except Exception as e:
             logger.error(
                 "Failed to send Pushover message: %s",
-                sanitize_notification_error(
+                sanitize_webhook_log_text(
+                    api_url,
                     e,
-                    self._pushover_config.get('api_token'),
-                    self._pushover_config.get('user_key'),
+                    exc=e,
+                    extra_secrets=(api_token, user_key),
+                    max_len=300,
                 ),
             )
             return False

@@ -12,7 +12,7 @@ import requests
 
 from src.config import Config
 from src.formatters import markdown_tables_to_key_value_rows, strip_hidden_markdown_metadata
-from src.utils.sanitize import sanitize_notification_error
+from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 
 
 logger = logging.getLogger(__name__)
@@ -116,12 +116,12 @@ class GotifySender:
             logger.error("Gotify request failed: HTTP %s", response.status_code)
             logger.debug(
                 "Gotify response body: %s",
-                sanitize_notification_error(
-                    response.text,
+                sanitize_webhook_log_text(
                     endpoint,
-                    self._gotify_url,
-                    self._gotify_token,
-                    max_length=200,
+                    response.text,
+                    response=response,
+                    extra_secrets=(self._gotify_url, self._gotify_token),
+                    max_len=300,
                 ),
             )
             return False

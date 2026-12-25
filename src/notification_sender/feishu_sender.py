@@ -39,7 +39,6 @@ from src.services.feishu_card_builder import (
     build_feishu_cards_v2,
     extract_card_v2_fallback_markdown,
 )
-from src.utils.sanitize import sanitize_notification_error
 
 logger = logging.getLogger(__name__)
 
@@ -275,12 +274,10 @@ class FeishuSender:
     # ------------------------------------------------------------------
 
     def _sanitize_error(self, error: Any, *, max_length: int = 300) -> str:
-        return sanitize_notification_error(
+        return self._sanitize_webhook_log_text(
             error,
-            self._feishu_url,
-            self._feishu_secret,
-            self._feishu_app_secret,
-            max_length=max_length,
+            exc=error if isinstance(error, BaseException) else None,
+            max_len=max_length,
         )
 
     @staticmethod
@@ -928,6 +925,21 @@ class FeishuSender:
     # Webhook path
     # ------------------------------------------------------------------
 
+    def _sanitize_webhook_log_text(
+        self, raw_text: Any, *, response: Any = None, exc: Optional[BaseException] = None, max_len: int = 200
+    ) -> str:
+        """Redact the configured and redirected webhook URL credentials from log text."""
+        from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
+
+        return sanitize_webhook_log_text(
+            self._feishu_url,
+            raw_text,
+            response=response,
+            exc=exc,
+            extra_secrets=(self._feishu_secret, self._feishu_app_secret),
+            max_len=max_len,
+        )
+
     def _post_webhook_payload_status(
         self, payload: Dict[str, Any], timeout_seconds: Optional[float]
     ) -> str:
@@ -950,7 +962,10 @@ class FeishuSender:
             requests.exceptions.Timeout,
             requests.exceptions.RequestException,
         ) as e:
-            logger.error("Feishu Webhook network request exception: %s", self._sanitize_error(e))
+            logger.error(
+                "Feishu Webhook network request exception: %s",
+                self._sanitize_webhook_log_text("", exc=e, max_len=300),
+            )
             return "ambiguous"
         if response.status_code == 200:
             try:
@@ -958,7 +973,7 @@ class FeishuSender:
             except (ValueError, AttributeError):
                 logger.error(
                     "Feishu Webhook returned non-JSON response: %s",
-                    self._sanitize_error(response.text, max_length=200),
+                    self._sanitize_webhook_log_text(response.text, response=response),
                 )
                 return "ambiguous"
             if not isinstance(result, dict):
@@ -970,10 +985,10 @@ class FeishuSender:
                 return "ok"
             logger.error(
                 "Feishu Webhook returned error [code=%s]: %s",
-                code,
-                self._sanitize_error(
+                self._sanitize_webhook_log_text(code, response=response, max_len=64),
+                self._sanitize_webhook_log_text(
                     result.get("msg") or result.get("StatusMessage", "Unknown error"),
-                    max_length=200,
+                    response=response,
                 ),
             )
             return "rejected"
@@ -1137,7 +1152,12 @@ class FeishuSender:
                 else:
                     logger.error("Feishu chunk %d/%d send failed", i + 1, total_chunks)
             except Exception as e:
-                logger.error("Feishu chunk %d/%d send exception: %s", i + 1, total_chunks, self._sanitize_error(e))
+                logger.error(
+                    "Feishu chunk %d/%d send exception: %s",
+                    i + 1,
+                    total_chunks,
+                    self._sanitize_webhook_log_text("", exc=e, max_len=300),
+                )
             if i < total_chunks - 1:
                 time.sleep(1)
         return success_count == total_chunks

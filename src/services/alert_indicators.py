@@ -261,7 +261,7 @@ def _evaluate_rsi(stock_code: str, params: Dict[str, Any], df: pd.DataFrame) -> 
     period = int(params["period"])
     threshold = float(params["threshold"])
     direction = str(params["direction"])
-    rsi = wilder_rsi(df["close"], period, fill_warmup=False)
+    rsi = wilder_rsi(df["close"], period, fill_warmup=False, threshold=threshold)
     latest = _latest_timestamp(df)
     prev_value, curr_value = float(rsi.iloc[-2]), float(rsi.iloc[-1])
     if not all(isfinite(value) for value in (prev_value, curr_value)):

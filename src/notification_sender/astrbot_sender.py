@@ -15,7 +15,6 @@ import requests
 
 from src.config import Config
 from src.formatters import markdown_to_html_document, strip_hidden_markdown_metadata
-from src.utils.sanitize import sanitize_notification_error
 
 
 logger = logging.getLogger(__name__)
@@ -105,24 +104,9 @@ class AstrbotSender:
                 logger.info("AstrBot message sent successfully")
                 return True
             else:
-                logger.error(
-                    "AstrBot send failed: %s %s",
-                    response.status_code,
-                    sanitize_notification_error(
-                        response.text,
-                        self._astrbot_config.get('astrbot_url'),
-                        self._astrbot_config.get('astrbot_token'),
-                        max_length=200,
-                    ),
-                )
+                # Response bodies and request exceptions can echo private webhook URLs.
+                logger.error("AstrBot send failed: HTTP %s", response.status_code)
                 return False
         except Exception as e:
-            logger.error(
-                "AstrBot send error: %s",
-                sanitize_notification_error(
-                    e,
-                    self._astrbot_config.get('astrbot_url'),
-                    self._astrbot_config.get('astrbot_token'),
-                ),
-            )
+            logger.error("AstrBot send error: %s", type(e).__name__)
             return False

@@ -16,13 +16,64 @@ import pandas as pd
 
 import src.services.screening.daily as screening_daily
 from data_provider.base import DataFetchError
-from data_provider.baostock_fetcher import BAOSTOCK_SESSION_LOCK, BaostockFetcher
+from data_provider.baostock_fetcher import BAOSTOCK_SESSION_LOCK, BaostockFetcher, baostock_socket_io_guard
 from src.storage import DatabaseManager
 from src.core.stock_execution_context import StockCancellationToken, set_current_stock_cancellation
 
 
+def _empty_second_page(error_code: str = "0", error_msg: str = "success") -> str:
+    """Older SDKs request another page even after a short first page."""
+    import baostock.common.contants as bs_cons
+
+    body = bs_cons.MESSAGE_SPLIT.join([error_code, error_msg, "query_history_k_data_plus", "uid", "2", "1", ""])
+    header = bs_cons.MESSAGE_SPLIT.join([bs_cons.BAOSTOCK_CLIENT_VERSION, "20", str(len(body)).zfill(10)])
+    return f"{header}{body}\n"
+
+
 class TestBaostockFetcher(unittest.TestCase):
     """Cover STAR 689 routing, session locking, retry propagation, normalization, and caches."""
+
+    def test_guard_supports_real_sdk_login_without_network(self) -> None:
+        import baostock as bs
+        import baostock.common.contants as constants
+        import baostock.common.context as context
+        import baostock.util.socketutil as sockets
+
+        original = sockets.SocketUtil.connect
+        with BAOSTOCK_SESSION_LOCK, patch.object(context, "default_socket", None, create=True), \
+                patch.object(context, "user_id", None, create=True), patch.object(context, "apiKey", "0", create=True), \
+                patch.object(sockets.socket, "socket") as factory, patch.object(sockets, "send_msg", return_value=None):
+            with baostock_socket_io_guard(rpc_timeout_seconds=2):
+                bs.login()
+                sock = factory.return_value
+                sock.connect.assert_called_once_with((constants.BAOSTOCK_SERVER_IP, constants.BAOSTOCK_SERVER_PORT))
+                self.assertIs(context.default_socket, sock)
+                self.assertGreater(sock.settimeout.call_args_list[0].args[0], 0)
+                self.assertLessEqual(sock.settimeout.call_args_list[0].args[0], 2)
+            self.assertIs(sockets.SocketUtil.connect, original)
+
+    def test_guard_preserves_legacy_and_keyed_routes_and_cancellation(self) -> None:
+        import baostock.common.contants as constants
+        import baostock.common.context as context
+        import baostock.util.socketutil as sockets
+
+        cancelled = threading.Event()
+        with BAOSTOCK_SESSION_LOCK, patch.object(context, "default_socket", None, create=True), \
+                patch.object(constants, "BAOSTOCK_VIP_SERVER_IP", "vip.invalid", create=True), \
+                patch.object(sockets.socket, "socket") as factory, baostock_socket_io_guard(cancel_event=cancelled):
+            client = sockets.SocketUtil()
+            client.connect()
+            client.connect("0")
+            client.connect("bs-test")
+            client.connect(api_key="bs-test")
+            regular = (constants.BAOSTOCK_SERVER_IP, constants.BAOSTOCK_SERVER_PORT)
+            vip = ("vip.invalid", constants.BAOSTOCK_SERVER_PORT)
+            self.assertEqual([c.args[0] for c in factory.return_value.connect.call_args_list],
+                             [regular, regular, vip, vip])
+            cancelled.set()
+            client.connect("bs-test")
+            self.assertEqual(factory.call_count, 4)
+            self.assertIsNone(context.default_socket)
 
     def test_convert_stock_code_routes_689_star_market_to_sh(self) -> None:
         fetcher = BaostockFetcher()
@@ -785,7 +836,9 @@ class TestBaostockFetcher(unittest.TestCase):
 
         # Case 1: real ResultData with inspect.getsource raising OSError (PyInstaller bytecode-only)
         baostock_fetcher._BAOSTOCK_RESULT_SKIPS_NON_FULL_PAGE.clear()
-        with patch("inspect.getsource", side_effect=OSError("source code not available")), patch.object(
+        with patch("baostock.util.socketutil.send_msg", side_effect=[_empty_second_page()] * 2), patch(
+            "inspect.getsource", side_effect=OSError("source code not available")
+        ), patch.object(
             bs_cons, "BAOSTOCK_PER_PAGE_COUNT", 500
         ), patch.object(fetcher, "_get_baostock", return_value=fake_bs), patch.dict(
             sys.modules, {"baostock": fake_bs_screening}
@@ -885,21 +938,10 @@ class TestBaostockFetcher(unittest.TestCase):
 
     def test_screening_transient_10002007_does_not_permanently_poison_baostock(self) -> None:
         """OR-COR-7abae19d: transient pagination/initial 10002007 errors remain retryable and recoverable."""
-        import json
         import sys
         import baostock.common.contants as bs_cons
         import baostock.util.socketutil as bs_sock
         from baostock.data.resultset import ResultData
-
-        def _encode_page(error_code: str, error_msg: str, page: int, rows: list[list[str]]) -> str:
-            payload = json.dumps({"record": rows}) if rows else ""
-            body = bs_cons.MESSAGE_SPLIT.join(
-                [error_code, error_msg, "query_history_k_data_plus", "uid", str(page), "1", payload]
-            )
-            header = bs_cons.MESSAGE_SPLIT.join(
-                [bs_cons.BAOSTOCK_CLIENT_VERSION, "20", str(len(body)).zfill(10)]
-            )
-            return f"{header}{body}\n"
 
         def _make_page_rs(error_code: str = "0", error_msg: str = "success", row_date: str = "2026-03-16") -> ResultData:
             rs = ResultData()
@@ -923,8 +965,8 @@ class TestBaostockFetcher(unittest.TestCase):
 
             # Case 1: transient pagination 10002007 on attempt 1 recovers on retry attempt 2
             send_responses = [
-                _encode_page("10002007", "网络接收错误", 2, []),
-                _encode_page("0", "success", 2, []),
+                _empty_second_page("10002007", "网络接收错误"),
+                _empty_second_page(),
             ]
             fake_bs_retry = types.SimpleNamespace(
                 login=lambda: types.SimpleNamespace(error_code="0", error_msg="ok"),
@@ -957,8 +999,8 @@ class TestBaostockFetcher(unittest.TestCase):
                 _make_page_rs("0", "success", "2026-03-17"),
             ]
             page2_plan = [
-                _encode_page("10002007", "网络接收错误", 2, []),
-                _encode_page("0", "success", 2, []),
+                _empty_second_page("10002007", "网络接收错误"),
+                _empty_second_page(),
             ]
             fake_bs_multi = types.SimpleNamespace(
                 login=lambda: types.SimpleNamespace(error_code="0", error_msg="ok"),
@@ -1071,7 +1113,7 @@ class TestBaostockFetcher(unittest.TestCase):
         )
         with patch.object(bs_cons, "BAOSTOCK_PER_PAGE_COUNT", 500), patch.object(
             fetcher, "_get_baostock", return_value=fake_bs_ok
-        ):
+        ), patch("baostock.util.socketutil.send_msg", side_effect=[_empty_second_page()]):
             df_ok = fetcher._fetch_raw_data("600519", "2026-03-16", "2026-03-18")
         self.assertEqual(len(df_ok), 1)
 

@@ -23,7 +23,7 @@ from src.services.wecom_markdown_renderer import (
     WECOM_MARKDOWN_MAX_BYTES,
     render_wecom_markdown_chunks,
 )
-from src.utils.sanitize import sanitize_notification_error
+from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 
 
 logger = logging.getLogger(__name__)
@@ -113,7 +113,7 @@ class WechatSender:
                             "Failed to send WeChat Work semantic chunk %d/%d: %s",
                             i + 1,
                             len(vm_chunks),
-                            sanitize_notification_error(e, self._wechat_url),
+                            sanitize_webhook_log_text(self._wechat_url, e, exc=e, max_len=300),
                         )
                         all_ok = False
                     if i < len(vm_chunks) - 1:
@@ -146,7 +146,10 @@ class WechatSender:
                 already_formatted=True,
             )
         except Exception as e:
-            logger.error("Failed to send WeChat Work message: %s", sanitize_notification_error(e, self._wechat_url))
+            logger.error(
+                "Failed to send WeChat Work message: %s",
+                sanitize_webhook_log_text(self._wechat_url, e, exc=e, max_len=300),
+            )
             return False
 
     def _send_wechat_image(self, image_bytes: bytes) -> bool:
@@ -176,13 +179,18 @@ class WechatSender:
                     return True
                 logger.error(
                     "WeChat Work image send failed: %s",
-                    sanitize_notification_error(result.get("errmsg", ""), self._wechat_url),
+                    sanitize_webhook_log_text(
+                        self._wechat_url, result.get("errmsg", ""), response=response, max_len=300
+                    ),
                 )
             else:
                 logger.error("WeChat Work request failed: HTTP %s", response.status_code)
             return False
         except Exception as e:
-            logger.error("WeChat Work image send error: %s", sanitize_notification_error(e, self._wechat_url))
+            logger.error(
+                "WeChat Work image send error: %s",
+                sanitize_webhook_log_text(self._wechat_url, e, exc=e, max_len=300),
+            )
             return False
     
     def _send_wechat_message(
@@ -210,7 +218,7 @@ class WechatSender:
             else:
                 logger.error(
                     "WeChat Work returned error: %s",
-                    sanitize_notification_error(result, self._wechat_url),
+                    sanitize_webhook_log_text(self._wechat_url, result, response=response, max_len=300),
                 )
                 return False
         else:

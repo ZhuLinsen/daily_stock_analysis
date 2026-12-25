@@ -13,6 +13,7 @@ import time
 import re
 
 from src.config import Config
+from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 from src.formatters import (
     _custom_unit_to_index,
     escape_telegram_non_link_markdown_chars,
@@ -24,7 +25,6 @@ from src.services.telegram_html_renderer import (
     render_telegram_html_chunks,
     strip_telegram_html_tags,
 )
-from src.utils.sanitize import sanitize_notification_error
 
 
 logger = logging.getLogger(__name__)
@@ -153,9 +153,19 @@ class TelegramSender:
 
         except Exception as e:
             bot_token = self._telegram_config.get('bot_token')
-            logger.error("Failed to send Telegram message: %s", sanitize_notification_error(e, bot_token))
+            logger.error(
+                "Failed to send Telegram message: %s",
+                sanitize_webhook_log_text(None, e, exc=e, extra_secrets=(bot_token,), max_len=300),
+            )
             import traceback
-            logger.debug(sanitize_notification_error(traceback.format_exc(), bot_token, max_length=1000))
+            logger.debug(
+                sanitize_webhook_log_text(
+                    None,
+                    traceback.format_exc(),
+                    extra_secrets=(bot_token,),
+                    max_len=1000,
+                )
+            )
             return False
 
     def _send_telegram_message(
@@ -194,11 +204,17 @@ class TelegramSender:
             try:
                 response = requests.post(api_url, json=payload, timeout=timeout_seconds or 10)
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
-                safe_err = sanitize_notification_error(e, api_url, self._telegram_config.get('bot_token'))
+                safe_err = sanitize_webhook_log_text(
+                    api_url,
+                    e,
+                    exc=e,
+                    extra_secrets=(self._telegram_config.get('bot_token'),),
+                    max_len=300,
+                )
                 if attempt < max_retries:
                     delay = 2 ** attempt  # 2s, 4s
                     logger.warning(
-                        "Telegram request failed (attempt %d/%d): %s, retrying in %ds...",
+                        "Telegram request failed (attempt %d/%d): %s, retrying in %ss...",
                         attempt,
                         max_retries,
                         safe_err,
@@ -207,7 +223,11 @@ class TelegramSender:
                     time.sleep(delay)
                     continue
                 else:
-                    logger.error("Telegram request failed after %d attempts: %s", max_retries, safe_err)
+                    logger.error(
+                        "Telegram request failed after %d attempts: %s",
+                        max_retries,
+                        safe_err,
+                    )
                     return False
 
             if response.status_code == 200:
@@ -219,7 +239,13 @@ class TelegramSender:
                     error_desc = result.get('description', 'unknown error')
                     logger.error(
                         "Telegram returned error: %s",
-                        sanitize_notification_error(error_desc, api_url, self._telegram_config.get('bot_token')),
+                        sanitize_webhook_log_text(
+                            api_url,
+                            error_desc,
+                            response=response,
+                            extra_secrets=(self._telegram_config.get('bot_token'),),
+                            max_len=300,
+                        ),
                     )
 
                     # If entity parsing failed, fall back to plain text
@@ -255,11 +281,12 @@ class TelegramSender:
                 logger.error("Telegram request failed: HTTP %s", response.status_code)
                 logger.error(
                     "Response body: %s",
-                    sanitize_notification_error(
-                        response.text,
+                    sanitize_webhook_log_text(
                         api_url,
-                        self._telegram_config.get('bot_token'),
-                        max_length=200,
+                        response.text,
+                        response=response,
+                        extra_secrets=(self._telegram_config.get('bot_token'),),
+                        max_len=500,
                     ),
                 )
                 return False
@@ -318,7 +345,13 @@ class TelegramSender:
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
             logger.error(
                 "Telegram plain-text fallback failed: %s",
-                sanitize_notification_error(e, api_url, self._telegram_config.get('bot_token')),
+                sanitize_webhook_log_text(
+                    api_url,
+                    e,
+                    exc=e,
+                    extra_secrets=(self._telegram_config.get('bot_token'),),
+                    max_len=300,
+                ),
             )
             return False
 
@@ -329,11 +362,12 @@ class TelegramSender:
                 logger.error("Telegram plain-text fallback failed: response is not valid JSON")
                 logger.error(
                     "Response body: %s",
-                    sanitize_notification_error(
-                        response.text,
+                    sanitize_webhook_log_text(
                         api_url,
-                        self._telegram_config.get('bot_token'),
-                        max_length=200,
+                        response.text,
+                        response=response,
+                        extra_secrets=(self._telegram_config.get('bot_token'),),
+                        max_len=500,
                     ),
                 )
                 return False
@@ -345,11 +379,12 @@ class TelegramSender:
             logger.error("Telegram plain-text fallback failed: Telegram API returned ok=false")
             logger.error(
                 "Response body: %s",
-                sanitize_notification_error(
-                    response.text,
+                sanitize_webhook_log_text(
                     api_url,
-                    self._telegram_config.get('bot_token'),
-                    max_length=200,
+                    response.text,
+                    response=response,
+                    extra_secrets=(self._telegram_config.get('bot_token'),),
+                    max_len=500,
                 ),
             )
             return False
@@ -357,11 +392,12 @@ class TelegramSender:
         logger.error("Telegram plain-text fallback failed: HTTP %s", response.status_code)
         logger.error(
             "Response body: %s",
-            sanitize_notification_error(
-                response.text,
+            sanitize_webhook_log_text(
                 api_url,
-                self._telegram_config.get('bot_token'),
-                max_length=200,
+                response.text,
+                response=response,
+                extra_secrets=(self._telegram_config.get('bot_token'),),
+                max_len=500,
             ),
         )
         return False
@@ -474,11 +510,25 @@ class TelegramSender:
                 return True
             logger.error(
                 "Telegram image send failed: %s",
-                sanitize_notification_error(response.text, api_url, bot_token, max_length=200),
+                sanitize_webhook_log_text(
+                    api_url,
+                    response.text,
+                    response=response,
+                    extra_secrets=(bot_token,),
+                ),
             )
             return False
         except Exception as e:
-            logger.error("Telegram image send exception: %s", sanitize_notification_error(e, api_url, bot_token))
+            logger.error(
+                "Telegram image send exception: %s",
+                sanitize_webhook_log_text(
+                    api_url,
+                    e,
+                    exc=e,
+                    extra_secrets=(bot_token,),
+                    max_len=300,
+                ),
+            )
             return False
 
     def _convert_to_telegram_markdown(self, text: str) -> str:

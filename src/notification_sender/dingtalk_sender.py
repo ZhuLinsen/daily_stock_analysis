@@ -15,7 +15,7 @@ from src.formatters import (
     markdown_tables_to_key_value_rows,
     strip_hidden_markdown_metadata,
 )
-from src.utils.sanitize import sanitize_notification_error
+from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 
 logger = logging.getLogger(__name__)
 
@@ -182,14 +182,26 @@ class DingtalkSender:
                     logger.error(
                         "DingTalk message chunk %d send failed (DingTalk API error): %s",
                         index + 1,
-                        sanitize_notification_error(result, url, self.webhook_url, self.secret),
+                        sanitize_webhook_log_text(
+                            url,
+                            result,
+                            response=response,
+                            extra_secrets=(self.webhook_url, self.secret),
+                            max_len=300,
+                        ),
                     )
                     all_success = False
             except Exception as e:
                 logger.error(
                     "Failed to send DingTalk notification chunk %d: %s",
                     index + 1,
-                    sanitize_notification_error(e, url, self.webhook_url, self.secret),
+                    sanitize_webhook_log_text(
+                        url,
+                        e,
+                        exc=e,
+                        extra_secrets=(self.webhook_url, self.secret),
+                        max_len=300,
+                    ),
                 )
                 all_success = False
 

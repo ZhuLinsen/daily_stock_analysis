@@ -330,6 +330,7 @@ class RunDiagnosticContext:
     trigger_source: Optional[str] = None
     scope: Optional[str] = None
     provider_runs: List[ProviderRun] = field(default_factory=list)
+    chip_skips: Dict[str, str] = field(default_factory=dict)
     llm_runs: List[LLMRun] = field(default_factory=list)
     notification_runs: List[NotificationRun] = field(default_factory=list)
     history_runs: List[HistoryRun] = field(default_factory=list)
@@ -511,6 +512,7 @@ class RunDiagnosticContext:
             "trigger_source": self.trigger_source,
             "scope": self.scope,
             "provider_runs": [run.to_dict() for run in self.provider_runs],
+            **({"chip_skips": dict(self.chip_skips)} if self.chip_skips else {}),
             "llm_runs": [run.to_dict() for run in self.llm_runs],
             "notification_runs": [run.to_dict() for run in self.notification_runs],
             "history_runs": [run.to_dict() for run in self.history_runs],
@@ -896,6 +898,13 @@ def _notification_flow_event(
     }
 
 
+def record_chip_skip(provider: str, reason: str) -> None:
+    """A skipped provider must not appear as a network attempt or fallback target."""
+    context = get_current_diagnostic_context()
+    if context is not None:
+        context.chip_skips[provider] = reason
+
+
 def record_provider_run(
     *,
     data_type: str,
@@ -1254,6 +1263,48 @@ def _provider_component(
     )
 
 
+def _chip_component(runs: List[Dict[str, Any]], skipped: Dict[str, Any]) -> Optional[RunDiagnosticComponent]:
+    reasons = {
+        "PermissionDenied": "接口权限不足",
+        "PermissionCooldown": "权限不足，接口冷却中",
+        "ConnectionFailure": "连接中断或超时",
+        "CircuitOpen": "暂时熔断，跳过请求",
+        "NotConfigured": "未配置",
+        "Unsupported": "标的不支持",
+        "empty": "无数据或字段不完整",
+        "CancelledError": "已取消",
+        "ok": "获取成功",
+    }
+    names = {"AkshareFetcher": "AkShare", "TushareFetcher": "Tushare", "MiaoxiangFetcher": "东方财富妙想"}
+    outcomes = {}
+    # Show each source once. Never interpolate provider error text into the report.
+    for run in runs:
+        if run.get("data_type") != "chip":
+            continue
+        provider = run.get("provider")
+        if provider not in names:
+            continue
+        if outcomes.get(provider) != "ok":
+            outcomes[provider] = "ok" if run.get("success") else run.get("error_type")
+    for provider, reason in skipped.items():
+        if provider in names:
+            outcomes.setdefault(provider, reason)
+    if not outcomes:
+        return None
+    supported = [reason for reason in outcomes.values() if reason != "NotConfigured"]
+    if supported and all(reason == "Unsupported" for reason in supported):
+        return _component("chip", "筹码分布", "skipped", "当前标的不支持筹码分布")
+    messages = []
+    for provider, reason in outcomes.items():
+        label = reasons.get(str(reason), "获取失败")
+        if provider == "MiaoxiangFetcher" and reason == "NotConfigured":
+            label = "未配置 MX_APIKEY"
+        messages.append(f"{names[provider]} {label}")
+    success = "ok" in outcomes.values()
+    status = "ok" if success and len(outcomes) == 1 else "degraded"
+    return _component("chip", "筹码分布", status, "；".join(messages))
+
+
 def _news_component(context_snapshot: Dict[str, Any], raw_result: Dict[str, Any]) -> RunDiagnosticComponent:
     label = "新闻搜索"
     input_block = _analysis_input_block(context_snapshot, "news")
@@ -1484,6 +1535,10 @@ def build_run_diagnostic_summary(
         "history": _history_component(diagnostics, report_saved),
     }
 
+    chip = _chip_component(provider_runs, _as_dict(diagnostics.get("chip_skips")))
+    if chip is not None:
+        components["chip"] = chip
+
     has_evidence = bool(snapshot or raw or diagnostics or report_saved is not None)
     has_core_diagnostic_runs = bool(provider_runs or llm_runs)
     if not has_evidence or not diagnostics:
@@ -1558,6 +1613,7 @@ def format_copyable_diagnostics(summary: Dict[str, Any]) -> str:
         f"data_status: {summary.get('status', 'unknown')}",
         _component_line("realtime_quote"),
         _component_line("daily_data"),
+        *([_component_line("chip")] if "chip" in components else []),
         _component_line("news"),
         _component_line("llm"),
         _component_line("notification"),

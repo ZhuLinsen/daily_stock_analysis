@@ -14,7 +14,7 @@ import requests
 
 from src.config import Config
 from src.formatters import chunk_content_by_max_bytes, strip_hidden_markdown_metadata
-from src.utils.sanitize import sanitize_notification_error
+from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 
 
 logger = logging.getLogger(__name__)
@@ -170,13 +170,12 @@ class NtfySender:
             logger.error("ntfy request failed: HTTP %s", response.status_code)
             logger.debug(
                 "ntfy response body: %s",
-                sanitize_notification_error(
-                    response.text,
+                sanitize_webhook_log_text(
                     server_url,
-                    self._ntfy_url,
-                    self._ntfy_token,
-                    topic,
-                    max_length=200,
+                    response.text,
+                    response=response,
+                    extra_secrets=(topic, self._ntfy_url, self._ntfy_token),
+                    max_len=300,
                 ),
             )
             return False
