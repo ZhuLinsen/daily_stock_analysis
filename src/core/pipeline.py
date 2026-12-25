@@ -5731,11 +5731,24 @@ class StockAnalysisPipeline:
             reset_run_diagnostic_context(diag_token)
             reset_frozen_target_date(token)
     
-    def _prefetch_batch_data(self, stock_codes: List[str], dry_run: bool) -> None:
+    def _prefetch_batch_data(
+        self,
+        stock_codes: List[str],
+        dry_run: bool,
+        *,
+        reference_time: Optional[datetime] = None,
+    ) -> None:
         # Small lists are cheaper to fetch individually.
         if len(stock_codes) >= 5:
+            prefetch_kwargs: Dict[str, Any] = {"days": 30}
+            if reference_time is not None:
+                prefetch_kwargs["end_date"] = get_effective_trading_date(
+                    "cn", current_time=reference_time
+                ).strftime("%Y-%m-%d")
             with _worker_stage("batch", "prefetch_history"):
-                daily_prefetch_count = self.fetcher_manager.prefetch_daily_klines(stock_codes, days=30)
+                daily_prefetch_count = self.fetcher_manager.prefetch_daily_klines(
+                    stock_codes, **prefetch_kwargs
+                )
             if daily_prefetch_count > 0:
                 logger.info(
                     "[prefetch] component=daily_kline_prefetch action=complete "
@@ -5877,12 +5890,20 @@ class StockAnalysisPipeline:
             if not serial_schedule and (len(stock_codes) >= 5 or not dry_run):
                 if isinstance(executor, _DaemonThreadStockExecutor):
                     prefetch = executor.submit_prefetch(
-                        lambda _: self._prefetch_batch_data(stock_codes, dry_run)
+                        lambda _: self._prefetch_batch_data(
+                            stock_codes,
+                            dry_run,
+                            reference_time=resume_reference_time,
+                        )
                     )
                     if prefetch is not None:
                         prefetch.result()
                 else:
-                    self._prefetch_batch_data(stock_codes, dry_run)
+                    self._prefetch_batch_data(
+                        stock_codes,
+                        dry_run,
+                        reference_time=resume_reference_time,
+                    )
 
             future_to_code = {}
             for idx, code in enumerate(stock_codes):
