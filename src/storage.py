@@ -481,6 +481,10 @@ class BacktestResult(Base):
     operation_advice = Column(String(20))
     position_recommendation = Column(String(8))  # long/cash
 
+    # 实际评估窗口起止交易日（用于基准对齐，避免分析日期与停牌/盘前错位）
+    eval_start_date = Column(Date)
+    eval_end_date = Column(Date)
+
     # 价格与收益
     start_price = Column(Float)
     end_close = Column(Float)
@@ -1539,6 +1543,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
             # 创建所有表
             Base.metadata.create_all(self._engine)
+            self._ensure_backtest_result_eval_date_columns()
             self._ensure_llm_usage_telemetry_columns()
             self._ensure_decision_signal_profile_schema()
             self._ensure_stock_daily_canonical_id()
@@ -2858,6 +2863,37 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     index_columns.append(column_name)
                 unique_indexes.append(index_columns)
             return unique_indexes
+
+    def _ensure_backtest_result_eval_date_columns(self) -> None:
+        """Add nullable eval window dates to existing SQLite backtest tables."""
+        if not self._is_sqlite_engine:
+            return
+        inspector = inspect(self._engine)
+        if not inspector.has_table(BacktestResult.__tablename__):
+            return
+        try:
+            existing = {
+                column["name"]
+                for column in inspector.get_columns(BacktestResult.__tablename__)
+            }
+        except Exception as exc:
+            logger.error(
+                "[BacktestResult] failed to inspect eval date columns: %s",
+                exc,
+            )
+            raise
+        for column in ("eval_start_date", "eval_end_date"):
+            if column in existing:
+                continue
+            try:
+                with self._engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE {BacktestResult.__tablename__} "
+                        f"ADD COLUMN {column} DATE"
+                    )
+            except OperationalError as exc:
+                if not self._is_sqlite_duplicate_column_error(exc, column):
+                    raise
 
     def _ensure_llm_usage_telemetry_columns(self) -> None:
         """Add nullable P0a usage telemetry columns to existing SQLite DBs."""

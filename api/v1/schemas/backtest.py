@@ -20,6 +20,10 @@ class BacktestRunRequest(BaseModel):
     analysis_date_from: Optional[date] = Field(None, description="分析日期起始（含）")
     analysis_date_to: Optional[date] = Field(None, description="分析日期结束（含）")
     limit: int = Field(200, ge=1, le=2000, description="最多处理的分析记录数")
+    include_benchmark: bool = Field(
+        True,
+        description="是否自动回填基准指数日线并计算基准/超额收益（A股沪深300、美股标普500）",
+    )
 
 
 class BacktestRunResponse(BaseModel):
@@ -114,3 +118,4 @@ class PerformanceMetrics(BaseModel):
     advice_breakdown: Dict[str, Any] = Field(default_factory=dict)
     diagnostics: Dict[str, Any] = Field(default_factory=dict)
     quant_metrics: Optional[Dict[str, Any]] = None
+    benchmark: Optional[Dict[str, Any]] = None

@@ -112,6 +112,17 @@ export interface BacktestQuantMetrics {
   equityCurve?: BacktestEquityPoint[];
 }
 
+export interface BacktestBenchmarkMetrics {
+  status: string;
+  symbols: string[];
+  completedCount: number;
+  alignedCount: number;
+  excessCount: number;
+  avgBenchmarkReturnPct?: number | null;
+  avgAlignedSimulatedReturnPct?: number | null;
+  avgExcessReturnPct?: number | null;
+}
+
 export interface PerformanceMetrics {
   scope: string;
   code?: string;
@@ -142,4 +153,5 @@ export interface PerformanceMetrics {
   adviceBreakdown: Record<string, unknown>;
   diagnostics: Record<string, unknown>;
   quantMetrics?: BacktestQuantMetrics | null;
+  benchmark?: BacktestBenchmarkMetrics | null;
 }

@@ -1808,6 +1808,8 @@ Skill 观点评估使用同一盘中起算口径，新记录标记为 `skill-opi
 
 回测在每日分析流程完成后自动触发（非阻塞，失败不影响通知推送）。也可通过 API 手动触发。
 
+> 基准对比当前覆盖 A 股（沪深300，`sh000300`）与美股（标普500，`SPX`），使用与个股回测相同的实际起止交易日（评估时持久化 `eval_start_date`/`eval_end_date`，避免盘前分析日期或停牌错位）；无法确认结束日或基准起止价缺失/非正数时样本按不可用排除，不会退回指数自身第 N 根日线。`POST /api/v1/backtest/run` 的 `include_benchmark` 默认为 `true`，会尽力回填缺失的基准指数日线到本地缓存；设为 `false` 仅跳过联网回填，本地已缓存基准日线仍参与计算。`include_benchmark=true` 且本地存在可用基准数据时会刷新当前窗口整体与全部单股摘要，基准行情修正后存量摘要与动态查询保持一致。部分覆盖时页面显示「可比样本 X/Y」与可比样本模拟收益，超额收益仅基于同时具备模拟收益和基准收益的配对样本。
+
 ### 评估指标
 
 | 指标 | 说明 |
@@ -1818,6 +1820,7 @@ Skill 观点评估使用同一盘中起算口径，新记录标记为 `skill-opi
 | `avg_simulated_return_pct` | 平均模拟执行收益率（含止盈止损退出） |
 | `stop_loss_trigger_rate` | 止损触发率（仅统计配置了止损的记录） |
 | `take_profit_trigger_rate` | 止盈触发率（仅统计配置了止盈的记录） |
+| `benchmark` | 基准对比对象：`status`（`ok`/`partial`/`unavailable`）、`symbols`、`aligned_count`、`completed_count`、`avg_benchmark_return_pct`（基准平均收益）、`avg_aligned_simulated_return_pct`（可比样本平均模拟收益）、`avg_excess_return_pct`（可比样本平均模拟收益减基准收益） |
 
 ---
 
