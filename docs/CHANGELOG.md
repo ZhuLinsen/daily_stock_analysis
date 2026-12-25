@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 修复持仓账本删改时间线校验遗漏与缺价止损 100% 误报问题：`PortfolioService` 在删除 `buy` 交易、删除正向拆股与录入有效缩股（`split_ratio < 1`，统一 `EPS` 边界）后在同一写事务内从变更事件起向后校验超卖；超卖校验按卖单比较变更前后缺口，仅放行未新增或未扩大的既有缺口，拒绝新发生或扩大的超卖。交易删除与公司行动增删接口同步返回 `409 portfolio_oversell`，手工录入与 CSV 卖单均经同一账本重放校验。`PortfolioRiskService._build_stop_loss` 改为按 `price_available` 跳过缺价持仓，快照对极小正成本与极小正报价均保留原精度，避免价格持平被误判为 100% 止损；并向 Agent 工具与 `portfolio_stop_loss` 告警透传 `evaluated_count` / `unavailable_count`，全持仓缺价时明确标记 `record_status=degraded` 与 `data_available=false`。
+
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->
 
 ## [3.37.0] - 2026-12-20
