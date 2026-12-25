@@ -1434,6 +1434,24 @@ class TestGotifySender(unittest.TestCase):
 class TestAstrbotSender(unittest.TestCase):
     """Unit tests for AstrbotSender."""
 
+    @mock.patch("src.notification_sender.astrbot_sender.requests.post")
+    def test_failures_do_not_log_webhook_paths_or_response_bodies(self, mock_post):
+        url = "https://astrbot.example/hooks/private-route?key=private-query"
+        sender = AstrbotSender(_config(astrbot_url=url))
+        rejected = _response(403)
+        rejected.text = "Rejected hook private-route"
+        mock_post.side_effect = [rejected, requests.ConnectionError(f"Failed to connect to {url}")]
+
+        with self.assertLogs("src.notification_sender.astrbot_sender", level="DEBUG") as logs:
+            self.assertFalse(sender.send_to_astrbot("hello"))
+            self.assertFalse(sender.send_to_astrbot("hello"))
+        output = "\n".join(logs.output)
+        self.assertIn("HTTP 403", output)
+        self.assertIn("ConnectionError", output)
+        self.assertNotIn("private-route", output)
+        self.assertNotIn("private-query", output)
+        self.assertNotIn("Rejected hook", output)
+
     def test_send_returns_false_when_no_url(self):
         cfg = _config()
         sender = AstrbotSender(cfg)

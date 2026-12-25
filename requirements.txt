@@ -35,12 +35,13 @@ pandas>=2.0.0               # Data analysis
 pypinyin>=0.50.0            # Name-to-code resolver (pinyin matching)
 openpyxl>=3.1.0             # Excel (.xlsx) parsing for import
 numpy>=1.24.0               # Numeric computing
-fin-primitives>=3.2.0       # Technical indicators (Wilder RSI, TA-Lib compatible) for screening
+TA-Lib>=0.8.4               # Technical indicators (Wilder RSI) for screening, alerts and reports
 json-repair>=0.55.1         # JSON repair
 
 # AI analysis
 # Pure native HTTPX + SSE transport (OpenAI / Anthropic / Gemini / Azure / Cohere / Vertex / relays) uses httpx below.
 # Optional: pip install google-auth only when using Vertex AI with GCP ADC (Express API key mode needs zero extra deps).
+# Optional: pip install "botocore>=1.39" for Bedrock SigV4 or binary InvokeModel and Converse streams.
 PyYAML>=6.0                 # YAML parser for LITELLM_CONFIG / strategies / skills
 
 # Search engines for stock news

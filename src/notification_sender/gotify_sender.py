@@ -12,6 +12,7 @@ import requests
 
 from src.config import Config
 from src.formatters import markdown_tables_to_key_value_rows, strip_hidden_markdown_metadata
+from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 
 
 logger = logging.getLogger(__name__)
@@ -113,7 +114,16 @@ class GotifySender:
                 return True
 
             logger.error("Gotify request failed: HTTP %s", response.status_code)
-            logger.debug("Gotify response body: %s", response.text)
+            logger.debug(
+                "Gotify response body: %s",
+                sanitize_webhook_log_text(
+                    endpoint,
+                    response.text,
+                    response=response,
+                    extra_secrets=(self._gotify_token,),
+                    max_len=300,
+                ),
+            )
             return False
         except requests.exceptions.Timeout:
             logger.error("Failed to send Gotify message: request timed out")

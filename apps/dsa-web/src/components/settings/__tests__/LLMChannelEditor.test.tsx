@@ -2396,6 +2396,69 @@ describe('LLMChannelEditor', () => {
     expect(selectOptionValues('主模型')).toContain('openai/openai/gpt-4o-mini');
   });
 
+  it.each([
+    ['https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1', 'bedrock/us.amazon.nova-lite-v1:0', ''],
+    ['https://bedrock-mantle.us-east-1.api.aws/v1', 'bedrock_mantle/openai.gpt-5.4', ''],
+    ['https://relay.example/v1', 'bedrock/us.amazon.nova-lite-v1:0', 'openai/'],
+    ['https://relay.example/v1', 'bedrock_mantle/openai.gpt-5.4', 'openai/'],
+  ])('selects the runtime alias at %s for %s', (baseUrl: string, model: string, prefix: string) => {
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'custom' },
+          { key: 'LLM_CUSTOM_PROTOCOL', value: 'openai' },
+          { key: 'LLM_CUSTOM_BASE_URL', value: baseUrl },
+          { key: 'LLM_CUSTOM_API_KEY', value: 'channel-key' },
+          { key: 'LLM_CUSTOM_MODELS', value: model },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        modelProviderPrefixes={['openai', 'bedrock', 'bedrock_mantle']}
+        onSaved={() => {}}
+      />
+    );
+
+    expect(selectOptionValues('主模型').filter(Boolean)).toEqual([prefix + model]);
+  });
+
+  it('keeps discovered Mantle aliases when selecting a primary and saving', async () => {
+    const primary = 'bedrock_mantle/openai.gpt-5.4';
+    const fallback = 'bedrock_mantle/openai.gpt-oss-20b';
+    discoverLLMChannelModels.mockResolvedValue({
+      success: true, message: 'OK', resolvedProtocol: 'openai', models: [primary, fallback],
+    });
+    update.mockResolvedValue({
+      success: true, configVersion: 'v2', appliedCount: 1, skippedMaskedCount: 0,
+      reloadTriggered: true, updatedKeys: ['LLM_CUSTOM_MODELS'], warnings: [],
+    });
+    render(
+      <LLMChannelEditor
+        items={[
+          { key: 'LLM_CHANNELS', value: 'custom' },
+          { key: 'LLM_CUSTOM_PROTOCOL', value: 'openai' },
+          { key: 'LLM_CUSTOM_BASE_URL', value: 'https://bedrock-mantle.us-east-1.api.aws/openai/v1' },
+          { key: 'LLM_CUSTOM_API_KEY', value: 'channel-key' },
+          { key: 'LLM_CUSTOM_MODELS', value: fallback },
+        ]}
+        configVersion="v1"
+        maskToken="******"
+        modelProviderPrefixes={['openai', 'bedrock', 'bedrock_mantle']}
+        onSaved={() => {}}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: /自定义渠道/ }));
+    fireEvent.click(screen.getByRole('button', { name: '获取模型' }));
+    fireEvent.click(await screen.findByLabelText(primary));
+    expect(selectOptionValues('主模型').filter(Boolean)).toEqual([fallback, primary]);
+    fireEvent.change(screen.getByLabelText('主模型'), { target: { value: primary } });
+    fireEvent.click(screen.getByRole('button', { name: '保存 AI 配置' }));
+    await waitFor(() => expect(update).toHaveBeenCalled());
+    expect(update.mock.calls[0][0].items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: 'LLM_CUSTOM_MODELS', value: `${fallback},${primary}` }),
+      expect.objectContaining({ key: 'LITELLM_MODEL', value: primary }),
+    ]));
+  });
+
   it('discovers models and writes selected values back to channel config', async () => {
     discoverLLMChannelModels.mockResolvedValue({
       success: true,

@@ -35,6 +35,7 @@ _LEGACY_AUDIT_MARKER_NAMES = frozenset(
         "market_phase",
         "daily_market_context",
         "analysis_context_pack",
+        "analysis_memory",
         "quote",
         "news_context",
     }
@@ -399,8 +400,10 @@ def normalize_litellm_usage(
             cache_read = cached
             cache_field_observed = True
             capability = "supported"
-    elif provider_name == "openrouter":
+    elif provider_name in {"bedrock", "bedrock_mantle", "openrouter"}:
         read_tokens = _first_int(usage, "cache_read_tokens")
+        if read_tokens is None and provider_name != "openrouter":
+            read_tokens = _nested_int(usage, ("prompt_tokens_details", "cached_tokens"))
         write_tokens = _first_int(usage, "cache_write_tokens")
         if read_tokens is not None or write_tokens is not None:
             cache_read = read_tokens or 0

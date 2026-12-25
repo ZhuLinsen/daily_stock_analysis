@@ -18,6 +18,7 @@ from src.formatters import (
     format_slack_mrkdwn,
     strip_hidden_markdown_metadata,
 )
+from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 
 logger = logging.getLogger(__name__)
 
@@ -171,10 +172,17 @@ class SlackSender:
             if response.status_code == 200 and response.text == "ok":
                 logger.info("Slack Webhook message sent successfully")
                 return True
-            logger.error(f"Slack Webhook send failed: HTTP {response.status_code} {response.text[:200]}")
+            logger.error(
+                "Slack Webhook send failed: HTTP %s %s",
+                response.status_code,
+                sanitize_webhook_log_text(self._slack_webhook_url, response.text, response=response),
+            )
             return False
         except Exception as e:
-            logger.error(f"Slack Webhook send error: {e}")
+            logger.error(
+                "Slack Webhook send error: %s",
+                sanitize_webhook_log_text(self._slack_webhook_url, e, exc=e, max_len=300),
+            )
             return False
 
     def _send_slack_bot(

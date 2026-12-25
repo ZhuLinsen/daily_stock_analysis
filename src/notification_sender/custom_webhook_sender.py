@@ -10,10 +10,11 @@ import json
 import re
 import time
 from string import Template
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import unquote, unquote_plus, urljoin, urlparse, urlsplit
 
 import requests
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 from src.config import Config
 from src.formatters import (
@@ -38,8 +39,34 @@ BARK_TRUNCATION_SUFFIX = "..."
 # unquoted credential values; all boundary scanning runs in O(n) without regex
 # quantifier backtracking.
 _CREDENTIAL_KEY_RE = re.compile(
-    r"(?i)(?:access_token|token|secret|password|sign|sendkey|api_key)"
+    r"(?i)(?:access_token|token|secret|password|sendkey|api_?key|device_?key|(?<![A-Za-z])sign)"
 )
+_GENERIC_PATH_SEGMENTS = frozenset({
+    "api", "v1", "v2", "v3", "bot", "hook", "hooks", "open-apis", "robot",
+    "send", "push", "ping", "post", "chat", "data", "json", "text", "status",
+    "health", "test", "webhook", "webhooks", "notify", "message", "messages",
+    "services", "connect", "connection", "timeout", "retries", "failed",
+    "https", "error", "errors",
+})
+_BARK_NON_KEY_SEGMENTS = frozenset({"push", "ping"})
+_SECRET_QUERY_KEY_HINTS = (
+    "key", "secret", "token", "auth", "pass", "pwd", "sign", "sig", "signature", "credential", "device", "code",
+)
+
+
+def _replace_secret_token(text: str, secret: str, replacement: str) -> str:
+    """Replace ``secret`` in ``text``, using token boundaries for short (<8-char) tokens."""
+    if not secret or not text:
+        return text
+    if len(secret) >= 8:
+        return text.replace(secret, replacement)
+    prefix = (
+        r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrtbf]))"
+        if (secret[0].isalnum() or secret[0] == "_")
+        else ""
+    )
+    suffix = r"(?![A-Za-z0-9_])" if (secret[-1].isalnum() or secret[-1] == "_") else ""
+    return re.sub(f"{prefix}{re.escape(secret)}{suffix}", lambda _m: replacement, text)
 _UNQUOTED_VALUE_STOP_CHARS = frozenset(" \t\r\n\f\v,;&\"')]}")
 
 
@@ -175,6 +202,11 @@ def redact_unquoted_credentials(text: str) -> str:
         ):
             search_pos = val_start + 10
             continue
+        if text.startswith("***", val_start) and (
+            val_start + 3 == n or text[val_start + 3] in _UNQUOTED_VALUE_STOP_CHARS
+        ):
+            search_pos = val_start + 3
+            continue
         end = val_start
         while end < n and text[end] not in _UNQUOTED_VALUE_STOP_CHARS:
             end += 1
@@ -281,7 +313,11 @@ class CustomWebhookSender:
                     logger.error(f"Custom Webhook {i+1} send failed")
                     
             except Exception as e:
-                logger.error(f"Custom Webhook {i+1} send exception: {e}")
+                logger.error(
+                    "Custom Webhook %d send exception: %s",
+                    i + 1,
+                    self._sanitize_exception_for_log(url, e),
+                )
         
         logger.info(f"Custom Webhook dispatch completed: {success_count}/{len(self._custom_webhook_urls)} succeeded")
         return success_count > 0
@@ -330,7 +366,11 @@ class CustomWebhookSender:
                             i + 1,
                         )
             except Exception as e:
-                logger.error("Custom Webhook %d image send exception: %s", i + 1, e)
+                logger.error(
+                    "Custom Webhook %d image send exception: %s",
+                    i + 1,
+                    self._sanitize_exception_for_log(url, e),
+                )
         return success_count > 0
 
     _DINGTALK_RATE_LIMIT_ERRCODES = frozenset({88, 130101, 410100})
@@ -341,20 +381,26 @@ class CustomWebhookSender:
     def _mask_url_for_log(raw_url: str) -> str:
         """Strip query secret values and userinfo from URLs before logging or returning diagnostics."""
         try:
-            parsed = urlparse(raw_url)
+            parsed = urlsplit((raw_url or "").strip())
         except ValueError:
             return "[REDACTED_URL]"
         if not parsed.scheme or not parsed.netloc:
             return "[REDACTED_URL]"
         host = parsed.netloc.rsplit("@", 1)[-1]
+        is_bark_host = (parsed.hostname or "").lower() == "api.day.app"
         safe_segments: List[str] = []
+        seen_non_empty = False
         for segment in parsed.path.split("/"):
             if not segment:
                 safe_segments.append(segment)
                 continue
+            is_first_segment = not seen_non_empty
+            seen_non_empty = True
             lower = segment.lower()
             if (
-                len(segment) >= 16
+                ";" in segment
+                or (is_bark_host and is_first_segment and lower not in _BARK_NON_KEY_SEGMENTS)
+                or len(segment) >= 16
                 or lower.startswith("bot")
                 or "token" in lower
                 or "secret" in lower
@@ -375,7 +421,7 @@ class CustomWebhookSender:
     @classmethod
     def _sanitize_error_text(cls, text: Any, max_len: int = 200) -> str:
         """Redact URLs, tokens, and inline secrets from untrusted webhook response messages."""
-        raw = re.sub(r"\s+", " ", str(text or "")).strip()
+        raw = re.sub(r"\s+", " ", "" if text is None else str(text)).strip()
         if not raw:
             return ""
         # Redact quoted/escaped-JSON credentials before URL masking so trailing `\"`
@@ -388,16 +434,402 @@ class CustomWebhookSender:
         )
         sanitized = redact_unquoted_credentials(sanitized)
         sanitized = re.sub(
-            r"https?://[^\s\"'\\<>\)\],;]+",
-            lambda match: cls._mask_url_for_log(match.group(0)),
+            r"(?i)(\bwith url:\s*)(?!/?\[REDACTED\]|/\*\*\*)([^\s'\"\)\]]+)",
+            r"\1/[REDACTED]",
+            sanitized,
+        )
+        def _mask_url_match(match: re.Match) -> str:
+            raw_match = match.group(0)
+            stripped = raw_match.rstrip(";")
+            trailing = raw_match[len(stripped):]
+            return f"{cls._mask_url_for_log(stripped)}{trailing}"
+
+        sanitized = re.sub(
+            r"(?i)(?:https?|socks[45][ah]?)://(?:(?!;(?:https?|socks[45][ah]?)://)[^\s\"'\\<>\)\],])+",
+            _mask_url_match,
             sanitized,
         )
         return sanitized[:max_len]
 
+    @staticmethod
+    def _is_opaque_query_secret(value: str) -> bool:
+        """Return True for opaque (>=8-char) credential-like query values."""
+        if len(value) < 8 or "://" in value or any(ch.isspace() for ch in value):
+            return False
+        has_digit = any(ch.isdigit() for ch in value)
+        has_upper = any(ch.isupper() for ch in value)
+        has_lower = any(ch.islower() for ch in value)
+        return has_digit and (has_upper or (has_lower and len(value) >= 12))
+
     @classmethod
-    def _inspect_dingtalk_response(cls, url: str, response: Any) -> Optional[Dict[str, Any]]:
+    def _collect_query_secret_values(cls, query: str) -> List[str]:
+        """Extract credential-named or opaque query parameter values while preserving literal '+'."""
+        secrets_found: List[str] = []
+        for part in query.split("&"):
+            if not part or "=" not in part:
+                continue
+            raw_key, raw_val = part.split("=", 1)
+            key_lower = unquote_plus(raw_key).strip().lower()
+            is_secret_key = any(hint in key_lower for hint in _SECRET_QUERY_KEY_HINTS)
+            candidates: List[str] = []
+            for candidate in (raw_val, unquote(raw_val), unquote_plus(raw_val)):
+                cleaned = candidate.strip()
+                if len(cleaned) >= 2 and cleaned not in candidates:
+                    candidates.append(cleaned)
+            if not is_secret_key and not any(cls._is_opaque_query_secret(c) for c in candidates):
+                continue
+            secrets_found.extend(candidates)
+        return secrets_found
+
+    @staticmethod
+    def _expand_secret_variants(secret: str) -> List[str]:
+        variants = [secret]
+
+        def _add(val: str) -> None:
+            if val and val not in variants:
+                variants.append(val)
+
+        if '"' in secret or "\\" in secret or not secret.isascii():
+            for ensure_ascii in (False, True):
+                try:
+                    _add(json.dumps(secret, ensure_ascii=ensure_ascii)[1:-1])
+                except (TypeError, ValueError, UnicodeEncodeError):
+                    pass
+        if "/" in secret:
+            for base in list(variants):
+                _add(base.replace("/", r"\/"))
+        html_escape_chars = {
+            "=": r"\u003d",
+            "<": r"\u003c",
+            ">": r"\u003e",
+            "&": r"\u0026",
+            "+": r"\u002b",
+            "'": r"\u0027",
+        }
+        if any(ch in secret for ch in html_escape_chars):
+            for base in list(variants):
+                lower_escaped = base
+                upper_escaped = base
+                for ch, esc in html_escape_chars.items():
+                    if ch in base:
+                        lower_escaped = lower_escaped.replace(ch, esc)
+                        upper_escaped = upper_escaped.replace(ch, esc[:2] + esc[2:].upper())
+                _add(lower_escaped)
+                _add(upper_escaped)
+        return variants
+
+    @staticmethod
+    def _normalize_json_escapes_for_redaction(text: str) -> str:
+        """Unescape JSON ``\\/`` and printable ASCII ``\\u00XX`` (except quote/backslash) for secret matching."""
+        if r"\/" not in text and "\\u00" not in text.lower():
+            return text
+        normalized = text.replace(r"\/", "/")
+
+        def _unescape_ascii(match: re.Match) -> str:
+            code_point = int(match.group(1), 16)
+            if 0x20 <= code_point <= 0x7E and code_point not in (0x22, 0x5C):
+                return chr(code_point)
+            return match.group(0)
+
+        return re.sub(r"(?i)\\u00([2-7][0-9a-f])", _unescape_ascii, normalized)
+
+    @staticmethod
+    def _collect_response_urls(initial_url: str, response: Any) -> List[str]:
+        """Collect initial, final, and redirect-chain URLs from a requests Response."""
+        urls: List[str] = []
+
+        def _add(candidate: Any, base: str = "") -> None:
+            if not isinstance(candidate, str):
+                return
+            cleaned = candidate.strip()
+            if not cleaned:
+                return
+            if base and "://" not in cleaned:
+                try:
+                    cleaned = urljoin(base, cleaned)
+                except ValueError:
+                    pass
+            if cleaned not in urls:
+                urls.append(cleaned)
+
+        _add(initial_url)
+        if response is None:
+            return urls
+
+        history = getattr(response, "history", None)
+        chain = list(history) if isinstance(history, (list, tuple)) else []
+        chain.append(response)
+        for item in chain:
+            item_url = getattr(item, "url", None)
+            _add(item_url)
+            req = getattr(item, "request", None)
+            req_url = getattr(req, "url", None) if req is not None else None
+            _add(req_url)
+            headers = getattr(item, "headers", None)
+            if headers is not None and hasattr(headers, "get"):
+                loc = headers.get("Location") or headers.get("location")
+                base = (
+                    item_url
+                    if isinstance(item_url, str) and item_url.strip()
+                    else (req_url if isinstance(req_url, str) and req_url.strip() else initial_url)
+                )
+                _add(loc, base=base)
+        return urls
+
+    @classmethod
+    def _collect_exception_urls(cls, initial_url: str, exc: BaseException) -> List[str]:
+        """Collect initial, redirected request/response, and urllib3 pool URLs from an exception chain."""
+        urls: List[str] = []
+
+        def _add_url(candidate: Any) -> None:
+            if isinstance(candidate, str):
+                cleaned = candidate.strip()
+                if cleaned and cleaned not in urls:
+                    urls.append(cleaned)
+
+        _add_url(initial_url)
+        queue: List[BaseException] = [exc]
+        seen: set[int] = set()
+        while queue and len(seen) < 16:
+            node = queue.pop(0)
+            node_id = id(node)
+            if node_id in seen:
+                continue
+            seen.add(node_id)
+
+            req = getattr(node, "request", None)
+            if req is not None:
+                _add_url(getattr(req, "url", None))
+            resp = getattr(node, "response", None)
+            if resp is not None:
+                for u in cls._collect_response_urls("", resp):
+                    _add_url(u)
+
+            node_url = getattr(node, "url", None)
+            if isinstance(node_url, str) and node_url.strip():
+                raw_node_url = node_url.strip()
+                if "://" in raw_node_url:
+                    _add_url(raw_node_url)
+                else:
+                    pool = getattr(node, "pool", None)
+                    scheme = getattr(pool, "scheme", None) or "https"
+                    host = getattr(pool, "host", None) or "redirect.invalid"
+                    path = raw_node_url if raw_node_url.startswith("/") else f"/{raw_node_url}"
+                    _add_url(f"{scheme}://{host}{path}")
+
+            for attr in ("__cause__", "__context__", "reason"):
+                child = getattr(node, attr, None)
+                if isinstance(child, BaseException) and id(child) not in seen:
+                    queue.append(child)
+            for arg in getattr(node, "args", ()):
+                if isinstance(arg, BaseException) and id(arg) not in seen:
+                    queue.append(arg)
+        return urls
+
+    @staticmethod
+    def _summarize_request_exception(exc: BaseException) -> str:
+        """Build a safe diagnostic summary for HTTP/network exceptions without raw request targets."""
+        parts = [type(exc).__name__]
+        response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None)
+        if isinstance(status_code, int) and not isinstance(status_code, bool):
+            parts.append(f"HTTP {status_code}")
+
+        leaf: Optional[BaseException] = None
+        current: Optional[BaseException] = exc
+        seen: set[int] = set()
+        while current is not None and id(current) not in seen and len(seen) < 16:
+            seen.add(id(current))
+            next_exc: Optional[BaseException] = None
+            for candidate in (
+                getattr(current, "reason", None),
+                getattr(current, "__cause__", None),
+                getattr(current, "__context__", None),
+                *(a for a in getattr(current, "args", ()) if isinstance(a, BaseException)),
+            ):
+                if isinstance(candidate, BaseException) and id(candidate) not in seen:
+                    next_exc = candidate
+                    break
+            if next_exc is None:
+                break
+            leaf = next_exc
+            current = next_exc
+
+        details: List[str] = []
+        if leaf is not None:
+            details.append(f"cause={type(leaf).__name__}")
+            if isinstance(leaf, OSError) and isinstance(leaf.errno, int) and not isinstance(leaf.errno, bool):
+                # Omit untrusted leaf.strerror because proxy/network wrappers can embed URLs or credentials.
+                details.append(f"errno={leaf.errno}")
+        elif isinstance(exc, requests.exceptions.TooManyRedirects):
+            details.append("too many redirects")
+
+        if details:
+            return f"{' '.join(parts)} ({', '.join(details)})"
+        return " ".join(parts)
+
+    @classmethod
+    def _sanitize_error_text_for_urls(
+        cls,
+        urls: Iterable[str],
+        raw_text: Any,
+        *,
+        extra_secrets: Iterable[str] = (),
+        max_len: int = 300,
+    ) -> str:
+        """Redact target/redirected webhook URL paths, params, queries, userinfo, and echoed secrets."""
+        text = "" if raw_text is None else str(raw_text)
+        url_variants: List[str] = []
+        path_targets: List[str] = []
+        standalone_secrets: set[str] = set()
+        for raw_secret in extra_secrets:
+            if isinstance(raw_secret, str):
+                cleaned_secret = raw_secret.strip()
+                if cleaned_secret:
+                    standalone_secrets.update(cls._expand_secret_variants(cleaned_secret))
+
+        for raw_url in urls:
+            cleaned_url = (raw_url or "").strip() if isinstance(raw_url, str) else ""
+            if not cleaned_url:
+                continue
+            if cleaned_url not in url_variants:
+                url_variants.append(cleaned_url)
+            try:
+                prepared = requests.models.PreparedRequest()
+                prepared.prepare_url(cleaned_url, None)
+                if prepared.url and prepared.url not in url_variants:
+                    url_variants.append(prepared.url)
+                if prepared.path_url:
+                    path_targets.append(prepared.path_url)
+                    decoded_path_url = unquote(prepared.path_url)
+                    if decoded_path_url != prepared.path_url:
+                        path_targets.append(decoded_path_url)
+            except Exception:
+                pass
+
+        if url_variants:
+            for variant in url_variants:
+                try:
+                    parsed = urlsplit(variant)
+                except ValueError:
+                    continue
+                if parsed.password:
+                    for pwd in {parsed.password, unquote(parsed.password)}:
+                        if pwd:
+                            standalone_secrets.update(cls._expand_secret_variants(pwd))
+
+                raw_target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+                if raw_target and raw_target != "/":
+                    path_targets.append(raw_target)
+                    decoded_target = unquote(raw_target)
+                    if decoded_target != raw_target:
+                        path_targets.append(decoded_target)
+                if parsed.path and parsed.path != "/":
+                    path_targets.append(parsed.path)
+                    decoded_path = unquote(parsed.path)
+                    if decoded_path != parsed.path:
+                        path_targets.append(decoded_path)
+
+                if parsed.query:
+                    for query in {parsed.query, unquote(parsed.query)}:
+                        if query:
+                            standalone_secrets.add(query)
+                    for val in cls._collect_query_secret_values(parsed.query):
+                        standalone_secrets.update(cls._expand_secret_variants(val))
+
+                is_bark_host = (parsed.hostname or "").lower() == "api.day.app"
+                seen_non_empty = False
+                for raw_segment in parsed.path.split("/"):
+                    if not raw_segment:
+                        continue
+                    is_first_segment = not seen_non_empty
+                    seen_non_empty = True
+                    # Split RFC 3986 path parameters (e.g. /push;key=SECRET) so semicolon
+                    # parameter values are also extracted and redacted when echoed standalone.
+                    seg_parts = raw_segment.split(";")
+                    base_segment = seg_parts[0]
+                    for param_part in seg_parts[1:]:
+                        if "=" in param_part:
+                            for val in cls._collect_query_secret_values(param_part):
+                                standalone_secrets.update(cls._expand_secret_variants(val))
+                        elif len(param_part) >= 3:
+                            for val in {param_part, unquote(param_part)}:
+                                if val:
+                                    standalone_secrets.update(cls._expand_secret_variants(val))
+
+                    for segment in {base_segment, unquote(base_segment)} if base_segment else ():
+                        if not segment:
+                            continue
+                        if is_bark_host and is_first_segment and segment.lower() not in _BARK_NON_KEY_SEGMENTS:
+                            standalone_secrets.update(cls._expand_secret_variants(segment))
+                        elif len(segment) >= 3 and segment.lower() not in _GENERIC_PATH_SEGMENTS:
+                            standalone_secrets.update(cls._expand_secret_variants(segment))
+
+        if url_variants or standalone_secrets:
+            sorted_targets = sorted({t for t in path_targets if t and t != "/"}, key=len, reverse=True)
+            sorted_secrets = sorted(standalone_secrets, key=len, reverse=True)
+
+            def _apply_replacements(value: str) -> str:
+                for variant in url_variants:
+                    value = value.replace(variant, cls._mask_url_for_log(variant))
+                for target in sorted_targets:
+                    value = value.replace(target, "/[REDACTED]")
+                for secret in sorted_secrets:
+                    value = _replace_secret_token(value, secret, "[REDACTED]")
+                return value
+
+            text = _apply_replacements(text)
+            normalized = cls._normalize_json_escapes_for_redaction(text)
+            if normalized != text:
+                text = _apply_replacements(normalized)
+        return cls._sanitize_error_text(text, max_len=max_len)
+
+    @classmethod
+    def _sanitize_error_text_for_url(cls, url: str, raw_text: Any, *, max_len: int = 300) -> str:
+        """Redact target webhook URL path/params/query/userinfo and echoed secrets from log text."""
+        return cls._sanitize_error_text_for_urls((url,), raw_text, max_len=max_len)
+
+    def _sanitize_text_for_urls(self, urls: Iterable[str], raw_text: Any, *, max_len: int = 300) -> str:
+        """Redact bearer token and target/redirected webhook URL credentials from log text."""
+        extra = (self._custom_webhook_bearer_token,) if self._custom_webhook_bearer_token else ()
+        return self._sanitize_error_text_for_urls(urls, raw_text, extra_secrets=extra, max_len=max_len)
+
+    def _sanitize_text_for_url(self, url: str, raw_text: Any, *, max_len: int = 300) -> str:
+        """Redact bearer token and target webhook URL credentials from log text."""
+        return self._sanitize_text_for_urls((url,), raw_text, max_len=max_len)
+
+    def _sanitize_exception_for_log(self, url: str, exc: Exception) -> str:
+        """Log safe exception type/status without raw request targets and redact related URL secrets."""
+        related_urls = self._collect_exception_urls(url, exc)
+        if isinstance(exc, (requests.exceptions.RequestException, Urllib3HTTPError)):
+            summary = self._summarize_request_exception(exc)
+            return self._sanitize_text_for_urls(related_urls, summary, max_len=300)
+        return self._sanitize_text_for_urls(related_urls, exc, max_len=300)
+
+    @staticmethod
+    def _resolve_final_response_url(initial_url: str, response: Any) -> str:
+        """Return the actual final URL that produced ``response``, falling back to ``initial_url``."""
+        if response is not None:
+            resp_url = getattr(response, "url", None)
+            if isinstance(resp_url, str) and resp_url.strip():
+                return resp_url.strip()
+            req = getattr(response, "request", None)
+            req_url = getattr(req, "url", None) if req is not None else None
+            if isinstance(req_url, str) and req_url.strip():
+                return req_url.strip()
+        return (initial_url or "").strip()
+
+    @classmethod
+    def _inspect_dingtalk_response(
+        cls,
+        url: str,
+        response: Any,
+        *,
+        bearer_token: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         """Inspect DingTalk JSON payloads on HTTP 2xx and classify retryability and chunk fallback."""
-        if not cls._is_dingtalk_api_host(url):
+        final_url = cls._resolve_final_response_url(url, response)
+        if not cls._is_dingtalk_api_host(final_url):
             return None
         try:
             data = response.json()
@@ -433,19 +865,45 @@ class CustomWebhookSender:
                 or ("size" in raw_lower and "exceed" in raw_lower)
             )
         )
-        safe_errmsg = cls._sanitize_error_text(raw_errmsg) or "unknown error"
+        related_urls = cls._collect_response_urls(url, response)
+        extra_secrets = (bearer_token,) if bearer_token else ()
+        raw_errcode_str = str(errcode)
+        safe_errcode = (
+            cls._sanitize_error_text_for_urls(
+                related_urls,
+                raw_errcode_str,
+                extra_secrets=extra_secrets,
+                max_len=64,
+            )
+            or "unknown"
+        )
+        safe_errmsg = (
+            cls._sanitize_error_text_for_urls(
+                related_urls,
+                raw_errmsg,
+                extra_secrets=extra_secrets,
+                max_len=200,
+            )
+            or "unknown error"
+        )
         return {
-            "errcode": errcode,
-            "summary": f"errcode={errcode} ({safe_errmsg})",
+            "errcode": errcode if safe_errcode == raw_errcode_str else safe_errcode,
+            "summary": f"errcode={safe_errcode} ({safe_errmsg})",
             "retryable": retryable,
             "rate_limited": rate_limited,
             "allow_chunk_fallback": allow_chunk_fallback,
         }
 
     @classmethod
-    def _extract_dingtalk_error(cls, url: str, response: Any) -> Optional[str]:
+    def _extract_dingtalk_error(
+        cls,
+        url: str,
+        response: Any,
+        *,
+        bearer_token: Optional[str] = None,
+    ) -> Optional[str]:
         """Inspect DingTalk JSON payloads on HTTP 2xx so API-level errors fail closed."""
-        info = cls._inspect_dingtalk_response(url, response)
+        info = cls._inspect_dingtalk_response(url, response, bearer_token=bearer_token)
         return info["summary"] if info is not None else None
 
     def _post_custom_webhook_with_detail(self, url: str, payload: dict, timeout: int = 30) -> Tuple[bool, bool, bool]:
@@ -460,13 +918,24 @@ class CustomWebhookSender:
         body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
         response = requests.post(url, data=body, headers=headers, timeout=timeout, verify=self._webhook_verify_ssl)
         if 200 <= response.status_code < 300:
-            dingtalk_info = self._inspect_dingtalk_response(url, response)
+            dingtalk_info = self._inspect_dingtalk_response(
+                url,
+                response,
+                bearer_token=self._custom_webhook_bearer_token,
+            )
             if dingtalk_info is not None:
                 logger.error("Custom Webhook DingTalk API error: %s", dingtalk_info["summary"])
                 return False, bool(dingtalk_info["allow_chunk_fallback"]), bool(dingtalk_info["rate_limited"])
             return True, False, False
         logger.error(f"Custom Webhook send failed: HTTP {response.status_code}")
-        logger.debug("Response body: %s", self._sanitize_error_text(getattr(response, "text", "")))
+        logger.debug(
+            "Response body: %s",
+            self._sanitize_text_for_urls(
+                self._collect_response_urls(url, response),
+                getattr(response, "text", ""),
+                max_len=200,
+            ),
+        )
         return False, response.status_code != 429, response.status_code == 429
 
     def _post_custom_webhook(self, url: str, payload: dict, timeout: int = 30) -> bool:
@@ -542,7 +1011,11 @@ class CustomWebhookSender:
 
         latency_ms = int((time.perf_counter() - started_at) * 1000)
         if 200 <= response.status_code < 300:
-            dingtalk_info = self._inspect_dingtalk_response(url, response)
+            dingtalk_info = self._inspect_dingtalk_response(
+                url,
+                response,
+                bearer_token=self._custom_webhook_bearer_token,
+            )
             if dingtalk_info is not None:
                 return {
                     "channel": "custom",
@@ -758,7 +1231,12 @@ class CustomWebhookSender:
                 else:
                     logger.error("Custom Webhook Discord chunk %d/%d send failed", idx + 1, total)
             except Exception as exc:
-                logger.error("Custom Webhook Discord chunk %d/%d exception: %s", idx + 1, total, exc)
+                logger.error(
+                    "Custom Webhook Discord chunk %d/%d exception: %s",
+                    idx + 1,
+                    total,
+                    self._sanitize_exception_for_log(url, exc),
+                )
             if idx < total - 1:
                 time.sleep(1)
         return ok == total
@@ -807,7 +1285,12 @@ class CustomWebhookSender:
                 else:
                     logger.error(f"DingTalk chunked send failed: chunk {idx+1}/{total}")
             except Exception as exc:
-                logger.error("DingTalk chunked send exception: chunk %d/%d: %s", idx + 1, total, exc)
+                logger.error(
+                    "DingTalk chunked send exception: chunk %d/%d: %s",
+                    idx + 1,
+                    total,
+                    self._sanitize_exception_for_log(url, exc),
+                )
 
             if idx < total - 1:
                 _time.sleep(1)
@@ -876,3 +1359,31 @@ class CustomWebhookSender:
             'discord.com/api/webhooks' in url_lower
             or 'discordapp.com/api/webhooks' in url_lower
         )
+
+
+def sanitize_webhook_log_text(
+    url: Optional[str],
+    raw_text: Any,
+    *,
+    response: Any = None,
+    exc: Optional[BaseException] = None,
+    extra_secrets: Iterable[Optional[str]] = (),
+    max_len: int = 200,
+) -> str:
+    """Redact configured and redirected webhook credentials from dedicated-sender log text.
+
+    Exceptions from ``requests`` are reduced to a safe summary before redaction.
+    """
+    urls: List[str] = [url or ""]
+    if exc is not None:
+        urls = CustomWebhookSender._collect_exception_urls(url or "", exc)
+    if response is not None:
+        urls.extend(CustomWebhookSender._collect_response_urls(url or "", response))
+    if exc is not None and isinstance(exc, (requests.exceptions.RequestException, Urllib3HTTPError)):
+        raw_text = CustomWebhookSender._summarize_request_exception(exc)
+    return CustomWebhookSender._sanitize_error_text_for_urls(
+        urls,
+        raw_text,
+        extra_secrets=[item for item in extra_secrets if isinstance(item, str) and item.strip()],
+        max_len=max_len,
+    )
