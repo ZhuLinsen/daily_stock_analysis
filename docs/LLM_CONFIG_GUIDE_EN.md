@@ -65,7 +65,7 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
 - **Custom headers**: pass gateway/tenant headers via `LLM_<CHANNEL>_EXTRA_HEADERS={"X-Tenant":"demo"}`.
 - **Priority rule**: `YAML > LLM_CHANNELS > single-provider keys`. When `LLM_CHANNELS` is set, standalone keys such as `OPENAI_API_KEY` or `DEEPSEEK_API_KEY` are ignored.
 
-### Native Cloud Providers (Azure / Cohere / Vertex AI) & Bedrock Gateway
+### Native Cloud Providers (Azure / Cohere / Vertex AI / Amazon Bedrock)
 
 - **Azure OpenAI / Azure AI Foundry** (zero extra deps; supports classic deployments, `/openai/v1`, Foundry `/models`, `api-key`, and Entra `AZURE_AD_TOKEN`):
 
@@ -94,7 +94,68 @@ LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
   - **Express API Key (zero extra deps)**: set `VERTEXAI_API_KEY=...` and `LITELLM_MODEL=vertex_ai/gemini-4-hydrogen`.
   - **GCP ADC / Service Account**: install optional `pip install google-auth`, then set `GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa.json`, `VERTEXAI_PROJECT=your-project`, `VERTEXAI_LOCATION=us-central1` (or `global`), and `LITELLM_MODEL=vertex_ai/gemini-4-hydrogen` (or `vertex_ai/claude-sonnet-4-6`).
 
-- **AWS Bedrock / SageMaker**: direct AWS IAM SigV4 is not built in. Connect via an OpenAI-compatible endpoint or relay using `LLM_CHANNELS=custom` (`LLM_CUSTOM_BASE_URL`, `LLM_CUSTOM_API_KEY`, `LLM_CUSTOM_MODELS`).
+- **Amazon Bedrock** supports Runtime and Mantle using a Bedrock API key or AWS credentials.
+
+  ```env
+  AWS_REGION=us-west-2
+  AWS_BEARER_TOKEN_BEDROCK=your-bedrock-api-key
+  LITELLM_MODEL=bedrock/openai.gpt-oss-20b-1:0
+  ```
+
+  The resolver checks `AWS_REGION` then `AWS_DEFAULT_REGION`. For Mantle use `bedrock_mantle/openai.gpt-oss-20b`. Check the model ID and path in the selected Region. In channel settings choose `openai`, enter the prefixed model and a channel key, and use `https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1` or `https://bedrock-mantle.us-west-2.api.aws/v1`. Some Mantle models require `/openai/v1`. Enter Runtime model IDs manually because Runtime has no OpenAI model list.
+  Mantle discovery uses `/v1/models` for both base paths. Keep the returned `bedrock_mantle/` prefix when saving. Discovered Claude IDs also include `messages/`. On a Responses channel select compatible models only.
+  For Runtime GPT-OSS, complete leading `<reasoning>` blocks are removed in both reply modes. Incomplete blocks and literal tags later in the answer are preserved.
+
+  API-key calls to Chat Completions, Responses and Messages need no AWS packages.
+  For IAM or streaming InvokeModel and Converse, run `pip install "botocore>=1.39"`.
+  [AWS documents SigV4 for Runtime Chat Completions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html).
+  For IAM, set `AWS_REGION` and
+  `BEDROCK_USE_AWS_CREDENTIALS=true`, and omit the API key. The native
+  transport signs each request with SigV4 using the AWS credential chain
+  (environment, profile or role). API keys take precedence. Unsaved web
+  channel tests cannot use ambient IAM credentials. SageMaker still needs
+  an OpenAI-compatible relay via `LLM_CHANNELS=custom`.
+
+  For a named profile, start DSA with `AWS_PROFILE=my-profile`. For IAM Identity Center, first run `aws sso login --profile my-profile` in a terminal. DSA does not launch interactive sign-in. Restart DSA after switching profiles. Enable IAM only when everyone using the service may invoke models under that identity. Agent skills can use the same authorized role.
+
+  Use a direct `LITELLM_MODEL` for IAM. An enabled Bedrock channel needs its own key even if the host has credentials. The configuration API masks the saved `AWS_BEARER_TOKEN_BEDROCK`. A generation-backend test uses the draft key and region without saving them. A draft cannot grant access to host IAM.
+
+  When testing an unsaved Bedrock channel, enter its regional URL and key. The test does not inherit the server's region. If an enabled channel is rejected (for example, a Messages model was added to a Responses channel), its native aliases cannot silently switch to the host's region, API key or IAM role. Correct the channel or disable it before using those aliases directly. Independently configured fallback models remain available to the Agent.
+
+### Bedrock API selection
+
+Set `LITELLM_MODEL` to the service, API prefix and model ID. Without an API prefix the adapter uses Chat Completions. These examples use `us-east-1`.
+
+| Service | API | Model setting |
+| --- | --- | --- |
+| Runtime | InvokeModel / InvokeModelWithResponseStream | `bedrock/invoke/us.anthropic.claude-haiku-4-5-20251001-v1:0` |
+| Runtime | Converse / ConverseStream | `bedrock/converse/us.amazon.nova-lite-v1:0` |
+| Runtime | Chat Completions | `bedrock/chat/openai.gpt-oss-20b-1:0` |
+| Runtime | Responses | `bedrock/responses/us.openai.gpt-5.4` |
+| Runtime | Messages | `bedrock/messages/us.anthropic.claude-haiku-4-5-20251001-v1:0` |
+| Mantle | Chat Completions | `bedrock_mantle/chat/openai.gpt-oss-20b` |
+| Mantle | Responses | `bedrock_mantle/responses/openai.gpt-oss-20b` |
+| Mantle | Messages | `bedrock_mantle/messages/anthropic.claude-haiku-4-5` |
+
+For a direct regional endpoint, set `LLM_<CHANNEL>_API_SURFACE=responses` on an `openai` channel. Both `bedrock_mantle/openai.gpt-5.4` and `bedrock_mantle/responses/openai.gpt-5.4` work. Do not combine this setting with `chat/`, `messages/`, `invoke/` or `converse/`.
+
+For a third-party OpenAI-compatible gateway, enter the full ID returned by the gateway, including any `bedrock/` or `bedrock_mantle/` prefix. For example, the gateway model `bedrock/us.amazon.nova-lite-v1:0` has the primary model alias `openai/bedrock/us.amazon.nova-lite-v1:0`. Requests send the original ID and the channel key to the gateway.
+
+For Chat Completions and Responses, a single Mantle channel can serve both hosted GPT and GPT-OSS models. Whether the channel URL ends in `/v1` or `/openai/v1`, the client selects `/openai/v1` for hosted GPT-5 and GPT-6 models and `/v1` for GPT-OSS on each request.
+
+For GPT-OSS 20B and [120B](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-oss-120b.html), use Runtime Chat Completions or Mantle Responses. On Runtime, the client rejects both the `responses/` prefix and the channel setting `API_SURFACE=responses` for these models before sending a request. For example, switch from `bedrock/openai.gpt-oss-20b-1:0` to `bedrock_mantle/responses/openai.gpt-oss-20b` to use Responses.
+
+For image input, try `us.openai.gpt-5.4` on Runtime or `openai.gpt-5.4` on Mantle. GPT-OSS accepts text only. Check the AWS model cards for [GPT-5.4](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-54.html) and [GPT-OSS 20B](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-oss-20b.html) for supported regions, model IDs and API paths.
+
+`bedrock/invoke/` accepts model IDs, foundation model ARNs and system-defined inference profile ARNs that identify Claude or Nova. The client rejects other targets before sending a request. For other model families or application profiles with opaque IDs, use `bedrock/converse/` followed by the model ID or ARN if the model supports Converse.
+
+Use a model that supports the requested tools and image inputs. All eight APIs support regular or streamed generation. Responses requests set `store=false`. Usage telemetry preserves cache reads and writes when reported by Claude or Converse.
+
+Converse delivers tool calls to the Agent only on a tool-use stop. Malformed output, malformed tool use, filtering, refusal and guardrail intervention report the service's stop reason and discard pending calls. With [Claude extended thinking](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-extended-thinking.html), Messages and Claude InvokeModel preserve the signed and redacted blocks in order when returning tool results to the same model, including after a streamed reply.
+
+Both Responses configuration styles use the same serializer, preserve caller token limits and replay reasoning items with tool history. For [structured output](https://docs.aws.amazon.com/bedrock/latest/userguide/structured-output.html) on compatible Claude or Converse routes, use `response_format.type=json_schema` with an explicit schema. These routes reject plain `json_object` mode. Nova InvokeModel rejects structured output. The screening ranker can fall back to its prompt-based JSON instructions.
+
+Run `python main.py --doctor` to check routing and credentials offline. It cannot establish AWS model access. Run `python scripts/check_env.py --llm` for a **billable** test analysis. It uses the configured model and fallback policy, requires no Google connectivity check and exits nonzero on failure.
 
 ### Local Models (Ollama / Hermes)
 
@@ -210,6 +271,6 @@ python scripts/check_env.py --llm  # Live minimal LLM request to verify connecti
 | HTTP 404 or HTML body (`hint_code=missing_v1`) | Missing `/v1` in Base URL or extra `/chat/completions` | Set Base URL to the provider root (e.g. `https://your-relay.example.com/v1`). |
 | HTTP 403 blocked (`hint_code=waf_blocked`) | Blocked by Cloudflare / WAF, not an invalid key | Check egress proxy IP or contact your relay administrator. |
 | `hint_code=responses_unsupported` | Relay does not expose `/responses` | Switch channel `API Surface` back to `chat_completions`. |
-| `hint_code=gateway_required` | Direct `bedrock/` or `sagemaker/` prefix used | Connect via an OpenAI-compatible endpoint or relay using `LLM_CHANNELS=custom`. |
+| `hint_code=gateway_required` | Incomplete Bedrock region or channel settings, or a direct SageMaker connection | Set the Bedrock region and supply an API key or enable `BEDROCK_USE_AWS_CREDENTIALS=true` at runtime. Unsaved channel tests require a regional endpoint and an API key. For SageMaker, use a compatible gateway via `LLM_CHANNELS=custom`. |
 | `hint_code=vertex_auth_dependency_missing` | Vertex AI GCP ADC used without `google-auth` | Run `pip install google-auth`, or switch to `VERTEXAI_API_KEY` (Vertex Express). |
 | Ollama returns 404 | Ollama URL placed in `OPENAI_BASE_URL` | Use `OLLAMA_API_BASE=http://127.0.0.1:11434` or `LLM_CHANNELS=ollama`. |

@@ -30,9 +30,9 @@ def call_tool(request):
     if request.param == "agent":
         registry = get_tool_registry(config)
 
-        def call(name):
+        def call(name, **overrides):
             _, text, ok, *_ = execute_runner_tool_call(
-                tool_call=ToolCall("test", name, args), tool_registry=registry,
+                tool_call=ToolCall("test", name, {**args, **overrides}), tool_registry=registry,
             )
             assert ok, text
             return json.loads(text, parse_constant=_reject_constant)
@@ -40,10 +40,10 @@ def call_tool(request):
         types = pytest.importorskip("mcp.types")
         server, _ = build_mcp_server(McpReadOnlySurface(config))
 
-        def call(name):
+        def call(name, **overrides):
             response = asyncio.run(server.request_handlers[types.CallToolRequest](
                 types.CallToolRequest(
-                    method="tools/call", params=types.CallToolRequestParams(name=name, arguments=args),
+                    method="tools/call", params=types.CallToolRequestParams(name=name, arguments={**args, **overrides}),
                 )
             )).root
             assert not response.isError, response.content
@@ -136,3 +136,31 @@ def test_trend_volume_ratio_distinguishes_unavailable_from_zero(prior, current, 
     if expected is None:
         assert "缩量" not in result.volume_trend
         assert "暂无数据" in result.volume_trend
+
+
+@pytest.mark.parametrize(("periods", "count", "alignment"), [
+    ("20,60", 0, "数据不足"),
+    ("5,20", 1, "多头排列"),
+])
+def test_ma_alignment_requires_an_available_average(call_tool, daily_bars, periods, count, alignment):
+    daily_bars([10, 11, 12, 13, 14, 15], [100] * 6)
+    result = call_tool("calculate_ma", periods=periods)
+    assert result["ma"]["ma20"] is None
+    assert result["total_ma_count"] == result["above_ma_count"] == count
+    assert result["ma_alignment"] == alignment
+
+
+@pytest.mark.parametrize(("closes", "volumes", "up", "down", "pattern"), [
+    ([10] * 6, [100] * 6, 0, 0, "量价关系中性"),
+    ([10, 11, 11, 10, 11, 12], [900, 100, 500, 60, 100, 100], 100, 60, "量价配合良好"),
+    ([10, 11, 12, 13, 14, 15], [100] * 6, 100, 0, "量价关系中性"),
+    ([10, 9, 8, 7, 6, 5], [100] * 6, 0, 100, "量价关系中性"),
+])
+def test_volume_analysis_compares_only_observed_directions(
+    call_tool, daily_bars, closes, volumes, up, down, pattern,
+):
+    daily_bars(closes, volumes)
+    result = call_tool("get_volume_analysis")
+    assert result["avg_up_day_volume"] == up
+    assert result["avg_down_day_volume"] == down
+    assert result["pattern"].startswith(pattern)

@@ -1661,4 +1661,1082 @@ describe('stockPoolStore', () => {
       expect(useStockPoolStore.getState().duplicateError).toBeNull();
     });
   });
+
+  it('keeps pinned exact historical snapshot when a background same-stock task completes and unpins after explicit user reanalysis (OR-COR-5f9c52a1)', async () => {
+    const pinnedSnapshot = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 101,
+        queryId: 'q-101',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+      },
+      summary: {
+        ...historyReport.summary,
+        analysisSummary: '回测锁定的茅台历史快照 #101',
+      },
+    };
+    const newerBackgroundReport = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 206,
+        queryId: 'q-206',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+      },
+      summary: {
+        ...historyReport.summary,
+        analysisSummary: '后台刚完成的茅台新报告 #206',
+      },
+    };
+
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 101 ? Promise.resolve(pinnedSnapshot) : Promise.resolve(newerBackgroundReport)
+    ));
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 206, queryId: 'q-206', createdAt: '2026-03-25T10:00:00Z' },
+        { ...historyItem, id: 101, queryId: 'q-101', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+
+    await useStockPoolStore.getState().selectHistoryItem(101, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+    expect(historyApi.getDetail).not.toHaveBeenCalledWith(206);
+
+    // Submitting analysis for an unrelated stock keeps the pinned Moutai snapshot protected
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'task-analyze-aapl',
+      status: 'pending',
+    });
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: 'AAPL',
+      stockName: 'Apple',
+    });
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+    expect(historyApi.getDetail).not.toHaveBeenCalledWith(206);
+
+    // Explicit user reanalysis of the pinned stock unpins the snapshot so the user's new task auto-selects when it completes
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'task-reanalyze-600519',
+      status: 'pending',
+    });
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      forceRefresh: true,
+    });
+
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-reanalyze-600519',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(206);
+  });
+
+  it('does not unpin snapshot when a pre-pin in-flight analyzeAsync resolves or when submitting same-digits index sh000016 against stock 000016', async () => {
+    const delayedAnalyze = createDeferred<{ taskId: string; status: 'pending' }>();
+    vi.mocked(analysisApi.analyzeAsync).mockReturnValueOnce(delayedAnalyze.promise);
+
+    // 1. User initiates Moutai analysis BEFORE navigating to backtest snapshot #101
+    const inFlightSubmit = useStockPoolStore.getState().submitAnalysis({
+      stockCode: '600519',
+      stockName: '贵州茅台',
+    });
+
+    const pinnedMoutai = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 101,
+        queryId: 'q-101',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        assetType: 'stock' as const,
+      },
+    };
+    const newerMoutai = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 206,
+        queryId: 'q-206',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        assetType: 'stock' as const,
+      },
+    };
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 101 ? Promise.resolve(pinnedMoutai) : Promise.resolve(newerMoutai)
+    ));
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 206, queryId: 'q-206', createdAt: '2026-03-25T10:00:00Z' },
+        { ...historyItem, id: 101, queryId: 'q-101', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+
+    await useStockPoolStore.getState().selectHistoryItem(101, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+
+    // Pre-pin analyzeAsync now resolves AFTER #101 was pinned — must NOT unpin #101!
+    delayedAnalyze.resolve({ taskId: 'task-pre-pin-600519', status: 'pending' });
+    await inFlightSubmit;
+
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-pre-pin-600519',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+
+    // 2. Pin bare stock 000016 (#301) and submit index sh000016 — must NOT unpin stock 000016!
+    const pinnedStock000016 = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 301,
+        queryId: 'q-301',
+        stockCode: '000016',
+        stockName: '*ST康佳A',
+        assetType: 'stock' as const,
+      },
+    };
+    const newerStock000016 = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 302,
+        queryId: 'q-302',
+        stockCode: '000016',
+        stockName: '*ST康佳A',
+        assetType: 'stock' as const,
+      },
+    };
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 301 ? Promise.resolve(pinnedStock000016) : Promise.resolve(newerStock000016)
+    ));
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 302, stockCode: '000016', assetType: 'stock', createdAt: '2026-03-26T10:00:00Z' },
+        { ...historyItem, id: 301, stockCode: '000016', assetType: 'stock', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+    await useStockPoolStore.getState().selectHistoryItem(301, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'task-index-sh000016',
+      status: 'pending',
+    });
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: 'sh000016',
+      stockName: '上证50',
+      assetType: 'index',
+    });
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      stockCode: '000016',
+      stockName: '*ST康佳A',
+      assetType: 'stock',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(301);
+
+    // 3. Locked empty deep-link scope blocks unrelated SSE auto-selection while selectedReport is null
+    useStockPoolStore.getState().clearSelectedReport({ lockEmptyScope: true });
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 1,
+      page: 1,
+      limit: 20,
+      items: [{ ...historyItem, id: 404, stockCode: 'TSLA', stockName: 'Tesla' }],
+    });
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      stockCode: 'TSLA',
+      stockName: 'Tesla',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport).toBeNull();
+  });
+
+  it('preserves monotonic sequence isolation across resetDashboardState, protects ticker B from lowercase usb, guards autoSelectFirst, and validates SSE detail matches', async () => {
+    // 1. Pre-reset delayed request (requestId N) must NOT collide with post-reset selection
+    const preResetTslaDetail = createDeferred<typeof historyReport>();
+    vi.mocked(historyApi.getDetail).mockReturnValueOnce(preResetTslaDetail.promise);
+    const stalePreResetPromise = useStockPoolStore.getState().selectHistoryItem(99);
+
+    useStockPoolStore.getState().resetDashboardState();
+
+    const pinnedBReport = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 1,
+        queryId: 'q-b-1',
+        stockCode: 'B',
+        stockName: 'Barnes Group',
+        assetType: 'stock' as const,
+      },
+    };
+    const tslaReuseReport = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 91,
+        queryId: 'q-tsla-91',
+        stockCode: 'TSLA',
+        stockName: 'Tesla',
+        assetType: 'stock' as const,
+      },
+    };
+    vi.mocked(historyApi.getDetail).mockResolvedValueOnce(pinnedBReport);
+    await useStockPoolStore.getState().selectHistoryItem(1, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    expect(useStockPoolStore.getState().selectedReport?.meta.stockCode).toBe('B');
+
+    preResetTslaDetail.resolve(tslaReuseReport);
+    const staleOutcome = await stalePreResetPromise;
+    expect(staleOutcome.status).toBe('stale');
+    expect(useStockPoolStore.getState().selectedReport?.meta.stockCode).toBe('B');
+
+    // 2. Submitting lowercase `usb` (U.S. Bancorp) must NOT unpin ticker `B`!
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'task-usb',
+      status: 'pending',
+    });
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: 'usb',
+      stockName: 'U.S. Bancorp',
+      assetType: 'stock',
+    });
+    vi.mocked(historyApi.getList).mockResolvedValueOnce({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 2, stockCode: 'B', stockName: 'Barnes Group' },
+        { ...historyItem, id: 1, stockCode: 'B', stockName: 'Barnes Group' },
+      ],
+    });
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      stockCode: 'B',
+      stockName: 'Barnes Group',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(1);
+
+    // 3. lockEmptyReportScope blocks delayed loadInitialHistory (autoSelectFirst)
+    useStockPoolStore.getState().resetDashboardState();
+    const delayedInitialList = createDeferred<{
+      total: number;
+      page: number;
+      limit: number;
+      items: typeof historyItem[];
+    }>();
+    vi.mocked(historyApi.getList).mockReturnValueOnce(delayedInitialList.promise);
+    const initialLoadPromise = useStockPoolStore.getState().loadInitialHistory();
+    useStockPoolStore.getState().lockEmptyReportScope();
+    delayedInitialList.resolve({
+      total: 1,
+      page: 1,
+      limit: 20,
+      items: [{ ...historyItem, id: 50, stockCode: 'TSLA', stockName: 'Tesla' }],
+    });
+    await initialLoadPromise;
+    expect(useStockPoolStore.getState().selectedReport).toBeNull();
+
+    // 4. Same-stock SSE auto-selection validates meta.id & stockCode so reused-PK TSLA detail on #91 is rejected
+    const fallbackMoutai90 = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 90,
+        queryId: 'q-90',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        assetType: 'stock' as const,
+      },
+    };
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 90 ? Promise.resolve(fallbackMoutai90) : Promise.resolve(tslaReuseReport)
+    ));
+    await useStockPoolStore.getState().selectHistoryItem(90, { isUserInitiated: true });
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(90);
+
+    vi.mocked(historyApi.getList).mockResolvedValueOnce({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 91, stockCode: '600519', stockName: '贵州茅台' },
+        { ...historyItem, id: 90, stockCode: '600519', stockName: '贵州茅台' },
+      ],
+    });
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    // #91 detail returned TSLA -> rejected cleanly, keeping 600519 #90 selected and error null!
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(90);
+    expect(useStockPoolStore.getState().error).toBeNull();
+  });
+
+  it('unpins backtest snapshot when same stock is submitted by stock name or fuzzy name while keeping pin on different/ambiguous stock names (OR-COR-f8fac834)', async () => {
+    const pinnedMoutai101 = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 101,
+        queryId: 'q-101',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        assetType: 'stock' as const,
+      },
+      summary: {
+        ...historyReport.summary,
+        analysisSummary: '回测锁定的茅台快照 #101',
+      },
+    };
+    const newerMoutai206 = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 206,
+        queryId: 'q-206',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        assetType: 'stock' as const,
+      },
+      summary: {
+        ...historyReport.summary,
+        analysisSummary: '按名称提交分析后完成的茅台新报告 #206',
+      },
+    };
+
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 101 ? Promise.resolve(pinnedMoutai101) : Promise.resolve(newerMoutai206)
+    ));
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 206, queryId: 'q-206', stockCode: '600519', stockName: '贵州茅台', createdAt: '2026-03-26T10:00:00Z' },
+        { ...historyItem, id: 101, queryId: 'q-101', stockCode: '600519', stockName: '贵州茅台', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+
+    // 1. Pin #101, submit a DIFFERENT stock name (`五粮液` -> 000858), and let a background 600519 task complete -> #101 MUST stay pinned!
+    await useStockPoolStore.getState().selectHistoryItem(101, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'task-name-wuliangye',
+      status: 'pending',
+    });
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: '五粮液',
+      selectionSource: 'manual',
+    });
+
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'bg-task-600519',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+    expect(historyApi.getDetail).not.toHaveBeenCalledWith(206);
+
+    // 2. Submit exact stock name `贵州茅台` -> unpins #101 so completed 600519 task auto-selects #206
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'task-name-moutai',
+      status: 'pending',
+    });
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: '贵州茅台',
+      selectionSource: 'manual',
+    });
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-name-moutai',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(206);
+
+    // 3. Re-pin #101 and submit 4-char fuzzy name (`贵州茅苔`, different from `report.meta.stockName`) -> unpins via taskId correlation when task completes
+    await useStockPoolStore.getState().selectHistoryItem(101, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'task-fuzzy-maotai',
+      status: 'pending',
+    });
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: '贵州茅苔',
+      selectionSource: 'manual',
+    });
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-fuzzy-maotai',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(206);
+
+    // 4. Dual-listed A+H name (`比亚迪`, isAmbiguousName=true) resolving to CN 002594 must NOT unpin HK01211 when background HK01211 completes
+    const pinnedBydHk = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 501,
+        queryId: 'q-byd-hk-501',
+        stockCode: 'HK01211',
+        stockName: '比亚迪',
+        assetType: 'stock' as const,
+      },
+    };
+    const newerBydHk = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 502,
+        queryId: 'q-byd-hk-502',
+        stockCode: 'HK01211',
+        stockName: '比亚迪',
+        assetType: 'stock' as const,
+      },
+    };
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 501 ? Promise.resolve(pinnedBydHk) : Promise.resolve(newerBydHk)
+    ));
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 502, stockCode: 'HK01211', stockName: '比亚迪', createdAt: '2026-03-26T10:00:00Z' },
+        { ...historyItem, id: 501, stockCode: 'HK01211', stockName: '比亚迪', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+    await useStockPoolStore.getState().selectHistoryItem(501, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'task-byd-cn',
+      status: 'pending',
+    });
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: '比亚迪',
+      isAmbiguousName: true,
+      selectionSource: 'manual',
+    });
+    useStockPoolStore.getState().syncTaskCreated(createTask({
+      taskId: 'task-byd-cn',
+      stockCode: '002594',
+      stockName: '比亚迪',
+      status: 'pending',
+      progress: 0,
+    }));
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'bg-byd-hk',
+      stockCode: 'HK01211',
+      stockName: '比亚迪',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(501);
+  });
+
+  it('replays fast SSE completions arriving before analyzeAsync settles, auto-selects across legacy aliases (AAPL.US -> AAPL), unpins on same-stock 409 DuplicateTaskError, and accepts direct mixed index alias submits', async () => {
+    // 1. Fast SSE completion arrives BEFORE analyzeAsync HTTP settles
+    const pinnedMoutai101 = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 101,
+        queryId: 'q-101',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        assetType: 'stock' as const,
+      },
+    };
+    const newerMoutai206 = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 206,
+        queryId: 'q-206',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        assetType: 'stock' as const,
+      },
+    };
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 101 ? Promise.resolve(pinnedMoutai101) : Promise.resolve(newerMoutai206)
+    ));
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 206, queryId: 'q-206', stockCode: '600519', stockName: '贵州茅台', createdAt: '2026-03-26T10:00:00Z' },
+        { ...historyItem, id: 101, queryId: 'q-101', stockCode: '600519', stockName: '贵州茅台', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+
+    await useStockPoolStore.getState().selectHistoryItem(101, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+
+    const delayedSubmit = createDeferred<{ taskId: string; status: 'pending' }>();
+    vi.mocked(analysisApi.analyzeAsync).mockReturnValueOnce(delayedSubmit.promise);
+    const submitPromise = useStockPoolStore.getState().submitAnalysis({
+      stockCode: '贵州茅苔',
+      selectionSource: 'manual',
+    });
+
+    // SSE completion runs completely BEFORE analyzeAsync resolves
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-fast-600519',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    // Still #101 while analyzeAsync hasn't confirmed target
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+
+    // analyzeAsync now settles -> confirms taskId 'task-fast-600519', unpins, and replays selection to #206!
+    delayedSubmit.resolve({ taskId: 'task-fast-600519', status: 'pending' });
+    await submitPromise;
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(206);
+
+    // 2. Legacy alias pinned (`AAPL.US` #301) -> submit canonical `AAPL` -> unpins AND auto-selects new `AAPL` #302
+    const pinnedAaplUs301 = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 301,
+        queryId: 'q-aapl-us-301',
+        stockCode: 'AAPL.US',
+        stockName: 'Apple',
+        assetType: 'stock' as const,
+      },
+    };
+    const newerAapl302 = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 302,
+        queryId: 'q-aapl-302',
+        stockCode: 'AAPL',
+        stockName: 'Apple',
+        assetType: 'stock' as const,
+      },
+    };
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 301 ? Promise.resolve(pinnedAaplUs301) : Promise.resolve(newerAapl302)
+    ));
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 302, stockCode: 'AAPL', stockName: 'Apple', createdAt: '2026-03-26T10:00:00Z' },
+        { ...historyItem, id: 301, stockCode: 'AAPL.US', stockName: 'Apple', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+    await useStockPoolStore.getState().selectHistoryItem(301, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'task-aapl-new',
+      status: 'pending',
+    });
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: 'AAPL',
+      selectionSource: 'manual',
+    });
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-aapl-new',
+      stockCode: 'AAPL',
+      stockName: 'Apple',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(302);
+
+    // 3. Single-stock 409 DuplicateTaskError on same stock unpins so completing duplicate task auto-selects, while unrelated 409 keeps pin
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => (
+      recordId === 101 ? Promise.resolve(pinnedMoutai101) : Promise.resolve(newerMoutai206)
+    ));
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 206, stockCode: '600519', stockName: '贵州茅台', createdAt: '2026-03-26T10:00:00Z' },
+        { ...historyItem, id: 101, stockCode: '600519', stockName: '贵州茅台', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+    await useStockPoolStore.getState().selectHistoryItem(101, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    vi.mocked(analysisApi.analyzeAsync).mockRejectedValueOnce(new DuplicateTaskError('AAPL', 'dup-aapl'));
+    await useStockPoolStore.getState().submitAnalysis({ stockCode: 'AAPL' });
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'bg-600519',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+
+    vi.mocked(analysisApi.analyzeAsync).mockRejectedValueOnce(new DuplicateTaskError('600519', 'dup-600519'));
+    await useStockPoolStore.getState().submitAnalysis({ stockCode: '贵州茅台' });
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'dup-600519',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(206);
+
+    // 4. Direct manual submission of mixed/dotted index aliases passes frontend validation and submits canonical index code
+    for (const [alias, expectedUpper] of [
+      ['sz399001.SZ', 'SZ399001'],
+      ['sz399300.SZ', 'SH000300'],
+      ['sh000300.SH', 'SH000300'],
+      ['ss000300.SS', 'SH000300'],
+      ['SS.000300', 'SH000300'],
+      ['sh000300.CSI', 'SH000300'],
+    ] as const) {
+      vi.mocked(analysisApi.analyzeAsync).mockClear();
+      vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+        taskId: `task-${alias}`,
+        status: 'pending',
+      });
+      await useStockPoolStore.getState().submitAnalysis({
+        stockCode: alias,
+        selectionSource: 'manual',
+      });
+      expect(useStockPoolStore.getState().inputError).toBeUndefined();
+      expect(analysisApi.analyzeAsync).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stockCode: expectedUpper,
+          originalQuery: alias,
+        }),
+      );
+    }
+  });
+
+  it('selects newest #206 when analyzeAsync settles mid-refresh, respects newer in-flight manual selections, and switches on same-stock max-ID reuse', async () => {
+    const report101Old = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 101,
+        queryId: 'q-101-old',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        createdAt: '2026-03-10T10:00:00Z',
+        assetType: 'stock' as const,
+      },
+    };
+    const report205Cached = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 205,
+        queryId: 'q-205',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        createdAt: '2026-03-20T10:00:00Z',
+        assetType: 'stock' as const,
+      },
+    };
+    const report206Newest = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 206,
+        queryId: 'q-206',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        createdAt: '2026-03-26T10:00:00Z',
+        assetType: 'stock' as const,
+      },
+    };
+    const manualAapl501 = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 501,
+        queryId: 'q-aapl-501',
+        stockCode: 'AAPL',
+        stockName: 'Apple',
+        createdAt: '2026-03-26T11:00:00Z',
+        assetType: 'stock' as const,
+      },
+    };
+    const report101Recreated = {
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 101,
+        queryId: 'q-101-recreated',
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        createdAt: '2026-03-26T12:00:00Z',
+        assetType: 'stock' as const,
+      },
+    };
+
+    // 1. analyzeAsync settles WHILE refreshHistoryForCompletedTask's getList is still in-flight -> must select #206 (NOT cached #205!)
+    useStockPoolStore.setState({
+      historyItems: [
+        { ...historyItem, id: 205, queryId: 'q-205', stockCode: '600519', createdAt: '2026-03-20T10:00:00Z' },
+        { ...historyItem, id: 101, queryId: 'q-101-old', stockCode: '600519', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+      if (recordId === 101) return Promise.resolve(report101Old);
+      if (recordId === 205) return Promise.resolve(report205Cached);
+      if (recordId === 206) return Promise.resolve(report206Newest);
+      return Promise.resolve(manualAapl501);
+    });
+    await useStockPoolStore.getState().selectHistoryItem(101, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+
+    const delayedAnalyze = createDeferred<{ taskId: string; status: 'pending' }>();
+    const delayedRefreshList = createDeferred<{
+      total: number;
+      page: number;
+      limit: number;
+      items: typeof historyItem[];
+    }>();
+    vi.mocked(analysisApi.analyzeAsync).mockReturnValueOnce(delayedAnalyze.promise);
+    vi.mocked(historyApi.getList).mockReturnValueOnce(delayedRefreshList.promise);
+
+    const inFlightSubmit = useStockPoolStore.getState().submitAnalysis({
+      stockCode: '贵州茅台',
+      selectionSource: 'manual',
+    });
+    const inFlightRefresh = useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-mid-refresh-206',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+
+    // analyzeAsync settles while fetchHistory is still waiting for getList
+    delayedAnalyze.resolve({ taskId: 'task-mid-refresh-206', status: 'pending' });
+    await inFlightSubmit;
+    expect(historyApi.getDetail).not.toHaveBeenCalledWith(205);
+
+    delayedRefreshList.resolve({
+      total: 3,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 206, queryId: 'q-206', stockCode: '600519', createdAt: '2026-03-26T10:00:00Z' },
+        { ...historyItem, id: 205, queryId: 'q-205', stockCode: '600519', createdAt: '2026-03-20T10:00:00Z' },
+        { ...historyItem, id: 101, queryId: 'q-101-old', stockCode: '600519', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+    await inFlightRefresh;
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(206);
+    expect(historyApi.getDetail).not.toHaveBeenCalledWith(205);
+
+    // 2. Deferred replay does NOT override a newer in-flight manual selection (#501)
+    await useStockPoolStore.getState().selectHistoryItem(101, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    const delayedSubmit2 = createDeferred<{ taskId: string; status: 'pending' }>();
+    const delayedManual501 = createDeferred<typeof manualAapl501>();
+    vi.mocked(analysisApi.analyzeAsync).mockReturnValueOnce(delayedSubmit2.promise);
+    vi.mocked(historyApi.getList).mockResolvedValueOnce({
+      total: 2,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 206, queryId: 'q-206', stockCode: '600519', createdAt: '2026-03-26T10:00:00Z' },
+        { ...historyItem, id: 101, queryId: 'q-101-old', stockCode: '600519', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+
+    const submit2Promise = useStockPoolStore.getState().submitAnalysis({
+      stockCode: '600519',
+      selectionSource: 'manual',
+    });
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-before-manual',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+
+    // User manually clicks AAPL #501 (detail in-flight) BEFORE delayedSubmit2 settles
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+      if (recordId === 501) return delayedManual501.promise;
+      if (recordId === 206) return Promise.resolve(report206Newest);
+      return Promise.resolve(report101Old);
+    });
+    const manualClickPromise = useStockPoolStore.getState().selectHistoryItem(501, { isUserInitiated: true });
+
+    delayedSubmit2.resolve({ taskId: 'task-before-manual', status: 'pending' });
+    await submit2Promise;
+
+    delayedManual501.resolve(manualAapl501);
+    const manualOutcome = await manualClickPromise;
+    expect(manualOutcome.status).toBe('selected');
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(501);
+
+    // 3. Same-stock SQLite max-ID reuse (#101 deleted & recreated with new queryId) updates historyItems and switches selectedReport
+    useStockPoolStore.getState().resetDashboardState();
+    useStockPoolStore.setState({
+      historyItems: [
+        { ...historyItem, id: 101, queryId: 'q-101-old', stockCode: '600519', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+    vi.mocked(historyApi.getDetail).mockResolvedValueOnce(report101Old);
+    await useStockPoolStore.getState().selectHistoryItem(101, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    expect(useStockPoolStore.getState().selectedReport?.meta.queryId).toBe('q-101-old');
+
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValueOnce({
+      taskId: 'task-reuse-101',
+      status: 'pending',
+    });
+    await useStockPoolStore.getState().submitAnalysis({
+      stockCode: '600519',
+      selectionSource: 'manual',
+    });
+
+    vi.mocked(historyApi.getList).mockResolvedValueOnce({
+      total: 1,
+      page: 1,
+      limit: 20,
+      items: [
+        { ...historyItem, id: 101, queryId: 'q-101-recreated', stockCode: '600519', createdAt: '2026-03-26T12:00:00Z' },
+      ],
+    });
+    vi.mocked(historyApi.getDetail).mockResolvedValueOnce(report101Recreated);
+    await useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-reuse-101',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+
+    expect(useStockPoolStore.getState().historyItems[0]?.queryId).toBe('q-101-recreated');
+    expect(useStockPoolStore.getState().selectedReport?.meta.queryId).toBe('q-101-recreated');
+
+    // 4. Concurrent SSE completion (600519 #206) whose fetchHistory is superseded by another task's refresh (AAPL #207) still selects #206 (both when superseding refresh finishes before and after analyzeAsync)
+    useStockPoolStore.getState().resetDashboardState();
+    useStockPoolStore.setState({
+      historyItems: [
+        { ...historyItem, id: 205, queryId: 'q-205', stockCode: '600519', createdAt: '2026-03-20T10:00:00Z' },
+        { ...historyItem, id: 101, queryId: 'q-101-old', stockCode: '600519', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+    vi.mocked(historyApi.getDetail).mockImplementation((recordId: number) => {
+      if (recordId === 101) return Promise.resolve(report101Old);
+      if (recordId === 206) return Promise.resolve(report206Newest);
+      return Promise.resolve(report205Cached);
+    });
+    await useStockPoolStore.getState().selectHistoryItem(101, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    vi.mocked(historyApi.getDetail).mockClear();
+
+    // 4a. Superseding AAPL refresh resolves BEFORE 600519's delayed analyzeAsync settles
+    const delayedSubmitSupersededA = createDeferred<{ taskId: string; status: 'pending' }>();
+    const supersededRefresh600519A = createDeferred<{
+      total: number;
+      page: number;
+      limit: number;
+      items: typeof historyItem[];
+    }>();
+    const supersedingRefreshAaplA = createDeferred<{
+      total: number;
+      page: number;
+      limit: number;
+      items: typeof historyItem[];
+    }>();
+    vi.mocked(analysisApi.analyzeAsync).mockReturnValueOnce(delayedSubmitSupersededA.promise);
+    vi.mocked(historyApi.getList)
+      .mockReturnValueOnce(supersededRefresh600519A.promise)
+      .mockReturnValueOnce(supersedingRefreshAaplA.promise);
+
+    const submitPromiseA = useStockPoolStore.getState().submitAnalysis({
+      stockCode: '600519',
+      selectionSource: 'manual',
+    });
+    const refresh600519PromiseA = useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-superseded-600519-a',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    const refreshAaplPromiseA = useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-superseding-aapl-a',
+      stockCode: 'AAPL',
+      stockName: 'Apple',
+      status: 'completed',
+      progress: 100,
+    }));
+
+    const combinedItems = [
+      { ...historyItem, id: 207, queryId: 'q-aapl-207', stockCode: 'AAPL', stockName: 'Apple', createdAt: '2026-03-26T10:01:00Z' },
+      { ...historyItem, id: 206, queryId: 'q-206', stockCode: '600519', createdAt: '2026-03-26T10:00:00Z' },
+      { ...historyItem, id: 205, queryId: 'q-205', stockCode: '600519', createdAt: '2026-03-20T10:00:00Z' },
+      { ...historyItem, id: 101, queryId: 'q-101-old', stockCode: '600519', createdAt: '2026-03-10T10:00:00Z' },
+    ];
+    supersedingRefreshAaplA.resolve({ total: 4, page: 1, limit: 20, items: combinedItems });
+    supersededRefresh600519A.resolve({ total: 3, page: 1, limit: 20, items: combinedItems.slice(1) });
+    await Promise.all([refresh600519PromiseA, refreshAaplPromiseA]);
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(101);
+
+    delayedSubmitSupersededA.resolve({ taskId: 'task-superseded-600519-a', status: 'pending' });
+    await submitPromiseA;
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(206);
+    expect(historyApi.getDetail).not.toHaveBeenCalledWith(205);
+
+    // 4b. Superseding AAPL refresh is STILL in-flight when 600519's delayed analyzeAsync settles
+    useStockPoolStore.getState().resetDashboardState();
+    useStockPoolStore.setState({
+      historyItems: [
+        { ...historyItem, id: 205, queryId: 'q-205', stockCode: '600519', createdAt: '2026-03-20T10:00:00Z' },
+        { ...historyItem, id: 101, queryId: 'q-101-old', stockCode: '600519', createdAt: '2026-03-10T10:00:00Z' },
+      ],
+    });
+    await useStockPoolStore.getState().selectHistoryItem(101, {
+      isUserInitiated: true,
+      pinSnapshot: true,
+    });
+    vi.mocked(historyApi.getDetail).mockClear();
+
+    const delayedSubmitSupersededB = createDeferred<{ taskId: string; status: 'pending' }>();
+    const supersededRefresh600519B = createDeferred<{
+      total: number;
+      page: number;
+      limit: number;
+      items: typeof historyItem[];
+    }>();
+    const supersedingRefreshAaplB = createDeferred<{
+      total: number;
+      page: number;
+      limit: number;
+      items: typeof historyItem[];
+    }>();
+    vi.mocked(analysisApi.analyzeAsync).mockReturnValueOnce(delayedSubmitSupersededB.promise);
+    vi.mocked(historyApi.getList)
+      .mockReturnValueOnce(supersededRefresh600519B.promise)
+      .mockReturnValueOnce(supersedingRefreshAaplB.promise);
+
+    const submitPromiseB = useStockPoolStore.getState().submitAnalysis({
+      stockCode: '600519',
+      selectionSource: 'manual',
+    });
+    const refresh600519PromiseB = useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-superseded-600519-b',
+      stockCode: '600519',
+      stockName: '贵州茅台',
+      status: 'completed',
+      progress: 100,
+    }));
+    const refreshAaplPromiseB = useStockPoolStore.getState().refreshHistoryForCompletedTask(createTask({
+      taskId: 'task-superseding-aapl-b',
+      stockCode: 'AAPL',
+      stockName: 'Apple',
+      status: 'completed',
+      progress: 100,
+    }));
+
+    // Superseded 600519 refresh finishes (returns null due to supersession) while superseding AAPL refresh is still in-flight
+    supersededRefresh600519B.resolve({ total: 3, page: 1, limit: 20, items: combinedItems.slice(1) });
+    await refresh600519PromiseB;
+
+    delayedSubmitSupersededB.resolve({ taskId: 'task-superseded-600519-b', status: 'pending' });
+    await submitPromiseB;
+    expect(historyApi.getDetail).not.toHaveBeenCalledWith(205);
+
+    supersedingRefreshAaplB.resolve({ total: 4, page: 1, limit: 20, items: combinedItems });
+    await refreshAaplPromiseB;
+    expect(useStockPoolStore.getState().selectedReport?.meta.id).toBe(206);
+    expect(historyApi.getDetail).not.toHaveBeenCalledWith(205);
+  });
 });

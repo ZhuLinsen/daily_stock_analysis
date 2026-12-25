@@ -92,8 +92,10 @@ from src.llm.backend_registry import (
     LITELLM_BACKEND_ID,
     normalize_backend_id,
 )
+from src.llm.bedrock_wire import MANTLE_BASE
 from src.llm.generation_params import apply_litellm_generation_params
 from src.llm.local_cli_backend import resolve_local_cli_preset
+from src.llm.native_resolve import BEDROCK_PROVIDERS, Unsupported, resolve_deployment, scoped_env_mapping
 from src.llm.native_types import (
     NativeAPIError,
     NativeTimeoutError,
@@ -208,6 +210,10 @@ class SystemConfigService:
     """Service layer for reading, validating, and updating runtime configuration."""
 
     _GENERATION_BACKEND_STATUS_EXACT_KEYS = {
+        "BEDROCK_USE_AWS_CREDENTIALS",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_BEARER_TOKEN_BEDROCK",
         "GENERATION_BACKEND",
         "GENERATION_FALLBACK_BACKEND",
         "GENERATION_BACKEND_TIMEOUT_SECONDS",
@@ -298,6 +304,7 @@ class SystemConfigService:
         }
     }
     _SERVER_MASKED_CONFIG_KEYS: Set[str] = {
+        "AWS_BEARER_TOKEN_BEDROCK",
         "LLM_HERMES_API_KEY",
         "LLM_HERMES_API_KEYS",
         "LLM_HERMES_EXTRA_HEADERS",
@@ -860,11 +867,13 @@ class SystemConfigService:
             effective_map=effective_map,
             validation_issues=issues,
         )
-        return service.smoke_test(
-            backend_id=backend_id,
-            mode=mode,
-            timeout_seconds=timeout_seconds,
-        )
+        # Keep the draft local to this request, including analyzer construction.
+        with scoped_env_mapping({**os.environ, **effective_map}):
+            return service.smoke_test(
+                backend_id=backend_id,
+                mode=mode,
+                timeout_seconds=timeout_seconds,
+            )
 
     def get_agent_backend_status(self) -> Dict[str, Any]:
         """Return cheap Agent Chat backend status for saved/runtime config."""
@@ -1882,26 +1891,34 @@ class SystemConfigService:
                     ),
                     redaction_values=redaction_values,
                 )
-        # P1-4: Detect gateway-required AWS routes (bedrock/*, sagemaker/*) BEFORE generic
-        # missing_api_key validation so keyless IAM channel tests surface gateway_required.
+        # Unsaved channel tests cannot use the server's AWS credentials.
         from src.llm.native_resolve import GATEWAY_REQUIRED_PROVIDERS
 
+        gateway_only = GATEWAY_REQUIRED_PROVIDERS
+        if not api_key:
+            gateway_only = gateway_only | BEDROCK_PROVIDERS
         gateway_provider = ""
         norm_proto_for_gw = (protocol or "").strip().lower()
-        if norm_proto_for_gw in GATEWAY_REQUIRED_PROVIDERS:
+        if norm_proto_for_gw in gateway_only:
             gateway_provider = norm_proto_for_gw
         else:
             for raw_m in raw_models:
                 if "/" in str(raw_m or ""):
                     m_pref = str(raw_m).split("/", 1)[0].strip().lower()
-                    if m_pref in GATEWAY_REQUIRED_PROVIDERS:
+                    if m_pref in gateway_only:
                         gateway_provider = m_pref
                         break
-        if gateway_provider and (norm_proto_for_gw in GATEWAY_REQUIRED_PROVIDERS or not base_url.strip()):
-            gw_msg = (
-                f"Provider '{gateway_provider}' requires an OpenAI-compatible gateway "
-                "(no built-in AWS IAM SigV4). Configure an OpenAI-compatible endpoint/relay via LLM_CHANNELS=custom."
-            )
+        if gateway_provider and (norm_proto_for_gw in gateway_only or not base_url.strip()):
+            if gateway_provider in BEDROCK_PROVIDERS:
+                gw_msg = (
+                    "Enter a regional Bedrock endpoint and API key for this channel test. "
+                    "For IAM at runtime, set AWS_REGION and BEDROCK_USE_AWS_CREDENTIALS=true."
+                )
+            else:
+                gw_msg = (
+                    f"Provider '{gateway_provider}' requires an OpenAI-compatible gateway. "
+                    "Configure an endpoint or relay via LLM_CHANNELS=custom."
+                )
             return self._build_llm_channel_result(
                 success=False,
                 message="LLM channel configuration is invalid",
@@ -4485,6 +4502,10 @@ class SystemConfigService:
     @staticmethod
     def _is_setup_relevant_env_key(key: str) -> bool:
         if key in {
+            "BEDROCK_USE_AWS_CREDENTIALS",
+            "AWS_REGION",
+            "AWS_DEFAULT_REGION",
+            "AWS_BEARER_TOKEN_BEDROCK",
             "STOCK_LIST",
             "DATABASE_PATH",
             "LITELLM_CONFIG",
@@ -4564,17 +4585,17 @@ class SystemConfigService:
     ) -> Dict[str, str]:
         """Merge saved/runtime config with unsaved status/smoke preview items."""
         effective_map = self._build_generation_backend_base_map()
-        saved_map = self._build_display_config_map(self._manager.read_config_map())
-
         for item in self._filter_generation_backend_items(items):
             key = str(item.get("key", "")).strip().upper()
             if not key:
                 continue
             value = "" if item.get("value") is None else str(item.get("value"))
             field_schema = get_field_definition(key, value)
-            if bool(field_schema.get("is_sensitive", False)) and value == mask_token:
-                if key in saved_map:
-                    continue
+            if value == mask_token and (field_schema.get("is_sensitive") or key in self._SERVER_MASKED_CONFIG_KEYS):
+                continue
+            # A draft may turn IAM off but cannot authorize use of a host role.
+            if key == "BEDROCK_USE_AWS_CREDENTIALS" and not parse_env_bool(effective_map.get(key), default=False):
+                continue
             effective_map[key] = value
 
         return self._build_display_config_map(effective_map)
@@ -4645,6 +4666,11 @@ class SystemConfigService:
     @classmethod
     def _provider_has_setup_credentials(cls, provider: str, effective_map: Dict[str, str]) -> bool:
         normalized = canonicalize_llm_channel_protocol(provider)
+        if normalized in {"bedrock", "bedrock_mantle"}:
+            return cls._has_any_config_value(effective_map, ("AWS_REGION", "AWS_DEFAULT_REGION")) and (
+                cls._has_any_config_value(effective_map, ("AWS_BEARER_TOKEN_BEDROCK",))
+                or parse_env_bool(effective_map.get("BEDROCK_USE_AWS_CREDENTIALS"), default=False)
+            )
         if normalized == "ollama":
             return True
         if normalized == "gemini":
@@ -4835,6 +4861,10 @@ class SystemConfigService:
         channel_models = self._collect_setup_channel_models(effective_map)
 
         if explicit_model:
+            if explicit_model.partition("/")[0] in BEDROCK_PROVIDERS:
+                status = GenerationBackendStatusService(effective_map=effective_map)
+                if issue := status.bedrock_route_issue(explicit_model):
+                    return "", issue[1]
             if _uses_direct_env_provider(explicit_model):
                 return explicit_model, "explicit"
             has_direct_source = self._has_setup_runtime_source_for_model(explicit_model, effective_map)
@@ -5304,6 +5334,8 @@ class SystemConfigService:
             raise ValueError("LLM channel base URL points to a restricted address")
 
         parsed = urlparse(base_url)
+        if MANTLE_BASE.fullmatch(base_url.rstrip("/")):
+            return urlunparse(parsed._replace(path="/v1/models"))
         normalized = (parsed.path or "").rstrip("/")
         for suffix in ("/chat/completions", "/completions"):
             if normalized.endswith(suffix):
@@ -6659,6 +6691,18 @@ class SystemConfigService:
             or SystemConfigService._collect_llm_channel_models_from_map(effective_map)
         )
         available_model_set = set(available_models)
+        for key in ("LITELLM_MODEL", "LITELLM_FALLBACK_MODELS", "AGENT_LITELLM_MODEL", "VISION_MODEL"):
+            for value in (effective_map.get(key) or "").split(","):
+                model = value.strip()
+                if model in available_model_set or model.partition("/")[0] not in BEDROCK_PROVIDERS:
+                    continue
+                with scoped_env_mapping({**os.environ, **effective_map}):
+                    resolved = resolve_deployment(model)
+                if isinstance(resolved, Unsupported) and resolved.reason == "endpoint_surface_mismatch":
+                    issues.append({
+                        "key": key, "code": resolved.reason, "message": resolved.detail,
+                        "severity": "error", "expected": "compatible Bedrock model and API", "actual": model,
+                    })
         hermes_route_set = set(SystemConfigService._collect_hermes_channel_models_from_map(effective_map))
         mixed_hermes_routes = SystemConfigService._collect_mixed_hermes_routes_from_map(effective_map)
         if not available_model_set:
@@ -6968,7 +7012,9 @@ class SystemConfigService:
             api_key_value=api_key_value,
             model_values=model_values,
             field_prefix=field_prefix,
-            require_base_url=False,
+            require_base_url=field_prefix == "test_channel" and any(
+                model.partition("/")[0].lower() in BEDROCK_PROVIDERS for model in model_values
+            ),
         )
         models_key = f"{field_prefix}_MODELS" if field_prefix != "test_channel" else "models"
         api_surface_key = (
@@ -7030,14 +7076,30 @@ class SystemConfigService:
                         "key": models_key,
                         "code": "responses_requires_openai_model_provider",
                         "message": (
-                            "Responses API surface requires every model to use the OpenAI "
-                            f"provider route; incompatible: {', '.join(incompatible_models[:3])}"
+                            "Responses requires a compatible OpenAI, Azure or Bedrock route. "
+                            f"Incompatible models: {', '.join(incompatible_models[:3])}"
                         ),
                         "severity": "error",
-                        "expected": "openai/<model> or an unprefixed OpenAI-compatible model ID",
+                        "expected": "OpenAI-compatible model ID, Azure deployment or Bedrock Responses model",
                         "actual": ", ".join(incompatible_models[:3]),
                     }
                 )
+
+        if not issues and resolved_protocol == "openai":
+            for raw_model in model_values:
+                model = normalize_llm_channel_model(raw_model, resolved_protocol, base_url_value)
+                if model.partition("/")[0] not in BEDROCK_PROVIDERS:
+                    continue
+                resolved = resolve_deployment(
+                    model, api_base=base_url_value, api_surface=resolved_api_surface,
+                    params={"_dsa_disable_env_expansion": True},
+                )
+                if isinstance(resolved, Unsupported):
+                    issues.append({
+                        "key": models_key, "code": resolved.reason, "message": resolved.detail,
+                        "severity": "error", "expected": "compatible Bedrock model and endpoint",
+                        "actual": raw_model,
+                    })
 
         if not model_values:
             issues.append(

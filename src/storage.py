@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import threading
 import time
 import uuid
@@ -72,6 +73,8 @@ T = TypeVar("T")
 CURRENT_SCHEMA_VERSION = "2026-06-05-create-all-baseline"
 CHAT_STATE_SCHEMA_VERSION = "2026-10-06-chat-active-stock"
 INTELLIGENCE_ITEM_NULL_SCOPE_VALUE = "__dsa_null_scope__"
+DATABASE_INSTANCE_META_PRIMARY_KEY = "primary"
+MAX_TRACKED_PREVIOUS_LEDGER_SCOPES = 256
 
 # SQLAlchemy ORM 基类
 Base = declarative_base()
@@ -102,6 +105,19 @@ class DatabaseSchemaMigration(Base):
     version = Column(String(64), primary_key=True)
     description = Column(String(255), nullable=False)
     applied_at = Column(DateTime, default=datetime.now, nullable=False, index=True)
+
+
+class DatabaseInstanceMeta(Base):
+    """Persistent per-database instance identity bound to storage target and ledger lineage."""
+
+    __tablename__ = 'database_instance_meta'
+
+    meta_key = Column(String(64), primary_key=True)
+    instance_id = Column(String(64), nullable=False)
+    bound_target_hash = Column(String(64), nullable=False)
+    ledger_digest = Column(String(64), nullable=True)
+    previous_scopes_json = Column(Text, nullable=True)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
 
 
 class StockDaily(Base):
@@ -420,6 +436,21 @@ class MarketSentimentSnapshot(Base):
     created_at = Column(DateTime, nullable=False, default=utc_naive_now)
 
 
+class MarketSentimentNarrative(Base):
+    """Optional LLM narrative for a sentiment snapshot (issue #1939).
+
+    Kept in a dedicated side table so narrative regeneration can never write
+    the immutable rule-metric snapshot payload.
+    """
+
+    __tablename__ = "market_sentiment_narratives"
+
+    market = Column(String(16), primary_key=True)
+    trade_date = Column(Date, primary_key=True)
+    payload = Column(Text, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=utc_naive_now, onupdate=utc_naive_now)
+
+
 class BacktestResult(Base):
     """单条分析记录的回测结果。"""
 
@@ -638,6 +669,33 @@ class PortfolioCorporateAction(Base):
     __table_args__ = (
         Index('ix_portfolio_ca_account_date', 'account_id', 'effective_date'),
     )
+
+
+def _sqlite_ledger_triggers() -> Dict[str, str]:
+    """Track ledger changes even when written by older clients or raw SQLite."""
+    triggers = {}
+    for model in (PortfolioAccount, PortfolioTrade, PortfolioCashLedger, PortfolioCorporateAction):
+        table = model.__tablename__
+        # Preserve the existing digest contract: a name/broker edit does not
+        # change the account's identity. Updated timestamps alone do not count.
+        fields = [column.name for column in model.__table__.columns
+                  if column.name not in ("name", "broker", "updated_at")]
+        for action in ("INSERT", "UPDATE", "DELETE"):
+            name = f"dsa_ledger_{table}_{action.lower()}"
+            when = ""
+            if action == "UPDATE":
+                when = " WHEN " + " OR ".join(f"OLD.{field} IS NOT NEW.{field}" for field in fields)
+            # Independent branches of a copied DB can have the same write count.
+            # A fresh token distinguishes them and participates in rollback.
+            triggers[name] = (
+                f"CREATE TRIGGER {name} AFTER {action} ON {table}{when} "
+                "BEGIN UPDATE portfolio_ledger_revision SET token = lower(hex(randomblob(32))) "
+                "WHERE id = 1; END"
+            )
+    return triggers
+
+
+_SQLITE_LEDGER_TRIGGERS = _sqlite_ledger_triggers()
 
 
 class PortfolioPosition(Base):
@@ -1446,6 +1504,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 db_url = config.get_db_url()
 
             self._db_url = db_url
+            self._runtime_instance_id = uuid.uuid4().hex
+            self._database_fingerprint: Optional[str] = None
             self._sqlite_wal_enabled = config.sqlite_wal_enabled
             self._sqlite_busy_timeout_ms = config.sqlite_busy_timeout_ms
             self._sqlite_write_retry_max = config.sqlite_write_retry_max
@@ -1487,6 +1547,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_schema_migration_record()
             self._ensure_intelligence_items_unique_index()
             self._ensure_chat_session_schema()
+            self._ensure_database_instance_meta_schema()
+            self._ensure_database_instance_identity()
 
             self._initialized = True
             logger.info(f"Database initialization completed: {db_url}")
@@ -1505,12 +1567,470 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 )
             self._engine = None
             self._SessionLocal = None
+            self._database_fingerprint = None
             if not is_candidate:
                 # 冷启动失败：沿用既有语义清空类级单例，下次调用重新构建。
                 self.__class__._instance = None
             # 候选实例失败：仅丢弃候选自身；类级单例与已发布的健康实例
             # 保持原样（是否发布由 __new__ 决定）。
             raise
+
+    def _compute_storage_target_hash(self) -> str:
+        """Return an opaque hash identifying the logical storage target (invariant across atomic file replacement)."""
+        if self._is_sqlite_engine:
+            if self._sqlite_file_db:
+                db_file = (self._engine.url.database or "").strip()
+                real_path = os.path.normcase(os.path.realpath(db_file))
+                raw = f"sqlite-file:{real_path}"
+            else:
+                raw = f"sqlite-memory:{self._runtime_instance_id}"
+        else:
+            url = self._engine.url
+            raw = (
+                f"db-url:{url.drivername}://{url.username or ''}@"
+                f"{url.host or ''}:{url.port or ''}/{url.database or ''}"
+            )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _iso_or_str(value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+    @classmethod
+    def _compute_portfolio_ledger_digest(cls, session: Session) -> str:
+        """Compute a deterministic SHA-256 digest of portfolio ledger state."""
+        hasher = hashlib.sha256()
+
+        account_rows = session.execute(
+            select(
+                PortfolioAccount.id,
+                PortfolioAccount.owner_id,
+                PortfolioAccount.market,
+                PortfolioAccount.base_currency,
+                PortfolioAccount.is_active,
+                PortfolioAccount.created_at,
+            ).order_by(PortfolioAccount.id.asc())
+        ).all()
+        hasher.update(b"accounts:")
+        for acc in account_rows:
+            payload = json.dumps(
+                [
+                    int(acc[0]),
+                    acc[1],
+                    acc[2],
+                    acc[3],
+                    bool(acc[4]),
+                    cls._iso_or_str(acc[5]),
+                ],
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+            hasher.update(payload.encode("utf-8"))
+            hasher.update(b"\n")
+
+        trade_rows = session.execute(
+            select(
+                PortfolioTrade.id,
+                PortfolioTrade.account_id,
+                PortfolioTrade.trade_uid,
+                PortfolioTrade.symbol,
+                PortfolioTrade.market,
+                PortfolioTrade.currency,
+                PortfolioTrade.trade_date,
+                PortfolioTrade.side,
+                PortfolioTrade.quantity,
+                PortfolioTrade.price,
+                PortfolioTrade.fee,
+                PortfolioTrade.tax,
+                PortfolioTrade.note,
+                PortfolioTrade.dedup_hash,
+                PortfolioTrade.created_at,
+            ).order_by(PortfolioTrade.id.asc())
+        ).all()
+        hasher.update(b"trades:")
+        for tr in trade_rows:
+            payload = json.dumps(
+                [
+                    int(tr[0]),
+                    int(tr[1]),
+                    tr[2],
+                    tr[3],
+                    tr[4],
+                    tr[5],
+                    cls._iso_or_str(tr[6]),
+                    tr[7],
+                    repr(float(tr[8])),
+                    repr(float(tr[9])),
+                    repr(float(tr[10] or 0.0)),
+                    repr(float(tr[11] or 0.0)),
+                    tr[12],
+                    tr[13],
+                    cls._iso_or_str(tr[14]),
+                ],
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+            hasher.update(payload.encode("utf-8"))
+            hasher.update(b"\n")
+
+        cash_rows = session.execute(
+            select(
+                PortfolioCashLedger.id,
+                PortfolioCashLedger.account_id,
+                PortfolioCashLedger.event_date,
+                PortfolioCashLedger.direction,
+                PortfolioCashLedger.amount,
+                PortfolioCashLedger.currency,
+                PortfolioCashLedger.note,
+                PortfolioCashLedger.source_uid,
+                PortfolioCashLedger.created_at,
+            ).order_by(PortfolioCashLedger.id.asc())
+        ).all()
+        hasher.update(b"cash:")
+        for ca in cash_rows:
+            payload = json.dumps(
+                [
+                    int(ca[0]),
+                    int(ca[1]),
+                    cls._iso_or_str(ca[2]),
+                    ca[3],
+                    repr(float(ca[4])),
+                    ca[5],
+                    ca[6],
+                    ca[7],
+                    cls._iso_or_str(ca[8]),
+                ],
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+            hasher.update(payload.encode("utf-8"))
+            hasher.update(b"\n")
+
+        corp_rows = session.execute(
+            select(
+                PortfolioCorporateAction.id,
+                PortfolioCorporateAction.account_id,
+                PortfolioCorporateAction.symbol,
+                PortfolioCorporateAction.market,
+                PortfolioCorporateAction.currency,
+                PortfolioCorporateAction.effective_date,
+                PortfolioCorporateAction.action_type,
+                PortfolioCorporateAction.cash_dividend_per_share,
+                PortfolioCorporateAction.split_ratio,
+                PortfolioCorporateAction.note,
+                PortfolioCorporateAction.created_at,
+            ).order_by(PortfolioCorporateAction.id.asc())
+        ).all()
+        hasher.update(b"corp:")
+        for co in corp_rows:
+            payload = json.dumps(
+                [
+                    int(co[0]),
+                    int(co[1]),
+                    co[2],
+                    co[3],
+                    co[4],
+                    cls._iso_or_str(co[5]),
+                    co[6],
+                    repr(float(co[7])) if co[7] is not None else None,
+                    repr(float(co[8])) if co[8] is not None else None,
+                    co[9],
+                    cls._iso_or_str(co[10]),
+                ],
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+            hasher.update(payload.encode("utf-8"))
+            hasher.update(b"\n")
+
+        return hasher.hexdigest()
+
+    @staticmethod
+    def _format_ledger_scope(instance_id: str, target_hash: str, ledger_digest: str) -> str:
+        return hashlib.sha256(
+            f"{instance_id}:{target_hash}:{ledger_digest}".encode("utf-8")
+        ).hexdigest()
+
+    @staticmethod
+    def _parse_previous_scopes(raw_json: Optional[str]) -> List[str]:
+        if not raw_json:
+            return []
+        try:
+            parsed = json.loads(raw_json)
+        except Exception:
+            return []
+        if not isinstance(parsed, list):
+            return []
+        cleaned: List[str] = []
+        for item in parsed:
+            if isinstance(item, str):
+                token = item.strip()
+                if token and (not cleaned or cleaned[-1] != token):
+                    cleaned.append(token)
+        return cleaned[-MAX_TRACKED_PREVIOUS_LEDGER_SCOPES:]
+
+    def _ensure_database_instance_meta_schema(self) -> None:
+        """Self-healing migration adding ledger_digest and previous_scopes_json columns."""
+        if not self._is_sqlite_engine:
+            return
+        inspector = inspect(self._engine)
+        if not inspector.has_table(DatabaseInstanceMeta.__tablename__):
+            return
+        existing = {
+            column["name"]
+            for column in inspector.get_columns(DatabaseInstanceMeta.__tablename__)
+        }
+        column_ddl = (
+            ("ledger_digest", "VARCHAR(64)"),
+            ("previous_scopes_json", "TEXT"),
+        )
+        for col_name, col_type in column_ddl:
+            if col_name in existing:
+                continue
+            try:
+                with self._engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE {DatabaseInstanceMeta.__tablename__} "
+                        f"ADD COLUMN {col_name} {col_type}"
+                    )
+            except OperationalError as exc:
+                if not self._is_sqlite_duplicate_column_error(exc, col_name):
+                    raise
+
+    @staticmethod
+    def _sqlite_ledger_revision(session: Session) -> Optional[str]:
+        """Trust a revision only with intact tracking triggers and its physical row marker."""
+        connection = session.connection()
+        schema = dict(connection.exec_driver_sql(
+            "SELECT name, sql FROM sqlite_master WHERE name = 'portfolio_ledger_revision' "
+            "OR (type = 'trigger' AND name GLOB 'dsa_ledger_*')"
+        ).all())
+        if "portfolio_ledger_revision" not in schema or any(
+            schema.get(name) != ddl for name, ddl in _SQLITE_LEDGER_TRIGGERS.items()
+        ):
+            return None
+        # SQLite backup() preserves rowids. iterdump() copies only declared
+        # columns and recreates triggers *after* loading potentially edited rows.
+        return connection.exec_driver_sql(
+            "SELECT token FROM portfolio_ledger_revision WHERE id = 1 AND rowid = -1"
+        ).scalar()
+
+    def _rebuild_sqlite_ledger_revision(self, session: Session) -> str:
+        """Rebuild the derived tracker once inside the caller's BEGIN IMMEDIATE."""
+        digest = self._compute_portfolio_ledger_digest(session)
+        connection = session.connection()
+        for name in _SQLITE_LEDGER_TRIGGERS:
+            connection.exec_driver_sql(f"DROP TRIGGER IF EXISTS {name}")
+        # INT (not INTEGER) keeps the key independent of SQLite's hidden rowid.
+        # Rebuild the single-row cache to upgrade old INTEGER PRIMARY KEY tables.
+        # A tool that renumbers rowids simply forces another full check.
+        connection.exec_driver_sql("DROP TABLE IF EXISTS portfolio_ledger_revision")
+        connection.exec_driver_sql(
+            "CREATE TABLE portfolio_ledger_revision "
+            "(id INT NOT NULL PRIMARY KEY CHECK(id = 1), token TEXT NOT NULL)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO portfolio_ledger_revision (rowid, id, token) VALUES (-1, 1, ?)", (digest,)
+        )
+        for ddl in _SQLITE_LEDGER_TRIGGERS.values():
+            connection.exec_driver_sql(ddl)
+        return digest
+
+    def _portfolio_ledger_revision(self, session: Session, *, repair: bool = False) -> str:
+        """Use the transactional revision on SQLite, with the original full check as fallback."""
+        if self._is_sqlite_engine:
+            token = self._sqlite_ledger_revision(session)
+            if token:
+                return token
+            if repair:
+                return self._rebuild_sqlite_ledger_revision(session)
+        return self._compute_portfolio_ledger_digest(session)
+
+    def begin_portfolio_ledger_mutation_in_session(
+        self, session: Session
+    ) -> Tuple[Optional[str], List[str], str]:
+        """Verify pre-mutation ledger lineage inside an active write transaction."""
+        target_hash = self._compute_storage_target_hash()
+        pre_digest = self._portfolio_ledger_revision(session, repair=True)
+        row = session.get(DatabaseInstanceMeta, DATABASE_INSTANCE_META_PRIMARY_KEY)
+        if (
+            row is not None
+            and row.instance_id
+            and row.bound_target_hash == target_hash
+            and row.ledger_digest == pre_digest
+        ):
+            prior_scope = self._format_ledger_scope(row.instance_id, target_hash, pre_digest)
+            ancestors = self._parse_previous_scopes(row.previous_scopes_json)
+            return prior_scope, ancestors, pre_digest
+        return None, [], pre_digest
+
+    def finish_portfolio_ledger_mutation_in_session(
+        self,
+        session: Session,
+        pre_state: Tuple[Optional[str], List[str], str],
+    ) -> str:
+        """Advance or rotate ledger lineage after portfolio rows are flushed in session."""
+        prior_scope, ancestors, pre_digest = pre_state
+        target_hash = self._compute_storage_target_hash()
+        post_digest = self._portfolio_ledger_revision(session)
+        row = session.get(DatabaseInstanceMeta, DATABASE_INSTANCE_META_PRIMARY_KEY)
+
+        if prior_scope is None or row is None:
+            new_id = uuid.uuid4().hex
+            if row is None:
+                session.add(
+                    DatabaseInstanceMeta(
+                        meta_key=DATABASE_INSTANCE_META_PRIMARY_KEY,
+                        instance_id=new_id,
+                        bound_target_hash=target_hash,
+                        ledger_digest=post_digest,
+                        previous_scopes_json="[]",
+                    )
+                )
+            else:
+                row.instance_id = new_id
+                row.bound_target_hash = target_hash
+                row.ledger_digest = post_digest
+                row.previous_scopes_json = "[]"
+                row.updated_at = datetime.now()
+            self._database_fingerprint = self._format_ledger_scope(new_id, target_hash, post_digest)
+            return self._database_fingerprint
+
+        if post_digest == pre_digest:
+            self._database_fingerprint = prior_scope
+            return self._database_fingerprint
+
+        next_ancestors = [item for item in ancestors if item != prior_scope]
+        next_ancestors.append(prior_scope)
+        next_ancestors = next_ancestors[-MAX_TRACKED_PREVIOUS_LEDGER_SCOPES:]
+        new_id = uuid.uuid4().hex
+        row.instance_id = new_id
+        row.bound_target_hash = target_hash
+        row.ledger_digest = post_digest
+        row.previous_scopes_json = json.dumps(next_ancestors, separators=(",", ":"))
+        row.updated_at = datetime.now()
+        self._database_fingerprint = self._format_ledger_scope(new_id, target_hash, post_digest)
+        return self._database_fingerprint
+
+    def get_ledger_scope_info(self) -> Tuple[str, List[str]]:
+        """Return (current_ledger_scope, verified_ancestor_scopes) for live ledger state."""
+        target_hash = self._compute_storage_target_hash()
+
+        with self._SessionLocal() as read_session:
+            if self._is_sqlite_engine:
+                # The token and metadata must come from one consistent SQLite snapshot.
+                read_session.connection().exec_driver_sql("BEGIN")
+                # Defer a missing or untrusted tracker to the writer transaction below.
+                actual_digest = self._sqlite_ledger_revision(read_session)
+            else:
+                actual_digest = self._portfolio_ledger_revision(read_session)
+            row = read_session.get(DatabaseInstanceMeta, DATABASE_INSTANCE_META_PRIMARY_KEY)
+            if (
+                actual_digest
+                and row is not None
+                and row.instance_id
+                and row.bound_target_hash == target_hash
+                and row.ledger_digest == actual_digest
+            ):
+                current_scope = self._format_ledger_scope(
+                    row.instance_id, target_hash, actual_digest
+                )
+                ancestors = self._parse_previous_scopes(row.previous_scopes_json)
+                self._database_fingerprint = current_scope
+                return current_scope, ancestors
+
+        instance_id: Optional[str] = None
+        actual_digest = ""
+        ancestors: List[str] = []
+        session = self._SessionLocal()
+        try:
+            if self._is_sqlite_engine:
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            actual_digest = self._portfolio_ledger_revision(session, repair=True)
+            row = session.get(DatabaseInstanceMeta, DATABASE_INSTANCE_META_PRIMARY_KEY)
+            if row is None:
+                new_id = uuid.uuid4().hex
+                session.add(
+                    DatabaseInstanceMeta(
+                        meta_key=DATABASE_INSTANCE_META_PRIMARY_KEY,
+                        instance_id=new_id,
+                        bound_target_hash=target_hash,
+                        ledger_digest=actual_digest,
+                        previous_scopes_json="[]",
+                    )
+                )
+                session.commit()
+                instance_id = new_id
+                ancestors = []
+            elif (
+                not row.instance_id
+                or row.bound_target_hash != target_hash
+                or row.ledger_digest != actual_digest
+            ):
+                new_id = uuid.uuid4().hex
+                row.instance_id = new_id
+                row.bound_target_hash = target_hash
+                row.ledger_digest = actual_digest
+                row.previous_scopes_json = "[]"
+                row.updated_at = datetime.now()
+                session.commit()
+                instance_id = new_id
+                ancestors = []
+            else:
+                instance_id = row.instance_id
+                ancestors = self._parse_previous_scopes(row.previous_scopes_json)
+                # The metadata can already match a freshly repaired tracker.
+                session.commit()
+        except IntegrityError:
+            session.rollback()
+            with self._SessionLocal() as verify_session:
+                actual_digest = self._portfolio_ledger_revision(verify_session)
+                existing = verify_session.get(
+                    DatabaseInstanceMeta, DATABASE_INSTANCE_META_PRIMARY_KEY
+                )
+                if (
+                    existing is not None
+                    and existing.instance_id
+                    and existing.bound_target_hash == target_hash
+                    and existing.ledger_digest == actual_digest
+                ):
+                    instance_id = existing.instance_id
+                    ancestors = self._parse_previous_scopes(existing.previous_scopes_json)
+                else:
+                    instance_id = self._runtime_instance_id
+                    ancestors = []
+        except OperationalError as exc:
+            session.rollback()
+            logger.warning(
+                "Could not persist database instance identity; falling back to runtime fingerprint: %s",
+                exc,
+            )
+            if not actual_digest:
+                with self._SessionLocal() as ro_session:
+                    actual_digest = self._portfolio_ledger_revision(ro_session)
+            instance_id = self._runtime_instance_id
+            ancestors = []
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+        current_scope = self._format_ledger_scope(instance_id, target_hash, actual_digest)
+        self._database_fingerprint = current_scope
+        return current_scope, ancestors
+
+    def _ensure_database_instance_identity(self) -> str:
+        """Ensure a stable per-database fingerprint that rotates when cloned or externally diverged."""
+        scope, _ = self.get_ledger_scope_info()
+        return scope
+
+    def get_database_fingerprint(self) -> str:
+        """Return an opaque per-database identity fingerprint for client scope binding."""
+        scope, _ = self.get_ledger_scope_info()
+        return scope
 
     def _ensure_schema_migration_record(
         self,
@@ -3229,7 +3749,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
     def get_analysis_history(
         self,
-        code: Optional[str] = None,
+        code: Optional[Union[str, List[str]]] = None,
         query_id: Optional[str] = None,
         days: int = 30,
         limit: int = 50,
@@ -3254,11 +3774,21 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 conditions.append(AnalysisHistory.created_at >= cutoff_date)
 
             if code:
-                conditions.append(AnalysisHistory.code == code)
+                if isinstance(code, (list, tuple, set)):
+                    codes = [c for c in code if c]
+                    if codes:
+                        conditions.append(AnalysisHistory.code.in_(codes))
+                else:
+                    conditions.append(AnalysisHistory.code == code)
 
             # exclude_query_id only applies when not doing exact lookup (query_id is None)
             if exclude_query_id and not query_id:
-                conditions.append(AnalysisHistory.query_id != exclude_query_id)
+                conditions.append(
+                    or_(
+                        AnalysisHistory.query_id.is_(None),
+                        AnalysisHistory.query_id != exclude_query_id,
+                    )
+                )
 
             results = session.execute(
                 select(AnalysisHistory)
@@ -3825,6 +4355,24 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         batch_dates = list(records_by_date.keys())
 
         def _write(session: Session) -> int:
+            if data_source == "HiThinkFetcher":
+                mixed_adjustment = session.execute(
+                    select(StockDaily.date).where(
+                        and_(
+                            StockDaily.code == code,
+                            or_(
+                                StockDaily.data_source.is_(None),
+                                StockDaily.data_source != "HiThinkFetcher",
+                            ),
+                        )
+                    ).limit(1)
+                ).first()
+                if mixed_adjustment is not None:
+                    logger.info(
+                        "skip HiThink daily overwrite for %s: existing bars use another source",
+                        code,
+                    )
+                    return 0
             if self._is_sqlite_engine:
                 # SQLite has a per-statement bind-parameter limit (commonly 999).
                 # Each record has ~17 columns, so chunk upserts to stay within bounds.

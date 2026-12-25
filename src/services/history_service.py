@@ -210,6 +210,7 @@ class HistoryService:
                 return
 
             normalized_digits = digits.zfill(5)
+            add(normalized_digits)
             add(f"HK{normalized_digits}")
             add(f"{normalized_digits}.HK")
 
@@ -375,20 +376,179 @@ class HistoryService:
             realtime = enhanced.get("realtime") if isinstance(enhanced, dict) else None
             quote_raw = snapshot_obj.get("realtime_quote_raw")
             quote = snapshot_obj.get("realtime_quote")
-            for source in (realtime, quote_raw, quote):
-                if not isinstance(source, dict):
-                    continue
-                if volume_ratio is None:
-                    volume_ratio = self._first_present(
-                        source.get("volume_ratio"),
-                        source.get("volumeRatio"),
+            enhanced_rt_quote = enhanced.get("realtime_quote") if isinstance(enhanced, dict) else None
+            quote_ineligible = any(
+                isinstance(src, dict)
+                and bool(src.get("is_stale_for_session") or src.get("is_unverified_for_session"))
+                for src in (realtime, quote, enhanced_rt_quote)
+            )
+            vr_explicitly_suppressed = any(
+                isinstance(src, dict) and bool(src.get("volume_ratio_suppressed"))
+                for src in (realtime, quote, enhanced_rt_quote)
+            )
+            if not quote_ineligible:
+                for source in (realtime, quote_raw, quote):
+                    if not isinstance(source, dict):
+                        continue
+                    if volume_ratio is None and not vr_explicitly_suppressed:
+                        volume_ratio = self._first_present(
+                            source.get("volume_ratio"),
+                            source.get("volumeRatio"),
+                        )
+                    if turnover_rate is None:
+                        turnover_rate = self._first_present(
+                            source.get("turnover_rate"),
+                            source.get("turnoverRate"),
+                            source.get("turnover"),
+                        )
+            # A missing aligned ratio is intentional. Never fall back to a
+            # full-day provider value for the same unfinished US session, and
+            # never pair today's intraday RVOL with a dated prior-session quote.
+            if isinstance(enhanced, dict):
+                from src.core.intraday_volume import _US_TZ, extract_quote_session_date
+
+                phase_ctx = enhanced.get("market_phase_context")
+                phase_summary = snapshot_obj.get("market_phase_summary")
+                tz_name = (
+                    (phase_ctx.get("timezone") if isinstance(phase_ctx, dict) else None)
+                    or (phase_summary.get("timezone") if isinstance(phase_summary, dict) else None)
+                )
+                market_tz = _US_TZ
+                if isinstance(tz_name, str) and tz_name.strip():
+                    try:
+                        market_tz = ZoneInfo(tz_name.strip())
+                    except Exception:
+                        market_tz = _US_TZ
+
+                quote_present = realtime_fields.get("current_price") is not None or any(
+                    isinstance(src, dict) and bool(src)
+                    for src in (quote_raw, quote, realtime, enhanced.get("realtime_quote"))
+                )
+                quote_session_date = None
+                # Prefer the raw persisted quote object first so enhanced mirrors cannot
+                # impute a session date when the provider quote itself was dateless.
+                if isinstance(quote_raw, dict) and quote_raw:
+                    quote_session_date = extract_quote_session_date(quote_raw, market_tz=market_tz)
+                else:
+                    for q_src in (quote, realtime, enhanced.get("realtime_quote")):
+                        if isinstance(q_src, dict) and q_src:
+                            quote_session_date = extract_quote_session_date(q_src, market_tz=market_tz)
+                            if quote_session_date is not None:
+                                break
+                expected_session_date = None
+                if isinstance(phase_ctx, dict):
+                    expected_session_date = extract_quote_session_date(
+                        {"session_date": phase_ctx.get("session_date")},
+                        market_tz=market_tz,
                     )
-                if turnover_rate is None:
-                    turnover_rate = self._first_present(
-                        source.get("turnover_rate"),
-                        source.get("turnoverRate"),
-                        source.get("turnover"),
+                if expected_session_date is None and isinstance(phase_summary, dict):
+                    expected_session_date = extract_quote_session_date(
+                        {"session_date": phase_summary.get("session_date")},
+                        market_tz=market_tz,
                     )
+                if expected_session_date is None and isinstance(enhanced.get("today"), dict):
+                    expected_session_date = extract_quote_session_date(
+                        {"session_date": enhanced["today"].get("date")},
+                        market_tz=market_tz,
+                    )
+                if expected_session_date is None:
+                    expected_session_date = extract_quote_session_date(
+                        {"session_date": enhanced.get("date")},
+                        market_tz=market_tz,
+                    )
+                if expected_session_date is None:
+                    for sup_src in (realtime, quote, enhanced_rt_quote):
+                        if isinstance(sup_src, dict) and sup_src.get("volume_ratio_session_date"):
+                            expected_session_date = extract_quote_session_date(
+                                {"session_date": sup_src.get("volume_ratio_session_date")},
+                                market_tz=market_tz,
+                            )
+                            if expected_session_date is not None:
+                                break
+
+                if quote_ineligible:
+                    # Stale/dateless quotes flagged for the active session never resurrect raw quote ratios;
+                    # pair volume_ratio strictly when today's session price itself was preserved.
+                    if realtime_fields.get("current_price") is not None:
+                        for key in ("trend_analysis", "trend_result"):
+                            ev = enhanced.get(key)
+                            if not isinstance(ev, dict):
+                                continue
+                            ev_basis = ev.get("volume_ratio_basis")
+                            if ev_basis == "intraday_unavailable":
+                                volume_ratio = None
+                                break
+                            if ev_basis == "intraday_rvol_5d":
+                                ev_vr = self._safe_float(ev.get("volume_ratio_5d"))
+                                volume_ratio = round(ev_vr, 2) if ev_vr is not None else None
+                                break
+                else:
+                    matched_intraday = False
+                    has_intraday_evidence = False
+                    for key in ("realtime_quote", "trend_analysis", "trend_result"):
+                        evidence = enhanced.get(key)
+                        if not isinstance(evidence, dict):
+                            continue
+                        basis = evidence.get("volume_ratio_basis")
+                        if basis not in ("intraday_rvol_5d", "intraday_unavailable"):
+                            continue
+                        has_intraday_evidence = True
+                        evidence_session_date = (
+                            extract_quote_session_date(
+                                {
+                                    "session_date": evidence.get("volume_ratio_session_date")
+                                    or (evidence.get("session_date") if key != "realtime_quote" else None)
+                                },
+                                market_tz=market_tz,
+                            )
+                            or expected_session_date
+                        )
+                        if key == "realtime_quote":
+                            eq_date = extract_quote_session_date(evidence, market_tz=market_tz)
+                            if quote_session_date is None and not (isinstance(quote_raw, dict) and quote_raw):
+                                quote_session_date = eq_date
+                            if evidence_session_date is None:
+                                evidence_session_date = eq_date
+                        if quote_present and (
+                            quote_session_date is None
+                            or evidence_session_date is None
+                            or quote_session_date != evidence_session_date
+                        ):
+                            continue
+                        matched_intraday = True
+                        if basis == "intraday_unavailable":
+                            volume_ratio = None
+                            break
+                        if basis == "intraday_rvol_5d":
+                            field = "volume_ratio" if key == "realtime_quote" else "volume_ratio_5d"
+                            volume_ratio = self._safe_float(evidence.get(field))
+                            if volume_ratio is not None:
+                                volume_ratio = round(volume_ratio, 2)
+                            break
+
+                    raw_quote_lacks_same_session = bool(
+                        isinstance(quote_raw, dict)
+                        and quote_raw
+                        and (
+                            quote_session_date is None
+                            or expected_session_date is None
+                            or quote_session_date != expected_session_date
+                        )
+                    )
+                    if (
+                        not matched_intraday
+                        and isinstance(quote_raw, dict)
+                        and quote_raw
+                        and (
+                            (has_intraday_evidence and not vr_explicitly_suppressed)
+                            or (vr_explicitly_suppressed and raw_quote_lacks_same_session)
+                        )
+                    ):
+                        # Do not keep an enhanced.realtime intraday override/suppression when the raw quote lacks matching date proof.
+                        volume_ratio = self._first_present(
+                            quote_raw.get("volume_ratio"),
+                            quote_raw.get("volumeRatio"),
+                        )
 
         return {
             "current_price": self._safe_float(realtime_fields.get("current_price")),

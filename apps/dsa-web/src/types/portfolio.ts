@@ -15,6 +15,8 @@ export interface PortfolioAccountItem {
   isActive: boolean;
   createdAt?: string | null;
   updatedAt?: string | null;
+  ledgerScope?: string | null;
+  previousLedgerScopes?: string[] | null;
 }
 
 export interface PortfolioAccountListResponse {
@@ -218,10 +220,12 @@ export interface PortfolioCorporateActionCreateRequest {
 
 export interface PortfolioEventCreatedResponse {
   id: number;
+  ledgerScope?: string | null;
 }
 
 export interface PortfolioDeleteResponse {
   deleted: number;
+  ledgerScope?: string | null;
 }
 
 export interface PortfolioTradeListItem {
@@ -317,6 +321,7 @@ export interface PortfolioImportCommitResponse {
   failedCount: number;
   dryRun: boolean;
   errors: string[];
+  ledgerScope?: string | null;
 }
 
 export interface PortfolioImportBrokerItem {
