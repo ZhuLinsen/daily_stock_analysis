@@ -185,6 +185,27 @@ class TestBacktestBenchmark:
         assert metrics["aligned_count"] == 100
         assert repo.daily_calls <= 2
 
+    def test_rows_without_simulated_return_are_excluded_from_paired_metrics(self):
+        repo = _FakeStockRepo({
+            ("sh000300", date(2024, 1, 2)): 100.0,
+            ("sh000300", date(2024, 1, 4)): 102.0,
+            ("sh000300", date(2024, 1, 5)): 110.0,
+        })
+        rows = [
+            _Row("600519", simulated=10.0, eval_end_date=date(2024, 1, 4)),
+            _Row("000001", simulated=None, eval_end_date=date(2024, 1, 5)),
+        ]
+
+        metrics = build_benchmark_metrics(rows, repo)
+
+        assert metrics["status"] == "partial"
+        assert metrics["completed_count"] == 2
+        assert metrics["aligned_count"] == 1
+        assert metrics["excess_count"] == 1
+        assert metrics["avg_benchmark_return_pct"] == 2.0
+        assert metrics["avg_aligned_simulated_return_pct"] == 10.0
+        assert metrics["avg_excess_return_pct"] == 8.0
+
     def test_resolve_benchmark_market_mapping(self):
         assert resolve_benchmark_for_code("600519")["symbol"] == "sh000300"
         assert resolve_benchmark_for_code("AAPL")["symbol"] == "SPX"

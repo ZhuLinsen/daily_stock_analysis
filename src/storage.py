@@ -1543,9 +1543,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
             # 创建所有表
             Base.metadata.create_all(self._engine)
-            self._ensure_backtest_result_eval_date_columns()
             self._ensure_llm_usage_telemetry_columns()
             self._ensure_decision_signal_profile_schema()
+            self._ensure_backtest_result_eval_date_columns()
             self._ensure_stock_daily_canonical_id()
             self._ensure_portfolio_cash_source_uid()
             self._ensure_intelligence_item_scope_values()
@@ -2868,31 +2868,52 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         """Add nullable eval window dates to existing SQLite backtest tables."""
         if not self._is_sqlite_engine:
             return
-        inspector = inspect(self._engine)
-        if not inspector.has_table(BacktestResult.__tablename__):
-            return
         try:
+            inspector = inspect(self._engine)
+            if not inspector.has_table(BacktestResult.__tablename__):
+                return
             existing = {
                 column["name"]
                 for column in inspector.get_columns(BacktestResult.__tablename__)
             }
         except Exception as exc:
-            logger.error(
-                "[BacktestResult] failed to inspect eval date columns: %s",
+            logger.warning(
+                "[BacktestResult] failed to inspect eval date columns; "
+                "skipping best-effort SQLite column backfill: %s",
                 exc,
             )
-            raise
+            return
+
+        max_retries = self._sqlite_write_retry_max
         for column in ("eval_start_date", "eval_end_date"):
             if column in existing:
                 continue
-            try:
-                with self._engine.begin() as connection:
-                    connection.exec_driver_sql(
-                        f"ALTER TABLE {BacktestResult.__tablename__} "
-                        f"ADD COLUMN {column} DATE"
-                    )
-            except OperationalError as exc:
-                if not self._is_sqlite_duplicate_column_error(exc, column):
+            for attempt in range(max_retries + 1):
+                try:
+                    with self._engine.begin() as connection:
+                        connection.exec_driver_sql(
+                            f"ALTER TABLE {BacktestResult.__tablename__} "
+                            f"ADD COLUMN {column} DATE"
+                        )
+                    existing.add(column)
+                    break
+                except OperationalError as exc:
+                    if self._is_sqlite_duplicate_column_error(exc, column):
+                        existing.add(column)
+                        break
+                    if self._is_sqlite_locked_error(exc) and attempt < max_retries:
+                        delay = self._sqlite_write_retry_base_delay * (2 ** attempt)
+                        logger.warning(
+                            "[BacktestResult] SQLite eval date column backfill locked, "
+                            "retrying: %s (%s/%s, %.2fs)",
+                            column,
+                            attempt + 1,
+                            max_retries,
+                            delay,
+                        )
+                        if delay > 0:
+                            time.sleep(delay)
+                        continue
                     raise
 
     def _ensure_llm_usage_telemetry_columns(self) -> None:

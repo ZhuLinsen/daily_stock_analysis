@@ -73,7 +73,7 @@ def resolve_benchmark_window_dates(
     """Resolve authoritative stock evaluation start/end dates for benchmark pairing.
 
     Falls back to ``(analysis_date, None)`` when no phase snapshot or stock
-    window is available; callers may then use the benchmark's own Nth bar.
+    window is available; callers must treat a missing end date as unavailable.
     """
     if analysis_date is None:
         return None, None
@@ -240,13 +240,14 @@ def build_benchmark_metrics(
         )
         if return_pct is None:
             continue
+        simulated = _finite(_row_get(row, "simulated_return_pct"))
+        if simulated is None:
+            continue
         symbols.add(symbol)
         aligned_count += 1
         aligned_returns.append(return_pct)
-        simulated = _finite(_row_get(row, "simulated_return_pct"))
-        if simulated is not None:
-            paired_simulated_returns.append(simulated)
-            excess_returns.append(simulated - return_pct)
+        paired_simulated_returns.append(simulated)
+        excess_returns.append(simulated - return_pct)
 
     completed_count = len(completed)
     if aligned_count == 0:

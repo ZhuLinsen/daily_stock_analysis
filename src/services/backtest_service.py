@@ -1293,10 +1293,6 @@ class BacktestService:
                     if benchmark is None or benchmark["symbol"] != symbol:
                         continue
                     record_start = self._record_value(record, "start_date") or self._record_value(record, "analysis_date")
-                    try:
-                        window = int(self._record_value(record, "eval_window_days") or eval_window_days)
-                    except (TypeError, ValueError):
-                        window = int(eval_window_days)
                     if record_start is None:
                         continue
                     record_end = self._record_value(record, "end_date")
