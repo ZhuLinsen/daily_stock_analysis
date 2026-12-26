@@ -82,7 +82,7 @@ python scripts/check_ai_assets.py
 | `site-gate` | `.github/workflows/ci.yml` | `apps/dsa-site` 文档站构建与契约测试 | 是（触发时） |
 | `desktop-futu-package-windows` / `desktop-futu-package-macos` | `.github/workflows/ci.yml` | 桌面端 Futu 打包验证 | 是（触发时） |
 | `ci-gate` | `.github/workflows/ci.yml` | 统一汇聚 PR / `merge_group` / `main` 全链路门禁结果 | 是 |
-| `human-review` | `.github/workflows/human-review.yml` | 检查除 ZhuLinsen 本人创建以外的 PR 正文核验声明，缺失标记满 7 天后由每日任务复查并关闭 | 是 |
+| `human-review` | `.github/workflows/human-review.yml` | 面向 main 的非豁免 PR 缺少有效声明时打标并转草稿，补齐后由作者自行恢复 Ready，打标满 7 天仍未补齐由每日任务复查并关闭 | 是 |
 | `release` | `.github/workflows/release.yml` | 统一原子发布编排（前置 Gate -> 原生 amd64/arm64 Docker 合并 manifest 与溯源 -> Windows/macOS 打包 -> Release） | tag/手动 |
 | `network-smoke` | `.github/workflows/network-smoke.yml` | `pytest -m network` + `scripts/test.sh quick` | 否 |
 | `pr-review` | `.github/workflows/pr-review.yml` | 手动触发的只读静态检查 + AI 审查 | 否 |
