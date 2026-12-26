@@ -224,6 +224,16 @@ python -m src.mcp_server  # 仅在仓库根目录启动时可直接解析 src
 
 ## 📱 推送效果
 
+> 以下为使用仓库内置渲染器（`share_image.py` / `email_card_renderer.py`）基于脱敏示例数据生成的真实排版预览，仅供展示，不构成投资建议。
+
+<p align="center">
+  <img src="docs/assets/preview_share_poster_zh.png" alt="个股分享海报示例（含 K 线形态）" width="420">&nbsp;&nbsp;
+  <img src="docs/assets/preview_email_card_us.png" alt="机构卡片邮件报告示例（美股脱敏数据）" width="320">
+</p>
+
+<details>
+<summary>查看纯文本推送格式示例（点击展开）</summary>
+
 ### 决策仪表盘
 ```
 🎯 2026-02-08 决策仪表盘
@@ -270,6 +280,8 @@ python -m src.mcp_server  # 仅在仓库根目录启动时可直接解析 src
 领涨: 互联网服务、文化传媒、小金属
 领跌: 保险、航空机场、光伏设备
 ```
+
+</details>
 
 ## ⚙️ 配置说明
 
