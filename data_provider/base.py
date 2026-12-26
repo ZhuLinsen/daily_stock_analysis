@@ -4669,6 +4669,15 @@ class DataFetcherManager:
                     tw_record = None
         # status 'ok' only when the record carries all core net figures (a genuine 0 is
         # kept — 0 is not None); None / missing core field / fetch failure -> not_supported.
+        # For HK (and any offshore adapter returning a non-empty institution block such as
+        # Futu's static_info / company_profile), preserve the adapter's institution payload
+        # while keeping non-Futu offshore markets (us/jp/kr/yfinance) unchanged.
+        futu_institution = (
+            bundle_payload.get("institution")
+            if isinstance(bundle_payload.get("institution"), dict)
+            and self._has_meaningful_payload(bundle_payload.get("institution"))
+            else {}
+        )
         _tw_core = ("foreign_net", "trust_net", "dealer_net", "total_net")
         if tw_record is not None and all(tw_record.get(key) is not None for key in _tw_core):
             institution_status = "ok"
@@ -4684,6 +4693,17 @@ class DataFetcherManager:
                     "source": tw_record.get("source"),
                 },
                 [{"provider": tw_record.get("source", "tw-institutional"), "result": "ok", "duration_ms": 0}],
+                [],
+            )
+        elif futu_institution:
+            institution_status = self._infer_block_status(
+                futu_institution,
+                str(bundle_payload.get("status", "partial")),
+            )
+            result_ctx["institution"] = self._build_fundamental_block(
+                institution_status,
+                dict(futu_institution),
+                bundle_chain,
                 [],
             )
         else:
@@ -4720,12 +4740,12 @@ class DataFetcherManager:
             "capital_flow": capital_flow_status,
             "boards": boards_status,
         }
-        # tw institution (when present) counts toward the OVERALL status so a report that
-        # only has 三大法人 data still surfaces fundamentals (consumers key off the top-level
-        # status). Futu capital_flow / boards count the same way when they are available.
+        # tw institution / Futu institution (when present) count toward the OVERALL status
+        # so a report that only has institution data still surfaces fundamentals (consumers
+        # key off the top-level status). Futu capital_flow / boards count the same way.
         status_values = list(active_statuses.values())
-        if institution_status == "ok":
-            status_values.append("ok")
+        if institution_status in ("ok", "partial"):
+            status_values.append(institution_status)
         if all(value == "not_supported" for value in status_values):
             result_ctx["status"] = "not_supported"
             result_ctx["data_quality"] = "unavailable"

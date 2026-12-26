@@ -240,6 +240,7 @@ class _CuratedCompanyProfile:
     evidence_source: str
     evidence_date: str
     published_date: str = "2026-04-30"
+    published_at: Optional[str] = None
     diversified: bool = False
 
 
@@ -367,6 +368,7 @@ CURATED_STOCK_COMMODITY_PROFILES: Dict[Tuple[str, str], _CuratedCompanyProfile] 
         evidence_source="curated_10k_2025",
         evidence_date="2025-12-31",
         published_date="2026-02-13",
+        published_at="2026-02-13T14:44:37-05:00",
         diversified=True,
     ),
     ("us", "SCCO"): _CuratedCompanyProfile(
@@ -1099,10 +1101,41 @@ _CLAUSE_SPLIT_RE = re.compile(
 _CLAUSE_NEGATION_RE = re.compile(
     r"(?i)(?:不从事|未从事|不再从事|不涉及|未涉及|不开展|未开展|不生产|不经营|不拥有|没有|并无|无自产|无矿山|无自有|"
     r"非自产|非铜|非金|非银|非油|不含|不包括|并非|不是|"
-    r"已剥离|剥离了?|拟剥离|已退出|退出了?|已出售|已转让|已关停|已停产|停产|终止经营|不再保留|"
+    r"已剥离|剥离了|拟剥离|已退出|退出了|已出售|出售了|已转让|转让了|已关停|已停产|停产|终止经营|不再保留|不再经营|"
+    r"(?:已于|完成)[^，,；;。]{0,16}(?:剥离|退出|出售|转让|关停|停产|终止)|"
     r"^无|(?<![A-Za-z0-9])无(?=自产|自有|矿产|铜矿|金矿|银矿|油气|原油)|"
     r"\b(?:no(?!\s*\.)|does\s+not|do\s+not|did\s+not|not\s+engage|not\s+involved|no\s+longer|no\s+self[- ]?mined|no\s+mined|"
-    r"without|exclud(?:ing|ed|es)|divested|disposed|exited|ceased|discontinued|shut\s+down|non-operating)\b)"
+    r"without|exclud(?:ing|ed|es)|divested|disposed|sold\s+off|"
+    r"(?:was|were|has\s+been|have\s+been|business|operations?|segment|division|assets?|mine|mines)\s+sold|"
+    r"spun\s+off|exited|ceased|discontinued|shut\s+down|wound\s+down|non-operating)\b)"
+)
+_HISTORICAL_CLAUSE_RE = re.compile(
+    r"(?i)(?:历史主营|历史上?曾(?:主营|从事|经营)|原主营|曾主营|曾从事|曾经从事|此前主营|此前从事|过去主营|过去从事|"
+    r"\b(?:formerly|previously\s+(?:engaged|operated|focused|mined|produced|involved)|"
+    r"historically\s+(?:engaged|operated|focused|mined|produced))\b)"
+)
+_DISPOSAL_REVOCATION_RE = re.compile(
+    r"(?i)(?:已剥离|剥离了|拟剥离|已退出|退出了|已出售|出售了|已转让|转让了|已关停|已停产|已终止|终止经营|不再保留|不再从事|不再经营|现已停止|已停止|"
+    r"(?:已于|完成)[^，,；;。]{0,16}(?:剥离|退出|出售|转让|关停|停产|终止)|"
+    r"\b(?:divested|disposed(?:\s+of)?|sold\s+off|"
+    r"(?:was|were|has\s+been|have\s+been|business|operations?|segment|division|assets?|mine|mines)\s+sold|"
+    r"spun\s+off|exited|ceased|discontinued|shut\s+down|wound\s+down|"
+    r"no\s+longer\s+(?:engage|engaged|operate|operates|involved|retain|retains))\b)"
+)
+_ANAPHORIC_BACKREF_RE = re.compile(
+    r"(?i)(?:相关|有关|该项?|上述|前述|此项?|其|原|以上|均已|皆已|"
+    r"\b(?:which|that|it|they|them|those|these|such|the\s+(?:business|operations?|segment|division|assets?|mine|mines|project))\b)"
+)
+_DISPOSAL_STRIP_NOISE_RE = re.compile(
+    r"(?i)(?:\d{4}\s*(?:年(?:\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?)?|[-/]\d{1,2}(?:[-/]\d{1,2})?)|"
+    r"现已|目前|此前|后来|随后|已经|已于|于|完成|全面|全部|均已|皆已|并|且|但|而|均|皆|现|已|"
+    r"相关|有关|该项?|上述|前述|此项?|其|原|以上|"
+    r"业务|板块|资产|项目|产能|矿山|股权|子公司|部分|主体|公司|"
+    r"剥离了?|退出了?|出售了?|转让了?|关停|停产|终止经营|终止|不再保留|不再从事|不再经营|停止|处置|出清|"
+    r"\b(?:which|that|it|they|them|those|these|such|the|was|were|has|have|had|been|is|are|all|fully|completely|"
+    r"business|operations?|segment|division|assets?|mine|mines|project|subsidiary|company|"
+    r"divested|disposed|of|sold|off|spun|exited|ceased|discontinued|shut|down|wound|no|longer|engaged|operate|operates|involved|retain|retains|in|during|by|since|as|and|but|now)\b|"
+    r"[\s（）()·、\-—:：])+"
 )
 _NON_OPERATING_SERVICE_CLAUSE_RE = re.compile(
     r"(?i)(?:软件|信息化|系统集成|SaaS|云平台|管理咨询|技术咨询|咨询服务|技术服务|技术开发|设计院|认证服务|培训服务|广告|猎头|招聘|证券研究|财经媒体|ERP|"
@@ -1164,18 +1197,27 @@ _PROFILE_BUSINESS_KEYS = frozenset(
         "产品与服务",
     }
 )
-_DATE_META_KEYS: Tuple[str, ...] = (
-    "as_of",
-    "report_date",
-    "filing_date",
-    "evidence_date",
-    "published_at",
+_EXPLICIT_FILING_DATE_KEYS: Tuple[str, ...] = (
     "disclosure_date",
-    "报告期",
+    "filing_date",
+    "published_at",
     "披露日期",
     "公告日期",
-    "截止日期",
+)
+_PUBLIC_DISCLOSURE_DATE_KEYS: Tuple[str, ...] = (
+    *_EXPLICIT_FILING_DATE_KEYS,
+    "evidence_date",
+    "as_of",
     "更新日期",
+)
+_PERIOD_DATE_KEYS: Tuple[str, ...] = (
+    "report_date",
+    "报告期",
+    "截止日期",
+)
+_DATE_META_KEYS: Tuple[str, ...] = (
+    *_PUBLIC_DISCLOSURE_DATE_KEYS,
+    *_PERIOD_DATE_KEYS,
 )
 
 
@@ -1528,9 +1570,15 @@ def _is_index_or_etf_context(
     return False
 
 
-def _extract_mapping_dates(mapping: Mapping[str, Any]) -> List[date]:
+def _extract_mapping_dates(
+    mapping: Mapping[str, Any],
+    *,
+    ignore_keys: Tuple[str, ...] = (),
+) -> List[date]:
     found: List[date] = []
     for k in _DATE_META_KEYS:
+        if k in ignore_keys:
+            continue
         if k in mapping:
             parsed = _parse_iso_date_obj(mapping.get(k))
             if parsed is not None:
@@ -1538,8 +1586,12 @@ def _extract_mapping_dates(mapping: Mapping[str, Any]) -> List[date]:
     return found
 
 
-def _extract_primary_iso_date(mapping: Mapping[str, Any]) -> Optional[str]:
-    for k in _DATE_META_KEYS:
+def _extract_primary_iso_date(
+    mapping: Mapping[str, Any],
+    *,
+    keys: Tuple[str, ...] = _PUBLIC_DISCLOSURE_DATE_KEYS,
+) -> Optional[str]:
+    for k in keys:
         if k in mapping:
             cleaned = _clean_iso_date(mapping.get(k))
             if cleaned:
@@ -1553,16 +1605,19 @@ def _is_future_dated_mapping(
     *,
     cutoff_utc: Optional[datetime] = None,
     market: str = "cn",
+    ignore_keys: Tuple[str, ...] = (),
 ) -> bool:
     if cutoff_utc is not None:
         for k in _DATE_META_KEYS:
+            if k in ignore_keys:
+                continue
             if k in mapping:
                 ts_utc = _parse_timestamp_utc(mapping.get(k), market=market)
                 if ts_utc is not None and ts_utc > cutoff_utc:
                     return True
     if ref_date is None:
         return False
-    return any(dt > ref_date for dt in _extract_mapping_dates(mapping))
+    return any(dt > ref_date for dt in _extract_mapping_dates(mapping, ignore_keys=ignore_keys))
 
 
 def _extract_source_from_chain(source_chain: Any) -> Optional[str]:
@@ -1671,18 +1726,26 @@ def _extract_tier1_business_candidates(
     top_profile_date: Optional[str] = None
 
     if isinstance(fundamental_context, Mapping):
-        if _is_future_dated_mapping(fundamental_context, ref_date, cutoff_utc=cutoff_utc, market=market):
+        # Outer fundamental_context["as_of"] is the aggregation fetch wall-clock timestamp
+        # (recorded after cutoff_at is frozen), NOT a disclosure publication date.
+        if _is_future_dated_mapping(
+            fundamental_context,
+            ref_date,
+            cutoff_utc=cutoff_utc,
+            market=market,
+            ignore_keys=("as_of",),
+        ):
             return []
         top_profile_source = (
-            _clean_source_token(
-                fundamental_context.get("source") or fundamental_context.get("provider"),
-                "",
-            )
+            _clean_source_token(fundamental_context.get("source"), "")
             or _extract_source_from_chain(fundamental_context.get("source_chain"))
             or None
         )
-        # Never borrow earnings/quote dates onto an undated business_profile!
-        top_profile_date = _extract_primary_iso_date(fundamental_context)
+        # Never borrow fetch as_of or earnings report_date onto an undated business_profile!
+        top_profile_date = _extract_primary_iso_date(
+            fundamental_context,
+            keys=_EXPLICIT_FILING_DATE_KEYS,
+        )
 
     disclosure_keys = (
         "business_profile",
@@ -1706,23 +1769,44 @@ def _extract_tier1_business_candidates(
             block = fundamental_context.get(block_name)
             if not isinstance(block, Mapping):
                 continue
-            if _is_future_dated_mapping(block, ref_date, cutoff_utc=cutoff_utc, market=market):
+            allow_block_meta = block_name == "institution"
+            if allow_block_meta and _is_future_dated_mapping(
+                block,
+                ref_date,
+                cutoff_utc=cutoff_utc,
+                market=market,
+                ignore_keys=("as_of",),
+            ):
                 continue
             block_src = (
-                _clean_source_token(block.get("source") or block.get("provider"), "")
-                or _extract_source_from_chain(block.get("source_chain"))
-                or None
+                _extract_source_from_chain(block.get("source_chain"))
+                if allow_block_meta
+                else None
             )
-            block_dt = _extract_primary_iso_date(block)
+            block_dt = (
+                _extract_primary_iso_date(block, keys=_EXPLICIT_FILING_DATE_KEYS)
+                if allow_block_meta
+                else None
+            )
             nested_targets: List[Mapping[str, Any]] = []
             block_data = block.get("data")
             if isinstance(block_data, Mapping):
                 nested_targets.append(block_data)
             nested_targets.append(block)
             for target_map in nested_targets:
-                if _is_future_dated_mapping(target_map, ref_date, cutoff_utc=cutoff_utc, market=market):
+                if allow_block_meta and _is_future_dated_mapping(
+                    target_map,
+                    ref_date,
+                    cutoff_utc=cutoff_utc,
+                    market=market,
+                    ignore_keys=("as_of",),
+                ):
                     continue
-                t_dt = _extract_primary_iso_date(target_map) or block_dt
+                t_dt = (
+                    (_extract_primary_iso_date(target_map, keys=_EXPLICIT_FILING_DATE_KEYS) or block_dt)
+                    if allow_block_meta
+                    else None
+                )
                 for key in disclosure_keys:
                     val = target_map.get(key)
                     if val is not None:
@@ -1843,7 +1927,8 @@ def _extract_tier1_business_candidates(
             stmt_has_hedge = bool(_HEDGING_DISCLOSED_RE.search(stmt)) and not bool(_HEDGING_NEGATED_RE.search(stmt))
             stmt_has_pricing = bool(_PRICING_CYCLE_DISCLOSED_RE.search(stmt)) and not bool(_PRICING_NEGATED_RE.search(stmt))
             clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(stmt) if c and c.strip()]
-            stmt_assets: set[str] = set()
+            stmt_matches: List[Tuple[str, CommodityLinkRole, str]] = []
+            last_clause_matches: List[Tuple[str, CommodityLinkRole]] = []
             hedge_named_assets: set[str] = set()
             pricing_named_assets: set[str] = set()
 
@@ -1861,19 +1946,65 @@ def _extract_tier1_business_candidates(
 
                 if _NON_OPERATING_SERVICE_CLAUSE_RE.search(clause):
                     has_non_commodity_segment = True
+                    last_clause_matches = []
                     continue
-                if _CLAUSE_NEGATION_RE.search(clause):
-                    continue
+
                 scrubbed = _PLACE_OR_FALSE_NOISE_RE.sub(" ", clause)
+                if _DISPOSAL_REVOCATION_RE.search(clause):
+                    revoked_pairs = {
+                        (asset, role)
+                        for asset, role, pattern in _DISCLOSURE_PATTERNS
+                        if pattern.search(scrubbed)
+                    }
+                    if revoked_pairs:
+                        stmt_matches = [m for m in stmt_matches if (m[0], m[1]) not in revoked_pairs]
+                    else:
+                        mentioned_assets = {
+                            a_key
+                            for a_key, a_pat in _ASSET_MENTION_PATTERNS.items()
+                            if a_pat.search(scrubbed)
+                        }
+                        if mentioned_assets:
+                            stmt_matches = [m for m in stmt_matches if m[0] not in mentioned_assets]
+                        elif last_clause_matches and not _NON_COMMODITY_DIVERSIFICATION_RE.search(clause):
+                            if _ANAPHORIC_BACKREF_RE.search(clause) or not _DISPOSAL_STRIP_NOISE_RE.sub("", clause):
+                                revoke_set = set(last_clause_matches)
+                                stmt_matches = [m for m in stmt_matches if (m[0], m[1]) not in revoke_set]
+                    last_clause_matches = []
+                    continue
+
+                if _CLAUSE_NEGATION_RE.search(clause):
+                    negated_pairs = {
+                        (asset, role)
+                        for asset, role, pattern in _DISCLOSURE_PATTERNS
+                        if pattern.search(scrubbed)
+                    }
+                    if negated_pairs:
+                        stmt_matches = [m for m in stmt_matches if (m[0], m[1]) not in negated_pairs]
+                    last_clause_matches = []
+                    continue
+
+                if _HISTORICAL_CLAUSE_RE.search(clause):
+                    last_clause_matches = []
+                    continue
+
+                clause_matched: List[Tuple[str, CommodityLinkRole]] = []
                 for asset, role, pattern in _DISCLOSURE_PATTERNS:
                     if not pattern.search(scrubbed):
                         continue
-                    stmt_assets.add(asset)
-                    roles_set, role_snips = matched_assets_in_seg.setdefault(asset, (set(), {}))
-                    roles_set.add(role)
                     snip = sanitize_linkage_text(clause, max_len=96)
-                    if role not in role_snips or snip < role_snips[role]:
-                        role_snips[role] = snip
+                    stmt_matches.append((asset, role, snip))
+                    clause_matched.append((asset, role))
+                if clause_matched:
+                    last_clause_matches = clause_matched
+
+            stmt_assets: set[str] = set()
+            for asset, role, snip in stmt_matches:
+                stmt_assets.add(asset)
+                roles_set, role_snips = matched_assets_in_seg.setdefault(asset, (set(), {}))
+                roles_set.add(role)
+                if role not in role_snips or snip < role_snips[role]:
+                    role_snips[role] = snip
 
             if stmt_has_hedge:
                 target_h = hedge_named_assets if hedge_named_assets else (stmt_assets if len(stmt_assets) == 1 else set())
@@ -2053,6 +2184,7 @@ def _extract_tier2_curated_candidates(
     stock_code: Any,
     *,
     ref_date: Optional[date] = None,
+    cutoff_utc: Optional[datetime] = None,
 ) -> List[_ResolvedCandidate]:
     """Tier 2: Explicit curated profile keyed by canonical (market, code) with point-in-time filing gate."""
     norm_market, canonical_code = canonicalize_stock_identity(market, stock_code)
@@ -2061,10 +2193,34 @@ def _extract_tier2_curated_candidates(
     profile = CURATED_STOCK_COMMODITY_PROFILES.get((norm_market, canonical_code))
     if profile is None:
         return []
-    if ref_date is not None:
-        ev_dt = _parse_iso_date_obj(profile.evidence_date)
-        pub_dt = _parse_iso_date_obj(profile.published_date)
-        if (ev_dt is not None and ev_dt > ref_date) or (pub_dt is not None and pub_dt > ref_date):
+    ev_dt = _parse_iso_date_obj(profile.evidence_date)
+    pub_dt = _parse_iso_date_obj(profile.published_date)
+    pub_ts_utc = _parse_timestamp_utc(profile.published_at, market=norm_market) if profile.published_at else None
+
+    if ref_date is not None and ev_dt is not None and ev_dt > ref_date:
+        return []
+
+    if cutoff_utc is not None:
+        if pub_ts_utc is not None:
+            if pub_ts_utc > cutoff_utc:
+                return []
+            if ref_date is not None and pub_dt is not None and pub_dt > ref_date:
+                return []
+        elif pub_dt is not None:
+            # Date-only published_date has no intraday filing timestamp; require cutoff_utc
+            # to be on a subsequent calendar day in the market timezone so same-day pre-filing
+            # analyses cannot look ahead.
+            tz_name = _MARKET_TIMEZONES.get(norm_market, "UTC")
+            try:
+                local_cutoff_date = cutoff_utc.astimezone(ZoneInfo(tz_name)).date()
+            except Exception:
+                local_cutoff_date = cutoff_utc.date()
+            if local_cutoff_date <= pub_dt:
+                return []
+            if ref_date is not None and ref_date <= pub_dt:
+                return []
+    elif ref_date is not None and pub_dt is not None:
+        if pub_dt >= ref_date:
             return []
     return [
         _ResolvedCandidate(
@@ -2884,7 +3040,12 @@ def resolve_stock_commodity_links(
             cutoff_utc=cutoff_utc,
             market=market,
         )
-        tier2 = _extract_tier2_curated_candidates(market, stock_code, ref_date=ref_date)
+        tier2 = _extract_tier2_curated_candidates(
+            market,
+            stock_code,
+            ref_date=ref_date,
+            cutoff_utc=cutoff_utc,
+        )
         candidates: List[_ResolvedCandidate] = []
         if tier1:
             traceable_tier1 = [c for c in tier1 if c.traceable]

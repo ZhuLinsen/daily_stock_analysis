@@ -1368,12 +1368,14 @@ class TestCodexRound2Regressions:
                     "注册地址": "安徽省铜陵市金山东路88号",
                     "主营业务": "高压海底电缆与特种电力电缆制造，采购电解铜为主要导体原料",
                     "报告期": "2026-06-30",
+                    "披露日期": "2026-08-25",
                 }
             },
             [{"provider": "cninfo.company_profile", "result": "ok", "duration_ms": 9}],
         )
         prod_fundamental_ctx = {
             "status": "partial",
+            "as_of": (CUTOFF_UTC + timedelta(seconds=1)).isoformat(),
             "institution": institution_block,
             "belong_boards": [{"name": "电网设备", "type": "行业"}],
         }
@@ -1395,7 +1397,7 @@ class TestCodexRound2Regressions:
         link = result.commodity_links[0]
         assert link["evidence_tier"] == "business_disclosure"
         assert link["evidence_source"] == "cninfo.company_profile"
-        assert link["evidence_date"] == "2026-06-30"
+        assert link["evidence_date"] == "2026-08-25"
         assert link["role"] == "downstream_cable_fabricator"
 
         # Address in Tongling with capacitor main_business under institution.data.company_profile -> 0 false hits!
@@ -2406,3 +2408,246 @@ class TestCodexRound2Regressions:
                 )
                 == []
             )
+
+    def test_hk_futu_company_profile_survives_offshore_aggregation_and_post_cutoff_fetch_as_of(self):
+        """OR-COR-02de18f1: Real FutuFundamentalAdapter -> DataFetcherManager._build_offshore_fundamental_context
+        must preserve institution.data.company_profile for HK stocks, and outer fetch wall-clock as_of
+        recorded after cutoff_at must NOT drop already-disclosed company profiles.
+        """
+        import pandas as pd
+        from data_provider.base import DataFetcherManager
+        from data_provider.futu_fundamental_adapter import FutuFundamentalAdapter
+
+        futu_fetcher = MagicMock()
+        futu_fetcher.get_stock_basicinfo.return_value = pd.DataFrame(
+            [{"code": "HK.02899", "name": "测试港股铜矿", "lot_size": 2000}]
+        )
+        futu_fetcher.get_company_profile.return_value = pd.DataFrame(
+            [
+                {"name": "主营业务", "value": "高压海底电缆与电力电缆制造，采购电解铜为主要导体原料"},
+                {"name": "披露日期", "value": "2026-08-25"},
+            ]
+        )
+        futu_fetcher.get_financials_statements.return_value = {"report_list": []}
+        futu_fetcher.get_corporate_actions_dividends.return_value = {"dividend_list": []}
+        futu_fetcher.get_corporate_actions_stock_splits.return_value = {"split_list": []}
+        futu_fetcher.get_capital_flow.return_value = None
+        futu_fetcher.get_owner_plate.return_value = None
+
+        real_bundle = FutuFundamentalAdapter(futu_fetcher).get_fundamental_bundle("HK02899")
+        assert "company_profile" in real_bundle["institution"]
+
+        manager = DataFetcherManager(fetchers=[])
+        offshore_cfg = SimpleNamespace(
+            enable_fundamental_pipeline=True,
+            fundamental_cache_ttl_seconds=0,
+            fundamental_stage_timeout_seconds=1.5,
+            fundamental_fetch_timeout_seconds=0.8,
+            fundamental_retry_max=1,
+        )
+        with patch("src.config.get_config", return_value=offshore_cfg), patch.object(
+            manager, "get_realtime_quote", return_value=None
+        ), patch.object(
+            manager,
+            "_fetch_offshore_fundamental_bundle",
+            return_value=(real_bundle, None, 12, "fundamental_bundle_futu"),
+        ):
+            hk_fund_ctx = manager.get_fundamental_context("HK02899")
+
+        assert hk_fund_ctx["coverage"]["institution"] == "ok"
+        assert hk_fund_ctx["institution"]["data"]["company_profile"]["披露日期"] == "2026-08-25"
+
+        # Simulate cutoff frozen 1 second BEFORE fundamental_context['as_of'] was stamped.
+        fetch_ts = datetime.fromisoformat(hk_fund_ctx["as_of"])
+        hk_ctx = build_cross_asset_context(
+            market="hk",
+            trade_date=fetch_ts.date(),
+            snapshot=_shared_four_commodity_snapshot(copper_5d=3.10),
+            cutoff_at=fetch_ts - timedelta(seconds=1),
+        )
+        # Curated 02899 (upstream copper/gold miner) must be overridden by newer disclosed Futu profile
+        links = resolve_stock_commodity_links(hk_ctx, stock_code="HK02899", fundamental_context=hk_fund_ctx)
+        assert len(links) == 1
+        assert links[0].evidence_tier == "business_disclosure"
+        assert links[0].evidence_source == "futu.company_profile"
+        assert links[0].evidence_date == "2026-08-25"
+        assert links[0].role == "downstream_cable_fabricator"
+        assert links[0].directional_inference_allowed is True
+
+    def test_period_end_only_and_earnings_wrapped_profiles_cannot_infer_direction(self):
+        """OR-COR-606c2ea3: On 2026-10-05, a Q3 report_date='2026-09-30' without public disclosure date
+        and an undated/sourceless company_profile nested inside earnings.data must NOT be treated as
+        traceable business_disclosure or trigger directional inference.
+        """
+        oct5_ctx = build_cross_asset_context(
+            market="cn",
+            trade_date=date(2026, 10, 5),
+            snapshot=_shared_four_commodity_snapshot(copper_5d=3.50),
+            cutoff_at=datetime(2026, 10, 5, 7, 0, tzinfo=timezone.utc),
+        )
+
+        # Case 1: Only period-end report_date / 报告期 (no disclosure/filing/published date)
+        period_only_inputs = (
+            {
+                "business_profile": {
+                    "main_business": "自产铜矿采选与铜精矿销售",
+                    "source": "cninfo_2026_q3",
+                    "report_date": "2026-09-30",
+                }
+            },
+            {
+                "institution": {
+                    "status": "ok",
+                    "source_chain": [{"provider": "cninfo.company_profile", "result": "ok"}],
+                    "data": {
+                        "company_profile": {
+                            "主营业务": "自产铜矿采选与铜精矿销售",
+                            "报告期": "2026-09-30",
+                        }
+                    },
+                }
+            },
+        )
+        for fund in period_only_inputs:
+            curated = resolve_stock_commodity_links(oct5_ctx, stock_code="603606", fundamental_context=fund)
+            assert curated[0].evidence_tier == "curated_mapping"
+            assert curated[0].role == "downstream_cable_fabricator"
+
+            uncurated = resolve_stock_commodity_links(oct5_ctx, stock_code="609701", fundamental_context=fund)
+            assert len(uncurated) == 1
+            assert uncurated[0].role == "industry_only"
+            assert uncurated[0].directional_inference_allowed is False
+            assert "unverified_disclosure_provenance" in uncurated[0].limitations
+
+        # Case 2: Undated, sourceless company_profile wrapped inside earnings block with report_date & source
+        earnings_wrapped = {
+            "earnings": {
+                "source": "akshare_fin",
+                "provider": "akshare_earnings",
+                "source_chain": [{"provider": "cninfo.annual_report", "result": "ok"}],
+                "data": {
+                    "report_date": "2026-09-30",
+                    "disclosure_date": "2026-10-01",
+                    "company_profile": {"main_business": "自产铜矿采选与铜精矿销售"},
+                },
+            }
+        }
+        curated_earn = resolve_stock_commodity_links(oct5_ctx, stock_code="603606", fundamental_context=earnings_wrapped)
+        assert curated_earn[0].evidence_tier == "curated_mapping"
+        assert curated_earn[0].role == "downstream_cable_fabricator"
+
+        uncurated_earn = resolve_stock_commodity_links(
+            oct5_ctx, stock_code="609702", fundamental_context=earnings_wrapped
+        )
+        assert len(uncurated_earn) == 1
+        assert uncurated_earn[0].role == "industry_only"
+        assert uncurated_earn[0].directional_inference_allowed is False
+        assert uncurated_earn[0].evidence_date is None
+
+    def test_curated_mapping_intraday_point_in_time_gate_on_filing_day(self):
+        """OR-COR-e0508dc5: FCX FY2025 10-K was accepted by SEC on 2026-02-13 14:44:37 EST;
+        intraday requests earlier on 2026-02-13 (e.g. 10:00 EST) must NOT use that 10-K,
+        while requests at/after 14:44:37 EST may use it. Date-only profiles stay hidden on
+        their publication calendar day.
+        """
+        from zoneinfo import ZoneInfo
+
+        ny = ZoneInfo("America/New_York")
+        fcx_morning = build_cross_asset_context(
+            market="us",
+            trade_date=date(2026, 2, 13),
+            snapshot=_shared_four_commodity_snapshot(copper_5d=2.80, gold_5d=1.60),
+            cutoff_at=datetime(2026, 2, 13, 10, 0, 0, tzinfo=ny),
+        )
+        fcx_1s_before = build_cross_asset_context(
+            market="us",
+            trade_date=date(2026, 2, 13),
+            snapshot=_shared_four_commodity_snapshot(copper_5d=2.80, gold_5d=1.60),
+            cutoff_at=datetime(2026, 2, 13, 14, 44, 36, tzinfo=ny),
+        )
+        fcx_after_filing = build_cross_asset_context(
+            market="us",
+            trade_date=date(2026, 2, 13),
+            snapshot=_shared_four_commodity_snapshot(copper_5d=2.80, gold_5d=1.60),
+            cutoff_at=datetime(2026, 2, 13, 14, 44, 37, tzinfo=ny),
+        )
+        assert resolve_stock_commodity_links(fcx_morning, stock_code="FCX") == []
+        assert resolve_stock_commodity_links(fcx_1s_before, stock_code="FCX") == []
+        fcx_visible = resolve_stock_commodity_links(fcx_after_filing, stock_code="FCX")
+        assert len(fcx_visible) == 2
+        assert {l.asset for l in fcx_visible} == {"COPPER", "GOLD"}
+
+        # Date-only published_date='2026-02-28' (SCCO) stays hidden intraday on 2026-02-28, visible on 2026-03-01
+        scco_same_day = build_cross_asset_context(
+            market="us",
+            trade_date=date(2026, 2, 28),
+            snapshot=_shared_four_commodity_snapshot(copper_5d=2.80),
+            cutoff_at=datetime(2026, 2, 28, 10, 0, 0, tzinfo=ny),
+        )
+        scco_next_day = build_cross_asset_context(
+            market="us",
+            trade_date=date(2026, 3, 1),
+            snapshot=_shared_four_commodity_snapshot(copper_5d=2.80),
+            cutoff_at=datetime(2026, 3, 1, 10, 0, 0, tzinfo=ny),
+        )
+        assert resolve_stock_commodity_links(scco_same_day, stock_code="SCCO") == []
+        assert len(resolve_stock_commodity_links(scco_next_day, stock_code="SCCO")) == 1
+
+    def test_cross_comma_disposal_and_historical_clauses_revoke_prior_roles(self):
+        """OR-COR-af621c54: Cross-comma disposal/divestment clauses ('历史主营为铜矿采选，相关业务已出售，现主营工业陶瓷')
+        must revoke previously matched roles while preserving unrelated active roles.
+        """
+        shared_ctx = _build_shared_context(copper_5d=3.60)
+        revoked_texts = (
+            "历史主营为铜矿采选，相关业务已出售，现主营工业陶瓷",
+            "主营为铜矿采选，相关业务已出售，现主营工业陶瓷",
+            "公司主营铜矿采选，已于2025年出售，现主营工业陶瓷",
+            "Copper mining operations, which were divested in 2025, now focused on industrial ceramics",
+            "主营铜矿采选，铜矿业务已剥离，现主营工业陶瓷",
+        )
+        for text in revoked_texts:
+            fund = {
+                "business_profile": {
+                    "main_business": text,
+                    "source": "cninfo_2026_interim",
+                    "disclosure_date": "2026-08-25",
+                }
+            }
+            assert resolve_stock_commodity_links(shared_ctx, stock_code="609801", fundamental_context=fund) == [], text
+
+        # Disposed old mining role + new current cable role -> resolves ONLY to downstream_cable_fabricator
+        pivoted = resolve_stock_commodity_links(
+            shared_ctx,
+            stock_code="609802",
+            fundamental_context={
+                "business_profile": {
+                    "main_business": "主营铜矿采选，相关业务已出售，现主营电力电缆制造",
+                    "source": "cninfo_2026_interim",
+                    "disclosure_date": "2026-08-25",
+                }
+            },
+        )
+        assert len(pivoted) == 1
+        assert pivoted[0].role == "downstream_cable_fabricator"
+        assert pivoted[0].directional_inference_allowed is True
+
+        # Disposing an unrelated commodity or non-commodity segment must NOT revoke active copper mining
+        for preserved_text, expected_role in (
+            ("主营铜矿采选，已剥离金矿业务", "upstream_miner"),
+            ("主营铜矿采选，已出售房地产业务", "upstream_miner"),
+            ("主营铜矿采选并出售铜精矿", "upstream_miner"),
+            ("Mined copper sold globally from self-owned mines", "upstream_miner"),
+            ("主营电力电缆制造，不从事铜矿开采", "downstream_cable_fabricator"),
+        ):
+            kept = resolve_stock_commodity_links(
+                shared_ctx,
+                stock_code="609803",
+                fundamental_context={
+                    "business_profile": {
+                        "main_business": preserved_text,
+                        "source": "cninfo_2026_interim",
+                        "disclosure_date": "2026-08-25",
+                    }
+                },
+            )
+            assert len(kept) == 1 and kept[0].role == expected_role, preserved_text
