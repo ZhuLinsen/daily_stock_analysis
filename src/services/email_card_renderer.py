@@ -252,6 +252,8 @@ def _prepare_market_review(mv: Any) -> Dict[str, Any]:
 
 def _prepare_stock(s: Any) -> Dict[str, Any]:
     sniper_levels = list(getattr(s, "sniper_levels", ()) or ())
+    # Stack verbose levels at render time even when the mail client drops media queries.
+    stack_levels = any(len(lv.price) > 16 or len(lv.note) > 24 for lv in sniper_levels)
     snapshot_items = list(getattr(s, "snapshot_items", ()) or ())
     technicals = list(getattr(s, "technicals", ()) or ())
     patterns = next((m for m in technicals if getattr(m, "pattern_rows", ())), None)
@@ -277,7 +279,7 @@ def _prepare_stock(s: Any) -> Dict[str, Any]:
         "has_urgent_risk": bool(getattr(s, "has_urgent_risk", False)),
         "position_no": getattr(s, "position_no", ""),
         "position_has": getattr(s, "position_has", ""),
-        "sniper_pairs": _pair_items(sniper_levels),
+        "sniper_rows": [(lv,) for lv in sniper_levels] if stack_levels else _pair_items(sniper_levels),
         "position_size": getattr(s, "position_size", ""),
         "entry_plan": getattr(s, "entry_plan", ""),
         "risk_control": getattr(s, "risk_control", ""),

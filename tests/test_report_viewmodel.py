@@ -87,6 +87,21 @@ class TestStockViewModel(unittest.TestCase):
         self.assertEqual(split_level_note("23.30元（回踩MA5获得有效支撑）"), ("23.30元", "回踩MA5获得有效支撑"))
         self.assertEqual(split_level_note("21.50"), ("21.50", ""))
 
+    def test_split_level_note_preserves_conditions_after_parentheses(self) -> None:
+        for price, note in (
+            ("18.20-18.60", "（均线附近），等待缩量（量比<0.8）并企稳"),
+            ("19.50以上", "(reclaim MA10) and hold"),
+            ("第一目标20.10", "（前高）；第二目标21.20（压力区）"),
+        ):
+            self.assertEqual(split_level_note(price + note), (price, note))
+        self.assertEqual(split_level_note("18.50（支撑（MA20）附近）"), ("18.50", "支撑（MA20）附近"))
+        for raw in (
+            "18.50（未闭合", "等待（确认）后再看", "（暂无）",
+            "MA20（动态支撑）跌破后以18.50元止损", "跌破 EMA120（确认）后看15元",
+            "20日均线（动态支撑）跌破后以18.50元止损",
+        ):
+            self.assertEqual(split_level_note(raw), (raw, ""))
+
     def test_core_fields_are_display_ready(self) -> None:
         vm = build_stock_viewmodel(_result())
         self.assertEqual(vm.code, "600487")
