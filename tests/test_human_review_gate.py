@@ -46,12 +46,15 @@ def run(pulls, event=None, *, before=None, schedule=False, history=(), fresh=Non
       rest:{issues, pulls:{
         list() {},
         get:async p => ({data:fresh || pulls.find(pr => pr.number === p.pull_number)}),
-        update:async p => changes.push([p.state,p.pull_number]),
+        update:async p => {
+          changes.push([p.state, p.pull_number]);
+          pulls.find(pr => pr.number === p.pull_number).state = p.state;
+        },
       }, repos:{createCommitStatus: async s => writes.push(s)}},
       paginate: async (fn, opts) => {
         if (fn === issues.listEvents) return history;
         if (opts.state !== 'open' || opts.base !== 'main') throw Error('Wrong pull request scope');
-        return (planning && initial) || pulls;
+        return ((planning && initial) || pulls).filter(pr => pr.state === "open");
       }
     };
     const plan = async () => {
@@ -173,3 +176,47 @@ def test_seven_day_grace_and_final_live_check():
     for changed in ({"body": CHECKED}, {"head": {"sha": "moved"}}, {"base": {"ref": "dev"}},
                     {"labels": []}, {"state": "closed"}, {"updated_at": "new"}):
         assert sweep(fresh={**waiting, **changed}) == []
+
+
+def test_inline_ticks_are_not_open_fences():
+    bodies = [
+        "```git diff``` was checked\n" + CHECKED,
+        "   ```` ``` ````\n" + CHECKED,
+        "````code````\n" + CHECKED,
+        "```python\n" + CHECKED,
+        "~~~lang`example\n" + CHECKED,
+        "````md\n```\n" + CHECKED,
+    ]
+    assert [state for _, _, state in run([pr(str(i), text) for i, text in enumerate(bodies)])] == [
+        "success", "success", "success", "failure", "failure", "failure",
+    ]
+
+
+def test_sweep_rechecks_surviving_pr_status_on_shared_commit():
+    stamp = {"event": "labeled", "label": {"name": "needs-human-review"},
+             "actor": {"login": "github-actions[bot]"}, "created_at": "2026-12-18T00:00:00Z"}
+    waiting = pr("head", BOX, labeled=True)
+    ready = pr("head", CHECKED, number=43, labeled=True)
+    failed = ("head", "human-review", "failure")
+    success = ("head", "human-review", "success")
+    assert run([waiting, ready], schedule=True, history=[stamp]) == [failed, success]
+    pending = pr("head", BOX, number=44)
+    assert run([waiting, ready, pending], schedule=True, history=[stamp])[-1] == failed
+    assert run([waiting], schedule=True, history=[stamp]) == [failed]
+
+
+def test_only_owner_authored_pr_is_exempt():
+    label = "needs-human-review"
+    stamp = {"event": "labeled", "label": {"name": label},
+             "actor": {"login": "github-actions[bot]"}, "created_at": "2026-12-01T00:00:00Z"}
+    owner = dict(pr("head", None, labeled=True), user={"id": 42829555, "login": "ZhuLinsen"})
+    other = dict(pr("head", BOX, number=43), user={"id": 1, "login": "ZhuLinsen"},
+                 author_association="OWNER")
+    assert run([owner], schedule=True, history=[stamp], operations=True) == [["remove", 42, label]]
+    assert run([owner], schedule=True) == [("head", "human-review", "success")]
+    assert run([dict(owner, body=BOX, labels=[], draft=True)], operations=True) == []
+    assert run([owner, other], owner)[-1] == ("head", "human-review", "failure")
+    assert run([other], owner, operations=True) == [["add", 43, label]]
+    assert run([other], schedule=True)[-1] == ("head", "human-review", "failure")
+    assert run([owner, dict(other, labels=owner["labels"])],
+               schedule=True, history=[stamp])[-1] == ("head", "human-review", "success")

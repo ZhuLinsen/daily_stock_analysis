@@ -79,7 +79,8 @@ jobs:
                   continue;
                 }
                 const start = line.match(/^ {0,3}(\x60{3,}|~{3,})/);
-                if (start) {
+                // A backtick fence cannot have a backtick in its info string.
+                if (start && (start[1][0] === '~' || !line.slice(start[0].length).includes('\x60'))) {
                   fence = start[1];
                   continue;
                 }
@@ -114,14 +115,23 @@ jobs:
             }
             // Target events run on the base SHA. Explicitly publish to the PR
             // head and read current declarations even when rerunning old events.
-            const pulls = await github.paginate(github.rest.pulls.list, {
-              ...repo, state: 'open', base: 'main', per_page: 100,
-            });
-            const sameHead = pulls.filter(pr => pr.head.sha === sha);
-            if (!sameHead.length) return;
-            const ok = sameHead.every(pr => confirmed(pr.body));
-            await publish(sha, ok ? 'success' : 'failure',
-              ok ? 'Human review declared' : '请勾选真人核验，缺失满 7 天将关闭 / Check Human review within 7 days');
+            // ZhuLinsen's immutable GitHub user ID. Never exempt an editor,
+            // a workflow actor, a commit author, or other repository members.
+            const eligible = pr => pr.user?.id === 42829555 || confirmed(pr.body);
+            const openForHead = async () => {
+              const pulls = await github.paginate(github.rest.pulls.list, {
+                ...repo, state: 'open', base: 'main', per_page: 100,
+              });
+              return pulls.filter(pr => pr.head.sha === sha);
+            };
+            const publishFor = async pulls => {
+              if (!pulls.length) return;
+              const ok = pulls.every(eligible);
+              await publish(sha, ok ? 'success' : 'failure',
+                ok ? 'Human review requirement satisfied' : '请勾选真人核验，缺失满 7 天将关闭 / Check Human review within 7 days');
+            };
+            const sameHead = await openForHead();
+            await publishFor(sameHead);
 
             // A separate clock per PR, even when the commit status is shared.
             // Only a scheduled run can close PRs. Never age from creation or updated_at.
@@ -129,37 +139,45 @@ jobs:
             const grace = 7 * 24 * 60 * 60 * 1000;
             const issues = github.rest.issues;
             const hasLabel = pr => pr.labels.some(item => item.name === label);
-            for (const pr of sameHead) {
-              const params = { ...repo, issue_number: pr.number };
-              if (confirmed(pr.body)) {
-                if (hasLabel(pr)) await issues.removeLabel({ ...params, name: label });
-                continue;
-              }
-              if (!hasLabel(pr)) {
-                await issues.addLabels({ ...params, labels: [label] });
-                continue;
-              }
-              if (context.eventName !== 'schedule') continue;
-              const history = await github.paginate(issues.listEvents, { ...params, per_page: 100 });
-              let since = 0;
-              for (const item of history) {
-                if (item.event === 'reopened' || item.event === 'base_ref_changed') since = 0;
-                if (item.label?.name !== label) continue;
-                if (item.event === 'unlabeled') since = 0;
-                if (item.event === 'labeled') {
-                  since = item.actor?.login === 'github-actions[bot]' ? Date.parse(item.created_at) : 0;
+            let refresh = false;
+            try {
+              for (const pr of sameHead) {
+                const params = { ...repo, issue_number: pr.number };
+                if (eligible(pr)) {
+                  if (hasLabel(pr)) await issues.removeLabel({ ...params, name: label });
+                  continue;
                 }
+                if (!hasLabel(pr)) {
+                  await issues.addLabels({ ...params, labels: [label] });
+                  continue;
+                }
+                if (context.eventName !== 'schedule') continue;
+                const history = await github.paginate(issues.listEvents, { ...params, per_page: 100 });
+                let since = 0;
+                for (const item of history) {
+                  if (item.event === 'reopened' || item.event === 'base_ref_changed') since = 0;
+                  if (item.label?.name !== label) continue;
+                  if (item.event === 'unlabeled') since = 0;
+                  if (item.event === 'labeled') {
+                    since = item.actor?.login === 'github-actions[bot]' ? Date.parse(item.created_at) : 0;
+                  }
+                }
+                if (!since) {
+                  // A manually added label or a reopen cannot inherit an old deadline.
+                  await issues.removeLabel({ ...params, name: label });
+                  await issues.addLabels({ ...params, labels: [label] });
+                  continue;
+                }
+                if (Date.now() - since < grace) continue;
+                const key = { ...repo, pull_number: pr.number };
+                refresh = true;
+                const { data: current } = await github.rest.pulls.get(key);
+                if (current.state !== 'open' || current.base.ref !== 'main' || current.head.sha !== sha ||
+                    current.updated_at !== pr.updated_at || !hasLabel(current) || eligible(current)) continue;
+                await github.rest.pulls.update({ ...key, state: 'closed' });
               }
-              if (!since) {
-                // A manually added label or a reopen cannot inherit an old deadline.
-                await issues.removeLabel({ ...params, name: label });
-                await issues.addLabels({ ...params, labels: [label] });
-                continue;
-              }
-              if (Date.now() - since < grace) continue;
-              const key = { ...repo, pull_number: pr.number };
-              const { data: current } = await github.rest.pulls.get(key);
-              if (current.state !== 'open' || current.base.ref !== 'main' || current.head.sha !== sha ||
-                  current.updated_at !== pr.updated_at || !hasLabel(current) || confirmed(current.body)) continue;
-              await github.rest.pulls.update({ ...key, state: 'closed' });
+            } finally {
+              // A token-driven close may not trigger a closed event. Also refresh
+              // if the final live check found a changed PR or a later label edit failed.
+              if (refresh) await publishFor(await openForHead());
             }
