@@ -85,6 +85,8 @@ This is the entry point for project documentation. The README covers the project
 | --- | --- |
 | [Chinese Documentation Index](INDEX.md) | Chinese documentation entry point |
 | [Traditional Chinese README](README_CHT.md) | Traditional Chinese project overview and quick start |
+| [日本語](README_JA.md) | Japanese guide to generating an English report for Toyota (`7203.T`) with GitHub Actions |
+| [한국어](README_KO.md) | Korean guide to generating a Korean report for Samsung Electronics (`005930.KS`) with GitHub Actions |
 
 ## China-Market Glossary
 
