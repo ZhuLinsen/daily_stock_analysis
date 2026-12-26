@@ -1119,7 +1119,7 @@ class StockTrendAnalyzer:
             risks.append(
                 f"❌ 乖离率过高({bias:.1f}%>{effective_threshold:.1f}%)，严禁追高！"
             )
-        elif bias > base_threshold and is_strong_trend:
+        elif bias >= base_threshold and is_strong_trend:
             score += 10
             reasons.append(
                 f"⚡ 强势趋势中乖离率偏高({bias:.1f}%)，可轻仓追踪"

@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import logging
 import multiprocessing
+import re
 import os
+import secrets
 import signal
 import subprocess
+import sys
 import threading
 import _thread
 import time
@@ -15,7 +18,8 @@ from datetime import datetime
 from functools import partial
 from queue import Empty
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from urllib.parse import quote, unquote, urlsplit
 
 from src.config import Config, get_config
 from src.scheduler import Scheduler, normalize_schedule_times
@@ -171,6 +175,456 @@ def _send_wecom_report_content(client: Any, chat_id: str, content: str) -> bool:
     return delivered == total_chunks
 
 
+SCHEDULED_WORKER_LOG_PREFIX = "stock_analysis_worker"
+
+
+def _worker_console() -> Any:
+    # PyInstaller --noconsole may set both streams to None.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None and stream.writable():
+                return stream
+        except (AttributeError, OSError, ValueError):
+            continue
+    return None
+
+
+_WORKER_QUERY_SECRET = re.compile(
+    r"([?&](?:token|api_?key|access_token|device_key|auth|key|secret|sign|signature|sig|pass|pwd)=)(?!\[REDACTED\])[^&#\s'\"\)\]]+",
+    re.IGNORECASE,
+)
+_WORKER_CODE_QUERY_PARAM = re.compile(
+    r"([?&]code=)(?!\[REDACTED\]|\*\*\*)([^&#\s'\"\)\]]+)",
+    re.IGNORECASE,
+)
+_WORKER_STOCK_CODE_ALLOWLIST_RE = re.compile(
+    r"^(?:"
+    r"\d{4,6}"
+    r"|[01]\.\d{6}"
+    r"|(?:sh|sz|bj|hk|us|csi|SH|SZ|BJ|HK|US|CSI)\.?\d{4,6}"
+    r"|\d{4,6}\.(?:SH|SZ|BJ|SS|HK|T|KS|KQ|TW|TWO|sh|sz|bj|ss|hk|t|ks|kq|tw|two)"
+    r"|[A-Z]{1,5}(?:\.[A-Z]{1,2})?"
+    r"|\^[A-Z0-9]{2,6}"
+    r")$"
+)
+_WORKER_URL_USERINFO_SECRET = re.compile(
+    r"((?:https?|socks[45][ah]?)://)([^/\s@]+)(@)",
+    re.IGNORECASE,
+)
+_WORKER_URL_ASSIGN_SECRET = re.compile(
+    r"(\burl=)((?:https?|socks[45][ah]?)://(?:(?!;(?:url=)?(?:https?|socks[45][ah]?)://)[^\s'\"\)\],])+)",
+    re.IGNORECASE,
+)
+_WORKER_WITH_URL_SECRET = re.compile(
+    r"(\bwith url:\s*)([^\s'\"\)\]]+)",
+    re.IGNORECASE,
+)
+_WORKER_SAFE_REDACTED_WITH_URL_RE = re.compile(
+    r"^(?:/\*\*\*|/?\[REDACTED\]"
+    r"|/bot\*\*\*/[A-Za-z][A-Za-z0-9_]*"
+    r"|/open-apis/bot/v\d+/hook/\*\*\*"
+    r"|(?:/api(?:/v\d+)?)?/webhooks/\*\*\*/\*\*\*"
+    r"|/services/\*\*\*/\*\*\*/\*\*\*"
+    r"|(?:/send)?/\*\*\*\.send)$"
+)
+_WORKER_TELEGRAM_BOT_PATH_SECRET = re.compile(
+    r"(/bot)(?!\[REDACTED\])([^/\s?#'\"\)\]]+)(?=/[A-Za-z][A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
+_WORKER_FEISHU_WEBHOOK_SECRET = re.compile(
+    r"(/open-apis/bot/v\d+/hook/)(?!\[REDACTED\])([^/\s?#'\"\)\]]+)",
+    re.IGNORECASE,
+)
+_WORKER_DISCORD_WEBHOOK_SECRET = re.compile(
+    r"((?:/api(?:/v\d+)?)?/webhooks/)(?!\[REDACTED\])([^/\s?#'\"\)\]]+)/([^/\s?#'\"\)\]]+)",
+    re.IGNORECASE,
+)
+_WORKER_SLACK_WEBHOOK_SECRET = re.compile(
+    r"(/services/)(T[A-Za-z0-9]+)/(B[A-Za-z0-9]+)/([^/\s?#'\"\)\]]+)",
+)
+_WORKER_SLACK_HOST_WEBHOOK_SECRET = re.compile(
+    r"(hooks\.slack(?:-gov)?\.com[^\n]{0,120}?/services/)(?!\[REDACTED\])([^/\s?#'\"\)\]]+)/([^/\s?#'\"\)\]]+)/([^/\s?#'\"\)\]]+)",
+    re.IGNORECASE,
+)
+_WORKER_SERVERCHAN_PATH_SECRET = re.compile(
+    r"(/(?:send/)?)(sc(?:x-[^/\s?#'\"\)\]]+|tp[^/\s?#'\"\)\]]+|t[^/\s?#'\"\)\]]+))(\.send)",
+    re.IGNORECASE,
+)
+_WORKER_BARK_URL_SECRET = re.compile(
+    r"(https?://(?:[^/\s@]+@)?api\.day\.app(?::\d+)?/)(?!\[REDACTED\])([^/\s?#'\"\)\]]+)",
+    re.IGNORECASE,
+)
+_WORKER_BARK_POOL_SECRET = re.compile(
+    r"(api\.day\.app[^\n]{0,120}?url:\s*/)(?!\[REDACTED\])([^/\s?#'\"\)\]]+)",
+    re.IGNORECASE,
+)
+# Redirect targets can contain unknown credentials even on private gateways.
+_WORKER_HTTP_REQUEST_TARGET = re.compile(
+    r'("(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|CONNECT|TRACE)\s+)\S+(?=\s+HTTP/[\d.]+")',
+    re.IGNORECASE,
+)
+_WORKER_BARK_DEBUG_HTTP_SECRET = re.compile(
+    r'(api\.day\.app[^\n]{0,120}?"(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+/)(?!\[REDACTED\])([^/\s?#\'"\)\]]+)',
+    re.IGNORECASE,
+)
+_WORKER_CRUMB_SECRET = re.compile(
+    r"(\bcrumb\b['\"]?\s*[:=]\s*['\"]?)(?!\*\*\*|\[REDACTED\])([^\s,'\"&)\]}]+)",
+    re.IGNORECASE,
+)
+_WORKER_AUTH_HEADER_SECRET = re.compile(
+    r"((?:authorization|x-gotify-key|x-api-key|x-auth-token)['\"]?\s*[:=]\s*['\"]?(?:(?:bearer|bot|basic)\s+)?|\bBearer\s+)(?!\[REDACTED\])([^\s,'\"}\]\)]+)",
+    re.IGNORECASE,
+)
+_WORKER_SCALAR_SECRET_ATTRS = (
+    "telegram_bot_token",
+    "telegram_webhook_secret",
+    "feishu_app_secret",
+    "feishu_webhook_secret",
+    "feishu_folder_token",
+    "feishu_verification_token",
+    "feishu_encrypt_key",
+    "dingtalk_secret",
+    "dingtalk_app_secret",
+    "discord_bot_token",
+    "slack_bot_token",
+    "gotify_token",
+    "ntfy_token",
+    "pushplus_token",
+    "pushover_user_key",
+    "pushover_api_token",
+    "serverchan3_sendkey",
+    "astrbot_token",
+    "custom_webhook_bearer_token",
+    "email_password",
+    "wecom_token",
+    "wecom_encoding_aes_key",
+    "wecom_aibot_secret",
+    "tushare_token",
+    "finnhub_api_key",
+    "gemini_api_key",
+    "anthropic_api_key",
+    "openai_api_key",
+)
+_WORKER_LIST_SECRET_ATTRS = (
+    "gemini_api_keys",
+    "anthropic_api_keys",
+    "openai_api_keys",
+    "deepseek_api_keys",
+    "bocha_api_keys",
+    "minimax_api_keys",
+    "tavily_api_keys",
+    "brave_api_keys",
+    "serpapi_keys",
+)
+_WORKER_URL_SECRET_ATTRS = (
+    "wechat_webhook_url",
+    "feishu_webhook_url",
+    "dingtalk_webhook_url",
+    "discord_webhook_url",
+    "slack_webhook_url",
+    "ntfy_url",
+    "gotify_url",
+    "astrbot_url",
+)
+_WORKER_WEBHOOK_PATH_URL_ATTRS = frozenset({
+    "feishu_webhook_url",
+    "dingtalk_webhook_url",
+    "discord_webhook_url",
+    "slack_webhook_url",
+})
+
+
+def _extract_worker_secret_literals(config: Any) -> Tuple[str, ...]:
+    """Collect configured non-empty credential literals from ``config`` for worker log redaction."""
+    if config is None:
+        return ()
+    from src.notification_sender.custom_webhook_sender import (
+        _BARK_NON_KEY_SEGMENTS,
+        _GENERIC_PATH_SEGMENTS,
+        CustomWebhookSender,
+    )
+
+    literals: Set[str] = set()
+
+    def _add_secret(value: Any, *, min_len: int = 3) -> None:
+        if not isinstance(value, str):
+            return
+        cleaned = value.strip()
+        if len(cleaned) < min_len:
+            return
+        for variant in CustomWebhookSender._expand_secret_variants(cleaned):
+            if len(variant) >= min_len:
+                literals.add(variant)
+        try:
+            encoded = quote(cleaned, safe="")
+        except (ValueError, UnicodeEncodeError):
+            encoded = ""
+        if encoded and encoded != cleaned and len(encoded) >= min_len:
+            literals.add(encoded)
+
+    for attr in _WORKER_SCALAR_SECRET_ATTRS:
+        _add_secret(getattr(config, attr, None))
+    for attr in _WORKER_LIST_SECRET_ATTRS:
+        values = getattr(config, attr, None)
+        if isinstance(values, (list, tuple, set)):
+            for item in values:
+                _add_secret(item)
+
+    url_entries: List[Tuple[str, bool]] = []
+    for attr in _WORKER_URL_SECRET_ATTRS:
+        raw_url = getattr(config, attr, None)
+        if isinstance(raw_url, str) and raw_url.strip():
+            url_entries.append((raw_url.strip(), attr in _WORKER_WEBHOOK_PATH_URL_ATTRS))
+    custom_urls = getattr(config, "custom_webhook_urls", None)
+    if isinstance(custom_urls, (list, tuple, set)):
+        for item in custom_urls:
+            if isinstance(item, str) and item.strip():
+                url_entries.append((item.strip(), True))
+
+    import requests
+
+    for raw_url, extract_path_tokens in url_entries:
+        url_variants = [raw_url]
+        try:
+            prepared = requests.models.PreparedRequest()
+            prepared.prepare_url(raw_url, None)
+            if prepared.url and prepared.url not in url_variants:
+                url_variants.append(prepared.url)
+        except Exception:
+            pass
+
+        for variant_url in url_variants:
+            try:
+                parsed = urlsplit(variant_url)
+            except (ValueError, UnicodeEncodeError):
+                continue
+            if parsed.password:
+                _add_secret(parsed.password, min_len=2)
+                _add_secret(unquote(parsed.password), min_len=2)
+            if parsed.query:
+                for val in CustomWebhookSender._collect_query_secret_values(parsed.query):
+                    _add_secret(val, min_len=2)
+            is_bark_host = (parsed.hostname or "").lower() == "api.day.app"
+            seen_non_empty = False
+            for raw_segment in parsed.path.split("/"):
+                if not raw_segment:
+                    continue
+                is_first = not seen_non_empty
+                seen_non_empty = True
+                seg_parts = raw_segment.split(";")
+                base_seg = seg_parts[0]
+                for param_part in seg_parts[1:]:
+                    if "=" in param_part:
+                        for val in CustomWebhookSender._collect_query_secret_values(param_part):
+                            _add_secret(val, min_len=2)
+                    elif len(param_part) >= 3:
+                        _add_secret(param_part, min_len=3)
+                        _add_secret(unquote(param_part), min_len=3)
+                if is_bark_host and is_first and base_seg.lower() not in _BARK_NON_KEY_SEGMENTS:
+                    _add_secret(base_seg, min_len=2)
+                    _add_secret(unquote(base_seg), min_len=2)
+                elif extract_path_tokens and len(base_seg) >= 3 and base_seg.lower() not in _GENERIC_PATH_SEGMENTS:
+                    _add_secret(base_seg, min_len=3)
+                    _add_secret(unquote(base_seg), min_len=3)
+
+    ntfy_url = getattr(config, "ntfy_url", None)
+    if isinstance(ntfy_url, str) and ntfy_url.strip():
+        try:
+            ntfy_segments = [seg for seg in urlsplit(ntfy_url.strip()).path.split("/") if seg]
+        except (ValueError, UnicodeEncodeError):
+            ntfy_segments = []
+        if ntfy_segments:
+            _add_secret(ntfy_segments[-1], min_len=3)
+            _add_secret(unquote(ntfy_segments[-1]), min_len=3)
+
+    return tuple(sorted(literals, key=len, reverse=True))
+
+
+def _redact_worker_code_query_param(match: re.Match) -> str:
+    """Redact all ``?code=...`` values unless they match the strict stock/index symbol allowlist."""
+    raw_value = match.group(2).strip()
+    if _WORKER_STOCK_CODE_ALLOWLIST_RE.match(raw_value):
+        return match.group(0)
+    if raw_value.upper().startswith("%5E") and _WORKER_STOCK_CODE_ALLOWLIST_RE.match(unquote(raw_value)):
+        return match.group(0)
+    return f"{match.group(1)}***"
+
+
+def _redact_worker_url_assign(match: re.Match) -> str:
+    """Mask urllib3 ``url=http(s)://...`` diagnostic URLs down to scheme and host."""
+    raw_match = match.group(2)
+    raw_url = raw_match.rstrip(";")
+    trailing = raw_match[len(raw_url):]
+    try:
+        parsed = urlsplit(raw_url)
+    except (ValueError, UnicodeEncodeError):
+        return f"{match.group(1)}[REDACTED_URL]{trailing}"
+    if not parsed.scheme or not parsed.netloc:
+        return f"{match.group(1)}[REDACTED_URL]{trailing}"
+    host = parsed.netloc.rsplit("@", 1)[-1]
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return f"{match.group(1)}{parsed.scheme}://{host}/[REDACTED]{trailing}"
+    return f"{match.group(1)}{parsed.scheme}://{host}{parsed.path}{trailing}"
+
+
+def _redact_worker_with_url(match: re.Match) -> str:
+    """Mask raw urllib3 ``with url: <target>`` paths/queries unless already channel-redacted."""
+    target = match.group(2)
+    if _WORKER_SAFE_REDACTED_WITH_URL_RE.match(target):
+        return match.group(0)
+    return f"{match.group(1)}/***"
+
+
+def _sanitize_worker_text(
+    text: str,
+    secret_literals: Iterable[str] = (),
+) -> str:
+    from src.notification_sender.custom_webhook_sender import (
+        _replace_secret_token,
+        redact_quoted_credentials,
+        redact_unquoted_credentials,
+    )
+
+    redacted = _WORKER_HTTP_REQUEST_TARGET.sub(r"\1/***", text)
+    for secret in secret_literals:
+        if secret and secret in redacted:
+            redacted = _replace_secret_token(redacted, secret, "***")
+    redacted = _WORKER_URL_ASSIGN_SECRET.sub(_redact_worker_url_assign, redacted)
+    redacted = _WORKER_QUERY_SECRET.sub(r"\1***", redacted)
+    redacted = _WORKER_CODE_QUERY_PARAM.sub(_redact_worker_code_query_param, redacted)
+    redacted = _WORKER_URL_USERINFO_SECRET.sub(r"\1***\3", redacted)
+    redacted = _WORKER_TELEGRAM_BOT_PATH_SECRET.sub(r"\1***", redacted)
+    redacted = _WORKER_FEISHU_WEBHOOK_SECRET.sub(r"\1***", redacted)
+    redacted = _WORKER_DISCORD_WEBHOOK_SECRET.sub(r"\1***/***", redacted)
+    redacted = _WORKER_SLACK_WEBHOOK_SECRET.sub(r"\1***/***/***", redacted)
+    redacted = _WORKER_SLACK_HOST_WEBHOOK_SECRET.sub(r"\1***/***/***", redacted)
+    redacted = _WORKER_SERVERCHAN_PATH_SECRET.sub(r"\1***\3", redacted)
+    redacted = _WORKER_BARK_URL_SECRET.sub(r"\1***", redacted)
+    redacted = _WORKER_BARK_POOL_SECRET.sub(r"\1***", redacted)
+    redacted = _WORKER_BARK_DEBUG_HTTP_SECRET.sub(r"\1***", redacted)
+    redacted = _WORKER_WITH_URL_SECRET.sub(_redact_worker_with_url, redacted)
+    redacted = _WORKER_AUTH_HEADER_SECRET.sub(r"\1***", redacted)
+    redacted = _WORKER_CRUMB_SECRET.sub(r"\1***", redacted)
+    redacted = redact_quoted_credentials(redacted)
+    return redact_unquoted_credentials(redacted)
+
+
+class _WorkerFormatter(logging.Formatter):
+    """Filter formatted text, including exception tracebacks, without mutating shared records."""
+
+    def __init__(
+        self,
+        original: Optional[logging.Formatter],
+        *,
+        secret_literals: Tuple[str, ...] = (),
+    ):
+        super().__init__()
+        self.original = original or logging.Formatter()
+        self.secret_literals = secret_literals
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _sanitize_worker_text(self.original.format(record), self.secret_literals)
+
+
+def _ignore_console_handler_error(_record: logging.LogRecord) -> None:
+    """Suppress StreamHandler emit errors without dumping raw unformatted records to stderr."""
+    return None
+
+
+def _initialize_child_worker_logging(config: Any, log_id: str, result_queue: Any = None) -> bool:
+    """Isolate rotation per scheduler instance, reusing its files across runs."""
+    from src.logging_config import _configure_third_party_log_levels, setup_logging
+
+    secret_literals = _extract_worker_secret_literals(config)
+    reported = False
+    report_lock = threading.Lock()
+
+    def report_error(_record: logging.LogRecord) -> None:
+        # Both rotation and stream errors reach handleError. Do not log recursively
+        # or write the unformatted record (which may include credentials) to stderr.
+        nonlocal reported
+        if result_queue is None:
+            return
+        with report_lock:
+            if not reported:
+                try:
+                    result_queue.put_nowait({"event": "worker_log_unavailable"})
+                    reported = True
+                except (OSError, ValueError):
+                    pass  # Worker teardown may already have closed the queue.
+
+    def configure_handler(handler: logging.Handler) -> None:
+        handler.setFormatter(_WorkerFormatter(handler.formatter, secret_literals=secret_literals))
+        if isinstance(handler, logging.FileHandler):
+            handler.handleError = report_error
+        else:
+            handler.handleError = _ignore_console_handler_error
+
+    raw_log_dir = getattr(config, "log_dir", None)
+    log_dir = (
+        str(raw_log_dir)
+        if isinstance(raw_log_dir, (str, os.PathLike)) and str(raw_log_dir).strip()
+        else "./logs"
+    )
+    raw_level = str(getattr(config, "log_level", "") or "").strip().upper()
+    debug = bool(getattr(config, "debug", False)) or raw_level == "DEBUG"
+    console_level = logging.DEBUG if debug else {
+        "WARNING": logging.WARNING, "ERROR": logging.ERROR, "CRITICAL": logging.CRITICAL,
+    }.get(raw_level, logging.INFO)
+    root = logging.getLogger()
+    stream = _worker_console()
+    try:
+        setup_logging(
+            log_prefix=f"{SCHEDULED_WORKER_LOG_PREFIX}_{log_id}",
+            log_dir=log_dir,
+            console_level=console_level,
+            debug=debug,
+            configure_handler=configure_handler,
+        )
+    except OSError as exc:
+        # setup_logging may have installed some handlers before opening the
+        # debug log failed. A spawned worker owns its logging configuration.
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+            if isinstance(handler, logging.FileHandler):
+                handler.close()
+        _configure_third_party_log_levels()
+        root.setLevel(console_level)
+        if stream is None:
+            root.addHandler(logging.NullHandler())
+            return False
+        handler = logging.StreamHandler(stream)
+        handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"))
+        configure_handler(handler)
+        root.addHandler(handler)
+        logger.log(
+            max(logging.WARNING, console_level),
+            "File logging initialization failed in scheduler worker, degraded to %s: %s",
+            "stdout" if stream is sys.stdout else "stderr", exc,
+        )
+        return False
+
+    # The shared setup always adds a console handler, even in a windowed app.
+    for handler in list(root.handlers):
+        if isinstance(handler, logging.StreamHandler) and not isinstance(handler, logging.FileHandler):
+            if stream is None:
+                root.removeHandler(handler)
+            elif handler.stream is not stream:
+                handler.stream = stream
+    return True
+
+
+def _flush_logging_handlers() -> None:
+    """Flush all configured logging handlers before a spawned worker exits."""
+    for handler in list(logging.getLogger().handlers):
+        flush = getattr(handler, "flush", None)
+        if callable(flush):
+            try:
+                flush()
+            except Exception:  # noqa: BLE001 - best-effort exit flush
+                pass
+
+
 def _run_scheduled_analysis_process(
     result_queue: Any,
     stock_codes: Optional[List[str]],
@@ -190,13 +644,24 @@ def _run_scheduled_analysis_process(
     schedule_args_overrides = dict(schedule_args_overrides)
     scheduled_for = schedule_args_overrides.pop("_scheduled_for", None)
     service = RuntimeSchedulerService(schedule_args_overrides=schedule_args_overrides)
+    service._worker_log_id = schedule_args_overrides.get("_worker_log_id", service._worker_log_id)
+    service._worker_result_queue = result_queue
     success = service._run_analysis_locked(
         stock_codes,
         scheduled_for=datetime.fromisoformat(scheduled_for) if scheduled_for else None,
     )
     try:
+        _flush_logging_handlers()
         result_queue.put({
-            "success": success, "error": service._last_error,
+            "success": success,
+            "error": (
+                _sanitize_worker_text(
+                    service._last_error,
+                    getattr(service, "_worker_secret_literals", ()),
+                )
+                if service._last_error
+                else None
+            ),
             "skipped": service._last_skip_reason,
             # OR-COR-a35bdd10：子进程内被推迟的企微推送，交父进程代发。
             "pending_wecom_reports": _drain_pending_wecom_reports(),
@@ -408,8 +873,14 @@ class RuntimeSchedulerService:
         self._last_run_at: Optional[str] = None
         self._last_success_at: Optional[str] = None
         self._last_error: Optional[str] = None
+        self._last_warning: Optional[str] = None
         self._last_skipped_at: Optional[str] = None
         self._last_skip_reason: Optional[str] = None
+        # One instance may run many sequential workers. Distinct services,
+        # including containers with the same PID, must never rotate one file.
+        self._worker_log_id = secrets.token_hex(6)
+        self._worker_result_queue: Optional[Any] = None
+        self._worker_secret_literals: Tuple[str, ...] = ()
         self._analysis_process_target = _run_scheduled_analysis_process
         self._analysis_process: Optional[Any] = None
         self._analysis_process_lock = threading.Lock()
@@ -450,8 +921,24 @@ class RuntimeSchedulerService:
     ) -> bool:
         from src.services.scheduled_analysis_claim import ScheduledAnalysisSkipped
 
+        worker_started = time.monotonic()
+        is_spawn_child = (
+            is_runtime_scheduler_child_process()
+            and multiprocessing.current_process().name != "MainProcess"
+        )
         try:
             config = self._reload_config()
+            if is_spawn_child:
+                self._worker_secret_literals = _extract_worker_secret_literals(config)
+                if not _initialize_child_worker_logging(config, self._worker_log_id, self._worker_result_queue):
+                    if self._worker_result_queue is not None:
+                        # Send before analysis so a hung worker cannot hide the warning.
+                        self._worker_result_queue.put({"event": "worker_log_unavailable"})
+                logger.info(
+                    "Runtime scheduled analysis worker started (pid=%s, scheduled_for=%s)",
+                    os.getpid(),
+                    scheduled_for.isoformat() if scheduled_for is not None else "immediate",
+                )
             runner = self._task_runner
             if runner is None:
                 from main import run_scheduled_analysis
@@ -465,6 +952,12 @@ class RuntimeSchedulerService:
                 raise RuntimeError("runtime scheduled analysis reported failure")
             self._last_success_at = datetime.now().isoformat()
             self._last_error = None
+            if is_spawn_child:
+                logger.info(
+                    "Runtime scheduled analysis worker completed (pid=%s, elapsed=%.2fs)",
+                    os.getpid(),
+                    time.monotonic() - worker_started,
+                )
             return True
         except ScheduledAnalysisSkipped:
             self._last_skipped_at = datetime.now().isoformat()
@@ -624,6 +1117,7 @@ class RuntimeSchedulerService:
             context = multiprocessing.get_context("spawn")
             result_queue = context.Queue()
             overrides = dict(self._schedule_args_overrides)
+            overrides["_worker_log_id"] = self._worker_log_id
             if scheduled_for is not None:
                 overrides["_scheduled_for"] = scheduled_for.isoformat()
             process = context.Process(
@@ -639,6 +1133,7 @@ class RuntimeSchedulerService:
                 process.start()
                 self._analysis_process = process
                 self._last_run_at = run_started_at.isoformat()
+                self._last_warning = None
 
             result = None
             deadline = time.monotonic() + timeout
@@ -648,6 +1143,16 @@ class RuntimeSchedulerService:
                     break
                 try:
                     result = result_queue.get(timeout=min(0.2, remaining))
+                    if result and result.get("event") == "worker_log_unavailable":
+                        warning_message = (
+                            f"Scheduled worker {self._worker_log_id} could not open or write log files. "
+                            "Check LOG_DIR permissions and free disk space."
+                        )
+                        with self._analysis_process_lock:
+                            if generation == self._analysis_generation:
+                                self._last_warning = warning_message
+                        logger.warning("%s", warning_message)
+                        result = None
                 except Empty:
                     if not process.is_alive():
                         deadline = min(deadline, time.monotonic() + 2)
@@ -1115,6 +1620,7 @@ class RuntimeSchedulerService:
             # Unlocked read: may briefly show the baseline timeout string
             # until _apply_timeout_partial_outcome finishes. See that method.
             "last_error": self._last_error,
+            "last_warning": self._last_warning,
             "last_skipped_at": self._last_skipped_at,
             "last_skip_reason": self._last_skip_reason,
         }

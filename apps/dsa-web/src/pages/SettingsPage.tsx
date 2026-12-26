@@ -742,6 +742,12 @@ const SchedulerSettingsCard: React.FC<SchedulerSettingsCardProps> = ({
                   <dd data-testid="scheduler-last-error" className="mt-1 break-words text-danger">{status.lastError}</dd>
                 </div>
               ) : null}
+              {status?.lastWarning ? (
+                <div className="rounded-xl border border-warning/40 bg-warning/10 px-3 py-2">
+                  <dt className="text-warning">{t('settings.schedulerLastWarning')}</dt>
+                  <dd data-testid="scheduler-last-warning" className="mt-1 break-words text-warning">{status.lastWarning}</dd>
+                </div>
+              ) : null}
             </dl>
             <div className="flex flex-wrap items-center gap-2">
               <Button

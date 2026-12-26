@@ -15,6 +15,7 @@ YfinanceFetcher - 兜底数据源 (Priority 4)
 """
 
 import csv
+import inspect
 import logging
 import math
 from datetime import date, datetime, timedelta
@@ -253,17 +254,28 @@ class YfinanceFetcher(BaseFetcher):
 
         try:
             # 使用 yfinance 下载数据（yfinance 的 end 为左闭右开，不 +1 会丢失 end_date 当日 K 线）
-            df = yf.download(
-                tickers=yf_code,
-                start=start_date,
-                end=yf_end_date,
-                progress=False,  # 禁止进度条
-                auto_adjust=True,  # 自动调整价格（复权）
-                multi_level_index=True
-            )
+            # Keep timestamped all-NA OHLCV rows so normalization records explicit close gaps.
+            download_kwargs: Dict[str, Any] = {
+                "tickers": yf_code,
+                "start": start_date,
+                "end": yf_end_date,
+                "progress": False,  # 禁止进度条
+                "auto_adjust": True,  # 自动调整价格（复权）
+                "keepna": True,
+                "multi_level_index": True,
+            }
+            try:
+                params = inspect.signature(yf.download).parameters
+                if "keepna" not in params and not any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+                ):
+                    download_kwargs.pop("keepna", None)
+            except (TypeError, ValueError):
+                pass
+            df = yf.download(**download_kwargs)
 
             # 筛选出 yf_code 的列, 避免多只股票数据混淆
-            if isinstance(df.columns, pd.MultiIndex) and len(df.columns) > 1:
+            if df is not None and isinstance(df.columns, pd.MultiIndex) and len(df.columns) > 1:
                 ticker_level = df.columns.get_level_values(1)
                 mask = ticker_level == yf_code
                 if mask.any():
@@ -271,7 +283,7 @@ class YfinanceFetcher(BaseFetcher):
 
             df = self._clamp_to_end_date(df, end_date)
 
-            if df.empty:
+            if df is None or df.empty or df.dropna(how="all").empty:
                 raise DataFetchError(f"Yahoo Finance 未查询到 {stock_code} 的数据")
 
             return df

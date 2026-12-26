@@ -1213,7 +1213,119 @@ describe('BacktestPage', () => {
     expect(screen.getByLabelText('Chronological Simulated Equity Curve')).toBeInTheDocument();
     fireEvent.click(await screen.findByLabelText('Expand trade replay details'));
     expect(await screen.findByText('Trade Execution & Window Excursion Replay')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Open in Workspace' })).toHaveAttribute('href', '/?stock=600519');
+    expect(screen.getByRole('link', { name: 'Open in Workspace' })).toHaveAttribute('href', '/?stock=600519&recordId=101');
+  });
+
+  it('appends exact recordId to workspace link only when analysisHistoryId is a positive safe integer', async () => {
+    mockGetResults.mockResolvedValueOnce({
+      total: 5,
+      page: 1,
+      limit: 20,
+      items: [
+        {
+          ...baseResultItem,
+          analysisHistoryId: 42,
+          code: '0700.HK',
+          stockName: '腾讯控股',
+        },
+        {
+          ...baseResultItem,
+          analysisHistoryId: 0,
+          code: '600519',
+          stockName: '贵州茅台',
+        },
+        {
+          ...baseResultItem,
+          analysisHistoryId: -7,
+          code: 'AAPL',
+          stockName: 'Apple',
+        },
+        {
+          ...baseResultItem,
+          analysisHistoryId: 12.5,
+          code: 'TSLA',
+          stockName: 'Tesla',
+        },
+        {
+          ...baseResultItem,
+          analysisHistoryId: Number.MAX_SAFE_INTEGER + 1,
+          code: 'MSFT',
+          stockName: 'Microsoft',
+        },
+      ],
+    });
+
+    render(<BacktestPage />);
+
+    const expandButtons = await screen.findAllByLabelText('展开回测交易回放详情');
+    expect(expandButtons).toHaveLength(5);
+    for (const button of expandButtons) {
+      fireEvent.click(button);
+    }
+
+    const links = await screen.findAllByRole('link', { name: '查看分析工作台' });
+    expect(links.map((link) => link.getAttribute('href'))).toEqual([
+      '/?stock=0700.HK&recordId=42',
+      '/?stock=600519',
+      '/?stock=AAPL',
+      '/?stock=TSLA',
+      '/?stock=MSFT',
+    ]);
+  });
+
+  it('encodes analysisQueryId and analysisCreatedAt snapshot identity params when present (OR-COR-0af2eb71)', async () => {
+    mockGetResults.mockResolvedValueOnce({
+      total: 3,
+      page: 1,
+      limit: 20,
+      items: [
+        {
+          ...baseResultItem,
+          analysisHistoryId: 101,
+          analysisQueryId: 'q-moutai-101',
+          analysisCreatedAt: '2026-03-10T15:30:12.123456+08:00',
+          code: '600519',
+          stockName: '贵州茅台',
+        },
+        {
+          ...baseResultItem,
+          analysisHistoryId: 102,
+          analysisQueryId: null,
+          analysisCreatedAt: '2026-03-11T09:00:00+08:00',
+          code: 'AAPL',
+          stockName: 'Apple',
+        },
+        {
+          ...baseResultItem,
+          analysisHistoryId: 103,
+          analysisQueryId: null,
+          analysisCreatedAt: null,
+          code: 'MSFT',
+          stockName: 'Microsoft',
+        },
+      ],
+    });
+
+    render(<BacktestPage />);
+
+    const expandButtons = await screen.findAllByLabelText('展开回测交易回放详情');
+    fireEvent.click(expandButtons[0]);
+    fireEvent.click(expandButtons[1]);
+    fireEvent.click(expandButtons[2]);
+
+    const links = await screen.findAllByRole('link', { name: '查看分析工作台' });
+    expect(links[0]).toHaveAttribute(
+      'href',
+      '/?stock=600519&recordId=101&queryId=q-moutai-101&createdAt=2026-03-10T15%3A30%3A12.123456%2B08%3A00',
+    );
+    expect(links[1]).toHaveAttribute(
+      'href',
+      '/?stock=AAPL&recordId=102&queryId=&createdAt=2026-03-11T09%3A00%3A00%2B08%3A00',
+    );
+    expect(links[2]).toHaveAttribute(
+      'href',
+      '/?stock=MSFT&recordId=103&queryId=',
+    );
   });
 
   it('uses simulatedEntryPrice as MFE/MAE excursion basis and resets expanded rows on pagination', async () => {

@@ -4956,6 +4956,56 @@ class BatchTaskQueueContractTestCase(unittest.TestCase):
         # does not linger in the analyzing set (a residue would force 409 forever).
         self.assertNotIn("sh000016", queue._analyzing_stocks)
 
+    def test_skipped_empty_code_keeps_index_targets_aligned(self) -> None:
+        from src.services.stock_list_parser import parse_analysis_target
+
+        index_target = parse_analysis_target("sh000016")
+        stock_target = parse_analysis_target("600519")
+        self.assertEqual(index_target.asset_type, "index")
+        self.assertEqual(stock_target.asset_type, "stock")
+
+        queue = self._executor_stub_queue()
+        accepted, duplicates = queue.submit_tasks_batch(
+            ["", "sh000016", "600519"],
+            analysis_targets=[None, index_target, stock_target],
+            report_type="detailed",
+        )
+
+        self.assertEqual(duplicates, [])
+        self.assertEqual(len(accepted), 2)
+        by_code = {task.stock_code: task for task in accepted}
+        self.assertEqual(set(by_code), {"sh000016", "600519"})
+
+        index_task = by_code["sh000016"]
+        stock_task = by_code["600519"]
+        self.assertIs(index_task.analysis_target, index_target)
+        self.assertEqual(index_task.asset_type, "index")
+        self.assertEqual(index_task.dedupe_key, "sh000016")
+        self.assertIsNone(stock_task.analysis_target)
+        self.assertIsNone(stock_task.asset_type)
+        self.assertEqual(stock_task.dedupe_key, "600519")
+        self.assertTrue(queue.is_analyzing("600519"))
+
+    def test_multiple_leading_blank_codes_do_not_drop_trailing_index_target(self) -> None:
+        from src.services.stock_list_parser import parse_analysis_target
+
+        index_target = parse_analysis_target("sh000016")
+        queue = self._executor_stub_queue()
+        accepted, duplicates = queue.submit_tasks_batch(
+            ["", "   ", "sh000016", "000016"],
+            analysis_targets=[None, None, index_target, None],
+            report_type="detailed",
+        )
+        self.assertEqual(duplicates, [])
+        self.assertEqual(len(accepted), 2)
+        by_code = {task.stock_code: task for task in accepted}
+        self.assertIs(by_code["sh000016"].analysis_target, index_target)
+        self.assertEqual(by_code["sh000016"].asset_type, "index")
+        self.assertEqual(by_code["sh000016"].dedupe_key, "sh000016")
+        self.assertIsNone(by_code["000016"].analysis_target)
+        self.assertIsNone(by_code["000016"].asset_type)
+        self.assertEqual(by_code["000016"].dedupe_key, "000016")
+
 
 class ImageStockExtractorContractTestCase(unittest.TestCase):
     def test_dispatch_completion_patch_target_remains_available(self) -> None:

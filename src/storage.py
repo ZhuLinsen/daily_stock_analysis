@@ -120,6 +120,15 @@ class DatabaseInstanceMeta(Base):
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
 
 
+class StockDailyCloseGap(Base):
+    """Explicit missing-close dates, separate from bars consumed by ordinary quote readers."""
+
+    __tablename__ = "stock_daily_close_gap"
+
+    code = Column(String(10), primary_key=True)
+    date = Column(Date, primary_key=True)
+
+
 class StockDaily(Base):
     """
     股票日线数据模型
@@ -3773,12 +3782,13 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             else:
                 conditions.append(AnalysisHistory.created_at >= cutoff_date)
 
-            if code:
+            if code is not None:
                 if isinstance(code, (list, tuple, set)):
-                    codes = [c for c in code if c]
-                    if codes:
-                        conditions.append(AnalysisHistory.code.in_(codes))
-                else:
+                    codes = list(dict.fromkeys(str(c) for c in code if c))
+                    if not codes:
+                        return []
+                    conditions.append(AnalysisHistory.code.in_(codes))
+                elif code:
                     conditions.append(AnalysisHistory.code == code)
 
             # exclude_query_id only applies when not doing exact lookup (query_id is None)
@@ -3793,7 +3803,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             results = session.execute(
                 select(AnalysisHistory)
                 .where(and_(*conditions))
-                .order_by(desc(AnalysisHistory.created_at))
+                .order_by(desc(AnalysisHistory.created_at), desc(AnalysisHistory.id))
                 .limit(limit)
             ).scalars().all()
 
@@ -3855,12 +3865,13 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         with self.get_session() as session:
             conditions = []
             
-            if code:
-                if isinstance(code, list):
-                    codes = [c for c in code if c]
-                    if codes:
-                        conditions.append(AnalysisHistory.code.in_(codes))
-                else:
+            if code is not None:
+                if isinstance(code, (list, tuple, set)):
+                    codes = list(dict.fromkeys(str(c) for c in code if c))
+                    if not codes:
+                        return [], 0
+                    conditions.append(AnalysisHistory.code.in_(codes))
+                elif code:
                     conditions.append(AnalysisHistory.code == code)
             if report_type:
                 conditions.append(AnalysisHistory.report_type == report_type)
@@ -3882,7 +3893,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             data_query = (
                 select(AnalysisHistory)
                 .where(where_clause)
-                .order_by(desc(AnalysisHistory.created_at))
+                .order_by(desc(AnalysisHistory.created_at), desc(AnalysisHistory.id))
                 .offset(offset)
                 .limit(limit)
             )
@@ -4004,7 +4015,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         counts_by_code: Dict[str, int] = {}
         with self.get_session() as session:
             if all(code_groups.values()):
-                codes = sorted({code for aliases in code_groups.values() for code in aliases})
+                codes = sorted({str(code) for aliases in code_groups.values() for code in aliases if code})
                 # Include legacy SQLite builds with a 999-variable limit.
                 batch_size = 900
                 for offset in range(0, len(codes), batch_size):
@@ -4267,6 +4278,49 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             
             return list(results)
     
+    def get_daily_close_gaps(self, code: str, start: date, end: date) -> frozenset:
+        with self.get_session() as session:
+            return frozenset(session.execute(
+                select(StockDailyCloseGap.date).where(
+                    StockDailyCloseGap.code == code, StockDailyCloseGap.date.between(start, end),
+                )
+            ).scalars())
+
+    def get_data_range_with_close_gaps(
+        self,
+        code: str,
+        start_date: date,
+        end_date: date,
+    ) -> Tuple[List[StockDaily], frozenset]:
+        """Read daily bars and missing-close gap markers from one consistent snapshot."""
+        with self.get_session() as session:
+            if self._is_sqlite_engine:
+                # SQLite's legacy autocommit SELECTs can span concurrent commits.
+                # Explicit BEGIN pins both queries to the same SQLite snapshot.
+                session.connection().exec_driver_sql("BEGIN")
+            bars = list(
+                session.execute(
+                    select(StockDaily)
+                    .where(
+                        and_(
+                            StockDaily.code == code,
+                            StockDaily.date >= start_date,
+                            StockDaily.date <= end_date,
+                        )
+                    )
+                    .order_by(StockDaily.date)
+                ).scalars().all()
+            )
+            gaps = frozenset(
+                session.execute(
+                    select(StockDailyCloseGap.date).where(
+                        StockDailyCloseGap.code == code,
+                        StockDailyCloseGap.date.between(start_date, end_date),
+                    )
+                ).scalars()
+            )
+            return bars, gaps
+
     def save_daily_data(
         self, 
         df: pd.DataFrame, 
@@ -4353,6 +4407,20 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
         records = list(records_by_date.values())
         batch_dates = list(records_by_date.keys())
+        valid_close_dates = {
+            row_date
+            for row_date, record in records_by_date.items()
+            if isinstance(record.get('close'), (int, float))
+            and not isinstance(record.get('close'), bool)
+            and math.isfinite(record['close'])
+            and record['close'] > 0
+        }
+        normalized_gaps = {
+            self._normalize_daily_date(day)
+            for day in df.attrs.get("missing_close_dates", ())
+            if day is not None
+        }
+        gaps = normalized_gaps.difference(valid_close_dates)
 
         def _write(session: Session) -> int:
             if data_source == "HiThinkFetcher":
@@ -4373,6 +4441,16 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                         code,
                     )
                     return 0
+            # Keep gap metadata and bars in one transaction. A later real bar heals its date.
+            known_gaps = session.execute(
+                select(StockDailyCloseGap).where(StockDailyCloseGap.code == code)
+            ).scalars().all()
+            new_gaps = gaps.difference(gap.date for gap in known_gaps)
+            for gap in known_gaps:
+                if gap.date in valid_close_dates:
+                    session.delete(gap)
+            session.add_all(StockDailyCloseGap(code=code, date=day) for day in new_gaps)
+
             if self._is_sqlite_engine:
                 # SQLite has a per-statement bind-parameter limit (commonly 999).
                 # Each record has ~17 columns, so chunk upserts to stay within bounds.
