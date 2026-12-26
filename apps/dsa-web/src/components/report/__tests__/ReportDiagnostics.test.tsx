@@ -86,7 +86,7 @@ describe('ReportDiagnostics', () => {
     fireEvent.click(screen.getByText('运行状态'));
 
     expect(panel).toHaveAttribute('open');
-    expect(screen.getByText('最近失败后已降级')).toBeInTheDocument();
+    expect(screen.getByText('已降级')).toBeInTheDocument();
     expect(screen.getByText('未配置')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '复制排障信息' }));
@@ -97,6 +97,38 @@ describe('ReportDiagnostics', () => {
     await waitFor(() => {
       expect(screen.getByRole('button', { name: '已复制' })).toBeInTheDocument();
     });
+  });
+
+  it('distinguishes missing diagnostic records from missing inputs and keeps trace IDs collapsed', () => {
+    render(<ReportDiagnostics
+      summary={{
+        ...diagnosticSummary, status: 'normal', statusLabel: '正常', reason: '正常',
+        components: { news: { key: 'news', label: '新闻', status: 'unknown', message: '无检索记录' } },
+      }}
+      inputBlocks={[{ key: 'news', label: '新闻', status: 'missing', warnings: [], missingReasons: [] }]}
+    />);
+    expect(screen.getByText('记录不完整')).toBeInTheDocument();
+    expect(screen.getByText('缺少记录 1')).toBeInTheDocument();
+    expect(screen.queryByText('正常')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText('运行状态'));
+    expect(screen.getByText('未进入分析')).toBeInTheDocument();
+    expect(screen.getByText('无检索记录')).toBeInTheDocument();
+    expect(screen.getByText(/trace-1234567890abcdef/).closest('details')).not.toHaveAttribute('open');
+  });
+
+  it('preserves retrieval counts separately from the input status for historical reports', () => {
+    render(<ReportDiagnostics summary={{
+      ...diagnosticSummary, reason: '新闻检索返回 3 条结果',
+      components: {
+        news: { key: 'news', label: '新闻', status: 'degraded', message: '新闻检索返回 3 条结果',
+          details: { analysisInputStatus: 'missing' } },
+        daily: { key: 'daily_data', label: '日线', status: 'ok', message: '日线获取成功' },
+      },
+    }} />);
+    expect(screen.getByText('异常 1')).toBeInTheDocument();
+    expect(screen.getByText('新闻检索返回 3 条结果')).toBeInTheDocument();
+    expect(screen.getByText('未进入分析')).toBeInTheDocument();
+    expect(screen.getByText('未记录输入情况')).toBeInTheDocument();
   });
 
   it('shows provider reasons when chip data is unavailable', () => {
