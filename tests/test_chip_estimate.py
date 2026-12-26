@@ -23,7 +23,7 @@ TARGET = SESSIONS[-1].date()
 
 
 def bars():
-    return [dict(date=d.date().isoformat(), code="sh.600519", high="10", low="10", close="10",
+    return [dict(date=d.date().isoformat(), code="sh.600519", open="10", high="10", low="10", close="10",
                  preclose="10", volume="1000", amount="10000", turn="5", tradestatus="1",
                  adjustflag="3") for d in SESSIONS]
 
@@ -35,7 +35,7 @@ def estimate(rows):
 def test_split_and_suspension_do_not_invent_profit_or_new_shares():
     rows = bars()
     rows[4].update(tradestatus="0", volume="0", amount="0", turn="")
-    rows[-1].update(high="5", low="5", close="5", preclose="5", amount="5000")
+    rows[-1].update(open="5", high="5", low="5", close="5", preclose="5", amount="5000")
     chip = estimate(rows)
     assert chip.avg_cost == chip.cost_90_high == chip.cost_70_low == 5
     assert chip.profit_ratio == 1 and chip.concentration_90 == 0
@@ -44,7 +44,7 @@ def test_split_and_suspension_do_not_invent_profit_or_new_shares():
 def test_turnover_is_a_percent_and_prices_are_weighted_by_survival():
     rows = bars()
     rows[-2]["turn"] = "100"
-    rows[-1].update(high="8", low="8", close="8", amount="8000", turn="20")
+    rows[-1].update(open="8", high="8", low="8", close="8", amount="8000", turn="20")
     chip = estimate(rows)
     assert chip.avg_cost == 9.6 and chip.profit_ratio == 0.2
     assert chip.cost_70_low == 8 and chip.cost_90_high == 10
@@ -79,7 +79,8 @@ def test_missing_history_unknown_inventory_or_incomplete_calendar():
     assert estimate([dict(row, turn="0.2") for row in rows]) is None
 
 
-def test_fallback_uses_fixed_day_only_after_direct_sources_and_when_enabled():
+def test_fallback_uses_fixed_day_only_after_direct_sources_and_when_enabled(tmp_path, monkeypatch):
+    monkeypatch.setattr("data_provider.chip_history.CACHE", tmp_path)
     get_chip_circuit_breaker().reset()
     config = SimpleNamespace(enable_chip_distribution=True, enable_chip_estimate=False)
     fetcher = BaostockFetcher()
@@ -142,7 +143,7 @@ def test_estimate_keeps_provenance_in_prompt_context_and_report():
         normalize_chip_structure_availability(result, chip)
         data = dp["chip_structure"]
         assert data["avg_cost"] == 10
-        assert "80" in data["chip_health"] and "100.0%" in data["chip_health"]
+        assert "80" in data["chip_health"] and "100.0%" == data["profit_ratio"]
         assert all(part in data["chip_health"] for part in [label, "BaoStock", chip.date])
 
 
@@ -166,16 +167,16 @@ def test_recent_window_reports_retained_mass_and_preserves_long_history():
     dates = pd.bdate_range("2024-01-02", periods=212)
     source = bars()[0]
     rows = [dict(source, date=d.date().isoformat(), turn="0.5") for d in dates]
-    rows[0].update(high="15", low="15", close="15", amount="15000", turn="100")
-    rows[1].update(preclose="15", high="12", low="12", close="12", amount="12000")
+    rows[0].update(open="15", high="15", low="15", close="15", amount="15000", turn="100")
+    rows[1].update(preclose="15", open="12", high="12", low="12", close="12", amount="12000")
     rows[2].update(preclose="12")
     rows[3].update(tradestatus="0", volume="0", amount="0", turn="")
     chip = estimate_chips("600519", dates[-1].date(), rows, dates.date)
-    assert chip.estimate_sessions == 210
+    assert chip.estimate_sessions == 211 and chip.recent_sessions == 210
     assert chip.recent_weight == pytest.approx(1 - .995 ** 210, abs=1e-6)
     assert chip.history_profit_ratio == pytest.approx(1 - .995 ** 209, abs=1e-6)
-    assert chip.history_avg_cost > chip.avg_cost > chip.median_cost == 10
-    assert chip.profit_ratio > chip.history_profit_ratio
+    assert chip.history_avg_cost == chip.avg_cost > chip.median_cost == 10
+    assert chip.recent_profit_ratio > chip.profit_ratio == chip.history_profit_ratio
     # Long-window eligibility must not be inferred from the normalized recent weights.
     rows[0]["turn"] = "0.5"
     assert estimate_chips("600519", dates[-1].date(), rows, dates.date) is None
@@ -189,8 +190,76 @@ def test_agent_exposes_the_same_window_metadata_only_for_estimates():
         chip = estimate(bars())
         with agent_chip_scope(chip):
             result = _handle_get_chip_distribution(chip.code)
-        for key in ("recent_weight", "estimate_sessions", "history_profit_ratio", "median_cost"):
+        for key in ("recent_weight", "estimate_sessions", "history_profit_ratio", "median_cost", "recent_profit_ratio"):
             assert result[key] == chip.to_dict()[key]
         assert "estimated" not in ChipDistribution(code=chip.code).to_dict()
     finally:
         reset_frozen_target_date(token)
+
+
+def test_daily_peak_and_weighted_mean_use_traded_price():
+    rows = bars()
+    rows[-1].update(high="12", low="8", close="9", amount="9000", turn="100")
+    chip = estimate(rows)
+    # At the peak (9 - 8) / (12 - 8) of the triangular density lies below the close.
+    assert chip.profit_ratio == .25 and chip.avg_cost == 9
+    assert chip.median_cost > 9
+    assert chip.recent_profit_ratio != chip.profit_ratio
+
+
+def test_history_extends_only_as_needed_and_refreshes_cache(tmp_path, monkeypatch):
+    from data_provider import chip_history as history
+    from src.analyzer import _chip_estimate_label
+
+    monkeypatch.setattr(history, "CACHE", tmp_path)
+    monkeypatch.setattr(history.trading_calendar, "get_trading_dates",
+                        lambda market, start, end: pd.bdate_range(start, end))
+    dates = pd.bdate_range(end=TARGET, periods=3300).date
+    source = bars()[0]
+    records = {d: dict(source, date=d.isoformat(), turn="0.16") for d in dates}
+    calls = []
+
+    def fetch(start, end):
+        calls.append((start, end))
+        return [records[day] for day in dates if start <= day <= end and day in records]
+
+    def run():
+        calls.clear()
+        return history.estimate_from_history("600519", TARGET, fetch)
+
+    chip = run()
+    assert len(calls) == 3 and all(b[1] + timedelta(days=1) == a[0] for a, b in zip(calls, calls[1:]))
+    assert chip.estimate_sessions > 3000 and chip.unresolved_weight < .01
+    assert "近 210 日" in _chip_estimate_label(chip, "zh")
+    assert run().to_dict() == chip.to_dict()
+    assert len(calls) == 1 and calls[0][0] >= TARGET - timedelta(days=9)
+    # A correction in the overlap replaces the prior value, including on the same date.
+    records[TARGET].update(open="8", low="8", high="8", close="8", amount="8000")
+    changed = run()
+    assert changed.profit_ratio < .01 and len(calls) == 1
+    path = next(tmp_path.glob("*.json"))
+    good = path.read_bytes()
+    records.pop(dates[-2])
+    assert run() is None and path.read_bytes() == good
+    records[dates[-2]] = dict(source, date=dates[-2].isoformat(), turn="0.16")
+    path.write_bytes(b"partial")
+    assert run().to_dict() == changed.to_dict() and len(calls) == 3
+    past = dates[-15]
+    before = path.read_bytes()
+    assert history.estimate_from_history("600519", past, fetch).profit_ratio == 1
+    assert path.read_bytes() == before
+    assert history.estimate_from_history("600519", past, lambda *_: [records[TARGET]]) is None
+
+
+def test_cache_unwritable_and_missing_history_fail_independently(tmp_path, monkeypatch):
+    from data_provider import chip_history as history
+
+    blocked = tmp_path / "file"
+    blocked.write_bytes(b"existing")
+    monkeypatch.setattr(history, "CACHE", blocked)
+    monkeypatch.setattr(history.trading_calendar, "get_trading_dates", lambda *_: SESSIONS)
+    assert history.estimate_from_history("600519", TARGET, lambda *_: bars()).avg_cost == 10
+    assert blocked.read_bytes() == b"existing"
+    assert history.estimate_from_history("600519", TARGET, lambda *_: []) is None
+    assert history.estimate_from_history("600519", TARGET,
+                                         lambda *_: [dict(d, turn="0.001") for d in bars()]) is None

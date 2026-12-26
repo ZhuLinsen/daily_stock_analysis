@@ -273,6 +273,9 @@ class ChipDistribution:
     median_cost: Optional[float] = None
     history_profit_ratio: Optional[float] = None
     history_avg_cost: Optional[float] = None
+    recent_sessions: Optional[int] = None
+    recent_profit_ratio: Optional[float] = None
+    unresolved_weight: Optional[float] = None
 
     def estimate_metadata(self) -> Dict[str, Any]:
         if self.source != "local_estimate_baostock":
@@ -284,6 +287,9 @@ class ChipDistribution:
             "median_cost": self.median_cost,
             "history_profit_ratio": self.history_profit_ratio,
             "history_avg_cost": self.history_avg_cost,
+            "recent_sessions": self.recent_sessions,
+            "recent_profit_ratio": self.recent_profit_ratio,
+            "unresolved_weight": self.unresolved_weight,
         }
     
     def to_dict(self) -> Dict[str, Any]:

@@ -8,7 +8,7 @@ import numpy as np
 from .realtime_types import ChipDistribution, chip_unavailable
 
 
-FIELDS = "date,code,high,low,close,preclose,volume,amount,turn,tradestatus,adjustflag"
+FIELDS = "date,code,open,high,low,close,preclose,volume,amount,turn,tradestatus,adjustflag"
 MIN_ACTIVE = 60
 MAX_UNKNOWN = 0.10
 RECENT_SESSIONS = 210
@@ -18,16 +18,29 @@ def supports_estimate(code: str) -> bool:
     return bool(re.fullmatch(r"(?:60[0135]|68[89]|00[0123]|30[01])[0-9]{3}", code))
 
 
-def _price_cdf(lows, highs, means):
-    """Triangular day distributions with the observed VWAP as their mean.
+def _recent_profit(lows, highs, peaks, weights, close):
+    """AKShare-style 150 price levels on the same ex-rights basis as the long series."""
+    start = lows.min()
+    step = max(.01, (highs.max() - start) / 149)
+    grid = start + np.arange(150) * step
+    # Evaluate the triangular density at each tick. A flat day occupies one bin.
+    x = grid[:, None]
+    width = highs - lows
+    left = (x - lows) / np.where(peaks > lows, peaks - lows, 1)
+    right = (highs - x) / np.where(highs > peaks, highs - peaks, 1)
+    density = 2 * np.maximum(0, np.minimum(left, right)) / np.where(width > 0, width, 1)
+    flat = width == 0
+    density[:, flat] = 0
+    density[np.floor((lows[flat] - start) / step).astype(int).clip(0, 149), flat] = 149 / 2
+    profile = density @ weights
+    total = profile.sum()
+    if total <= 0:
+        return None
+    return round(float(profile[grid <= close].sum() / total), 6)
 
-    A triangular law has mean (low + mode + high) / 3. For a skewed day,
-    contract the far tail just enough to keep the mode inside the support.
-    A flat bar is a point mass, including shares exactly at the closing price.
-    """
-    low = np.maximum(lows, 3 * means - 2 * highs)
-    high = np.minimum(highs, 3 * means - 2 * lows)
-    mode = np.clip(3 * means - low - high, low, high)
+
+def _price_cdf(low, high, mode):
+    """Use the daily VWAP as the triangle peak, as described in Tushare cyq_perf."""
     width = high - low
     left = width * (mode - low)
     right = width * (high - mode)
@@ -36,7 +49,7 @@ def _price_cdf(lows, highs, means):
         x = np.clip(price, low, high)
         below = (x - low) ** 2 / np.where(left > 0, left, 1)
         above = 1 - (high - x) ** 2 / np.where(right > 0, right, 1)
-        return np.where(width <= 1e-10, price >= means - 1e-10, np.where(x < mode, below, above))
+        return np.where(width <= 1e-10, price >= mode - 1e-10, np.where(x < mode, below, above))
 
     return cdf
 
@@ -62,7 +75,7 @@ def estimate_chips(code: str, target: date, bars: list[dict], sessions) -> ChipD
     symbol = ("sh." if code.startswith("6") else "sz.") + code
     remaining = scale = 1.0
     next_preclose = None
-    prices, weights = [], []
+    prices, weights, peaks = [], [], []
     try:
         for index, row in enumerate(reversed(bars)):
             if row["code"] != symbol or row["adjustflag"] != "3":
@@ -96,6 +109,10 @@ def estimate_chips(code: str, target: date, bars: list[dict], sessions) -> ChipD
             if not 0 < turnover <= 1:
                 return chip_unavailable("InvalidTurnover")
             # Work backwards: only shares surviving all later sessions remain.
+            opening = float(row["open"])
+            if not low <= opening <= high:
+                return chip_unavailable("InvalidBars")
+            peaks.append((opening + high + low + close) * scale / 4)
             prices.append((low * scale, high * scale, min(high, max(low, vwap)) * scale))
             weights.append(remaining * turnover)
             remaining *= 1 - turnover
@@ -104,27 +121,24 @@ def estimate_chips(code: str, target: date, bars: list[dict], sessions) -> ChipD
 
     if len(weights) < MIN_ACTIVE or remaining > MAX_UNKNOWN:
         return chip_unavailable("InsufficientHistory")
-    # Keep the long history as a coverage check and a longer comparison window.
-    # The headline metrics describe only the most recent active sessions.
+    # All primary metrics describe the same full window. The recent grid is a reference only.
     lows, highs, means = np.asarray(prices).T
     mass = np.asarray(weights)
+    normalized = mass / mass.sum()
     close = float(bars[-1]["close"])
-    profitable = _price_cdf(lows, highs, means)(close)
+    cdf = _price_cdf(lows, highs, means)
+    lo90, lo70, median, hi70, hi90 = _quantiles(cdf, normalized, lows.min(), highs.max())
+    profit = round(float(normalized @ cdf(close)), 6)
+    average = round(float(normalized @ means), 4)
     n = min(RECENT_SESSIONS, len(weights))
-    coverage = mass[:n].sum()
-    recent = mass[:n] / coverage
-    cdf = _price_cdf(lows[:n], highs[:n], means[:n])
-    lo90, lo70, median, hi70, hi90 = _quantiles(cdf, recent, lows[:n].min(), highs[:n].max())
-
+    recent = _recent_profit(lows[:n], highs[:n], np.asarray(peaks[:n]), mass[:n], close)
     return ChipDistribution(
         code=code, date=target.isoformat(), source="local_estimate_baostock",
-        avg_cost=round(float(recent @ means[:n]), 4),
-        profit_ratio=round(float(recent @ profitable[:n]), 6),
-        estimate_sessions=n,
-        recent_weight=round(float(coverage), 6),
+        avg_cost=average, profit_ratio=profit, estimate_sessions=len(weights),
+        recent_sessions=n, recent_weight=round(float(mass[:n].sum()), 6),
+        recent_profit_ratio=recent, unresolved_weight=round(remaining, 6),
         median_cost=round(float(median), 4),
-        history_profit_ratio=round(float(np.average(profitable, weights=mass)), 6),
-        history_avg_cost=round(float(np.average(means, weights=mass)), 4),
+        history_profit_ratio=profit, history_avg_cost=average,
         cost_90_low=round(float(lo90), 4), cost_90_high=round(float(hi90), 4),
         cost_70_low=round(float(lo70), 4), cost_70_high=round(float(hi70), 4),
         concentration_90=round(float((hi90 - lo90) / (hi90 + lo90)), 6),

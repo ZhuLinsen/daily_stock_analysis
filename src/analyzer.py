@@ -1118,6 +1118,26 @@ def _chip_estimate_label(chip, language):
     label = f"{label} (BaoStock, {data.get('date')})"
     sessions = data.get("estimate_sessions")
     weight = _coerce_chip_metric(data.get("recent_weight"))
+    recent = _coerce_chip_metric(data.get("recent_profit_ratio"))
+    n = data.get("recent_sessions")
+    if type(n) is int and type(sessions) is int and weight is not None:
+        full = {
+            "en": f" · Full window: {sessions} trading days",
+            "ko": f" · 전체 {sessions}거래일",
+        }.get(language, f" · 全周期 {sessions} 个交易日")
+        unresolved = _coerce_chip_metric(data.get("unresolved_weight"))
+        if unresolved is not None and unresolved > .01:
+            full += {
+                "en": f", unresolved weight {unresolved:.1%}",
+                "ko": f", 미확인 비중 {unresolved:.1%}",
+            }.get(language, f"，未知权重 {unresolved:.1%}")
+        if recent is None or n >= sessions:
+            return label + full
+        return label + full + {
+            "en": f" · Last {n} sessions: {recent:.1%} profitable, weight {weight:.1%}",
+            "ko": f" · 최근 {n}거래일 수익 비율 {recent:.1%}, 추정 비중 {weight:.1%}",
+        }.get(language, f" · 近 {n} 日获利比例 {recent:.1%}，估算权重 {weight:.1%}")
+    # Older snapshots used the recent window as the primary result.
     history = _coerce_chip_metric(data.get("history_profit_ratio"))
     if not isinstance(sessions, int) or weight is None or history is None:
         return label
@@ -5677,14 +5697,14 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             chip = context["chip"]
             if report_language in ("en", "ko"):
                 prompt += (
-                    f"\n### Estimated recent chip distribution\n"
+                    f"\n### Estimated chip distribution\n"
                     f"Profit ratio {chip['profit_ratio']:.1%}, mean cost {chip['avg_cost']}, "
                     f"median cost {chip.get('median_cost', 'N/A')}, "
                     f"90% / 70% concentration {chip['concentration_90']:.2%} / {chip['concentration_70']:.2%}.\n"
                 )
             else:
                 prompt += (
-                    f"\n### 近期筹码分布（估算）\n"
+                    f"\n### 筹码分布（估算）\n"
                     f"获利比例 {chip['profit_ratio']:.1%}，平均成本 {chip['avg_cost']} 元，"
                     f"成本中位数 {chip.get('median_cost', '未知')} 元，"
                     f"90% / 70% 集中度 {chip['concentration_90']:.2%} / {chip['concentration_70']:.2%}。\n"
@@ -5734,10 +5754,10 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         
         if estimate:
             instruction = (
-                "These metrics cover recent trades only. Disclose the estimate and its weight. "
+                "Use the labeled window for each estimate. Treat the recent ratio as a comparison only. "
                 "Do not apply fixed thresholds or infer actual holdings. Flag differences across windows."
                 if report_language in ("en", "ko") else
-                "以上仅含近期成交，按日线和换手率估算。保留估算标识和权重，勿按固定阈值判断真实持仓。"
+                "以上按日线和换手率估算。以全周期指标为主，近期获利比例仅供对照，勿按固定阈值判断真实持仓。"
                 "近期和全周期结果分歧时请明确说明。"
             )
             prompt += f"> {estimate} · {instruction}\n"

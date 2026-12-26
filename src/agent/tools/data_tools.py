@@ -610,7 +610,8 @@ get_chip_distribution_tool = ToolDefinition(
     name="get_chip_distribution",
     description="Get chip distribution analysis for a stock. Returns profit ratio, "
                 "average cost, chip concentration at 90% and 70% levels. "
-                "Useful for judging support/resistance and holding structure.",
+                "For local estimates, the primary metrics cover the full history. "
+                "Use recent_profit_ratio only for comparison and disclose the estimate.",
     parameters=[
         ToolParameter(
             name="stock_code",
