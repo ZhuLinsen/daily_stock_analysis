@@ -23,6 +23,7 @@ from threading import BoundedSemaphore, Event, RLock, Thread
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Optional, List, Tuple, Dict, Any
 
@@ -251,12 +252,13 @@ def _is_meaningful_chip_distribution(chip: Any) -> bool:
     if chip is None:
         return False
     avg_cost = _coerce_chip_metric(getattr(chip, "avg_cost", None))
+    profit_ratio = _coerce_chip_metric(getattr(chip, "profit_ratio", None))
     concentration_90 = _coerce_chip_metric(getattr(chip, "concentration_90", None))
     concentration_70 = _coerce_chip_metric(getattr(chip, "concentration_70", None))
     return (
         avg_cost is not None
         and avg_cost > 0
-        and _coerce_chip_metric(getattr(chip, "profit_ratio", None)) is not None
+        and profit_ratio is not None and 0 <= profit_ratio <= 1
         and concentration_90 is not None and concentration_90 >= 0
         and concentration_70 is not None and concentration_70 >= 0
     )
@@ -3831,7 +3833,8 @@ class DataFetcherManager:
         if is_suffix_market_symbol(stock_code, "au"):
             return None
 
-        from .realtime_types import chip_error_code, fetch_chip_with_reason, get_chip_circuit_breaker
+        from .realtime_types import chip_error_code, chip_session_date, fetch_chip_with_reason, get_chip_circuit_breaker
+        from src.services.history_loader import get_frozen_target_date
         from src.services.run_diagnostics import record_chip_skip
         from src.config import get_config
 
@@ -3843,6 +3846,7 @@ class DataFetcherManager:
             return None
 
         circuit_breaker = get_chip_circuit_breaker()
+        target_date = get_frozen_target_date()
 
         pending_failure: Optional[Dict[str, Any]] = None
         # 直接遍历管理器已经按 priority 排好序的数据源列表
@@ -3911,6 +3915,13 @@ class DataFetcherManager:
                         chip, reason = fetch_chip_with_reason(fetch_chip, stock_code)
                         raise_if_stock_cancelled()
                         usable = _is_meaningful_chip_distribution(chip)
+                        # Validate before recording success so an out-of-session
+                        # result cannot stop fallback or leak through a tool retry.
+                        if usable and target_date is not None:
+                            if chip_session_date(chip.date) != target_date:
+                                usable, reason = False, "ChipDateMismatch"
+                            elif chip.date != target_date.isoformat():
+                                chip = replace(chip, date=target_date.isoformat())
                     except Exception as exc:
                         if is_current_stock_cancelled():
                             circuit_breaker.record_inconclusive(source_key, probe_token=probe_token)
@@ -3953,8 +3964,8 @@ class DataFetcherManager:
                     )
                     if chip is not None:
                         logger.warning(
-                            "[chip distribution] %s returned incomplete or placeholder fields, trying next source",
-                            fetcher_name,
+                            "[chip distribution] %s returned unusable data (%s), trying next source",
+                            fetcher_name, reason,
                         )
             except Exception as e:
                 # 已发出调用的标识在锁内已结算；这里仅归还尚未使用的名额。

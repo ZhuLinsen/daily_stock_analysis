@@ -1708,6 +1708,8 @@ class StockAnalysisPipeline:
         if chip_data:
             current_price = getattr(realtime_quote, 'price', 0) if realtime_quote else 0
             enhanced['chip'] = {
+                'date': chip_data.date,
+                'source': chip_data.source,
                 'profit_ratio': chip_data.profit_ratio,
                 'avg_cost': chip_data.avg_cost,
                 'concentration_90': chip_data.concentration_90,

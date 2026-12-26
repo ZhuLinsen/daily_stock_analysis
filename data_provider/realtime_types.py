@@ -20,6 +20,7 @@ from http.client import RemoteDisconnected
 import time
 from threading import RLock
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Optional, Dict, Any, Union
 from enum import Enum
 
@@ -28,6 +29,17 @@ logger = logging.getLogger(__name__)
 
 # Direct callers still receive None. A manager call captures only a bounded reason code.
 _chip_reason = ContextVar("chip_reason", default=None)
+
+
+def chip_session_date(value: Any) -> Optional[date]:
+    """Read the provider's trading date without shifting it to the server timezone."""
+    from src.core.intraday_volume import parse_iso_datetime
+
+    text = str(value).strip().removesuffix("(日)").removesuffix("（日）")
+    if len(text) == 8 and text.isascii() and text.isdigit():
+        text = f"{text[:4]}-{text[4:6]}-{text[6:]}"
+    observed = parse_iso_datetime(text)
+    return observed.date() if observed is not None else None
 
 
 def chip_unavailable(reason: str) -> None:
