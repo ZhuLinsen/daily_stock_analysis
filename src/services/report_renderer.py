@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from src.analysis_context_pack_overview import non_news_degraded_dimensions_disclosure
 from src.config import get_config
 from src.market_phase_summary import format_public_market_status_line, format_public_phase_pack_excerpt
 from src.report_language import (
@@ -410,6 +411,9 @@ def render(
         sorted_enriched.append({
             "result": r,
             "empty_news_disclosure": empty_news_disclosure(r, report_language),
+            "degraded_dimensions_disclosure": _single_line(
+                _escape_md(non_news_degraded_dimensions_disclosure(r, report_language))
+            ),
             "candlestick_evidence": format_candlestick_evidence(
                 getattr(r, "candlestick_patterns", None),
                 report_language,

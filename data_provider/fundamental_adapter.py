@@ -519,7 +519,13 @@ class AkshareFundamentalAdapter:
             except Exception as exc:
                 if _is_akshare_empty_payload_error(func_name, exc):
                     continue
-                errors.append(f"{func_name}:{type(exc).__name__}")
+                exc_name = type(exc).__name__
+                exc_tag = (
+                    f"TimeoutError({exc_name})"
+                    if isinstance(exc, TimeoutError) and "timeout" not in exc_name.lower()
+                    else exc_name
+                )
+                errors.append(f"{func_name}:{exc_tag}")
                 continue
         return None, None, errors
 
@@ -695,7 +701,13 @@ class AkshareFundamentalAdapter:
         result["status"] = "partial" if has_content else "not_supported"
         return result
 
-    def get_capital_flow(self, stock_code: str, top_n: int = 5) -> Dict[str, Any]:
+    def get_capital_flow(
+        self,
+        stock_code: str,
+        top_n: int = 5,
+        *,
+        _stage_sink: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """
         Return stock + sector capital flow.
         """
@@ -727,6 +739,19 @@ class AkshareFundamentalAdapter:
                         "inflow_10d": None,
                     }
                     result["source_chain"].append(f"capital_stock:{stock_source}")
+        if isinstance(_stage_sink, dict):
+            snapshot = (
+                dict(result["stock_flow"]),
+                list(stock_errors),
+                list(result["source_chain"]),
+            )
+            sink_lock = _stage_sink.get("lock")
+            if sink_lock is not None:
+                with sink_lock:
+                    if not _stage_sink.get("closed"):
+                        _stage_sink["snapshot"] = snapshot
+            elif not _stage_sink.get("closed"):
+                _stage_sink["snapshot"] = snapshot
 
         sector_df, sector_source, sector_errors = self._call_df_candidates([
             ("stock_sector_fund_flow_rank", {}),

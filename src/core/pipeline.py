@@ -22,6 +22,7 @@ import uuid
 from collections import defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import List, Dict, Any, Optional, Tuple, Callable, Iterator
@@ -32,7 +33,7 @@ from src.config import FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT, get_config, Co
 from src.analysis_memory_prompt import build_analysis_memory_section
 from src.storage import get_db
 from data_provider import DataFetcherManager
-from data_provider.base import is_bse_code, normalize_stock_code
+from data_provider.base import _is_etf_code, is_bse_code, normalize_stock_code
 from data_provider.realtime_types import ChipDistribution, RealtimeSource, safe_float
 from src.analyzer import (
     GeminiAnalyzer,
@@ -65,6 +66,12 @@ from src.agent.final_explanation import (
     build_pipeline_final_explanation,
     capture_pipeline_action_adjustment,
 )
+from src.agent.data_evidence import (
+    CapturedDataArtifact,
+    activate_data_evidence_scope,
+    get_current_data_evidence,
+    reset_data_evidence_scope,
+)
 from src.agent.news_evidence import (
     CapturedNewsResponse,
     activate_news_evidence_scope,
@@ -90,6 +97,9 @@ from src.services.market_hotspot_service import MarketHotspotService
 from src.services.analysis_context_builder import (
     AnalysisContextBuilder,
     PipelineAnalysisArtifacts,
+    _has_independent_capital_flow_evidence,
+    _has_stock_level_capital_flow,
+    _has_timeout_error_marker,
 )
 from src.services.market_structure_service import MarketStructureService
 from src.services.run_diagnostics import (
@@ -1293,6 +1303,7 @@ class StockAnalysisPipeline:
                     news_result_count=news_result_count,
                     query_id=query_id,
                     portfolio_context=portfolio_context,
+                    analysis_target=analysis_target,
                 ),
                 report_language=report_language,
                 code=code,
@@ -2817,6 +2828,7 @@ class StockAnalysisPipeline:
                     query_id=query_id,
                     base_context=analysis_context,
                     portfolio_context=portfolio_context,
+                    analysis_target=analysis_target,
                 ),
                 report_language=report_language,
                 code=code,
@@ -2849,6 +2861,8 @@ class StockAnalysisPipeline:
                 window_days=getattr(self.config, "get_effective_news_window_days", lambda: 3)(),
             )
             news_evidence = get_current_news_evidence()
+            data_evidence_token = activate_data_evidence_scope()
+            data_evidence = get_current_data_evidence()
             try:
                 if _is_current_stock_cancelled():
                     return None
@@ -2873,6 +2887,7 @@ class StockAnalysisPipeline:
                 )
                 raise
             finally:
+                reset_data_evidence_scope(data_evidence_token)
                 reset_news_evidence_scope(news_evidence_token)
 
             # 转换为 AnalysisResult
@@ -2954,6 +2969,7 @@ class StockAnalysisPipeline:
                 normalize_chip_structure_availability(result, chip_data)
 
             # price_position fallback (same as non-agent path Step 7.7)
+            display_analysis_context_pack_overview = analysis_context_pack_overview
             if result:
                 pipeline_adjustments: list[PipelineActionAdjustment] = []
                 runtime_facts = getattr(agent_result, "runtime_facts", None)
@@ -3084,12 +3100,27 @@ class StockAnalysisPipeline:
                     )
                 else:
                     action_chain_valid = False
+                display_analysis_context_pack_overview = self._build_post_agent_overview_overlay(
+                    base_overview=analysis_context_pack_overview,
+                    captured_artifacts=data_evidence.captured_artifacts if data_evidence is not None else [],
+                    code=code,
+                    stock_name=stock_name,
+                    market=market,
+                    phase=market_phase_context,
+                    initial_context=initial_context,
+                    analysis_context=analysis_context,
+                    fundamental_context=fundamental_context,
+                    portfolio_context=portfolio_context,
+                    analysis_target=analysis_target,
+                    report_language=report_language,
+                    query_id=query_id,
+                )
                 if isinstance(fundamental_context, dict):
                     result.fundamental_context = fundamental_context
                 if isinstance(market_structure_context, dict):
                     result.market_structure_context = market_structure_context
                 result.market_phase_summary = market_phase_summary
-                result.analysis_context_pack_overview = analysis_context_pack_overview
+                result.analysis_context_pack_overview = display_analysis_context_pack_overview
                 final_action = normalize_decision_action(getattr(result, "action", None))
                 if isinstance(result.dashboard, dict):
                     result.dashboard.pop("agent_disagreement_explanation", None)
@@ -3226,7 +3257,7 @@ class StockAnalysisPipeline:
                         news_content=initial_context.get("news_context"),
                         realtime_quote=realtime_quote,
                         chip_data=chip_data,
-                        analysis_context_pack_overview=analysis_context_pack_overview,
+                        analysis_context_pack_overview=display_analysis_context_pack_overview,
                         market_phase_summary=market_phase_summary,
                     )
                     result.diagnostic_context_snapshot = agent_context_snapshot
@@ -5012,6 +5043,22 @@ class StockAnalysisPipeline:
             logger.debug("Failed to read local intelligence evidence (fail-open): %s", exc)
             return None
 
+    def _is_chip_structurally_not_supported(
+        self,
+        *,
+        code: str,
+        market: str,
+        analysis_target: Optional[AnalysisTarget] = None,
+    ) -> bool:
+        if analysis_target is not None and analysis_target.asset_type == ParseStatus.INDEX:
+            return True
+        market_key = str(market or "").strip().lower()
+        if market_key and market_key != "cn":
+            return True
+        if _is_etf_code(code):
+            return True
+        return False
+
     def _build_legacy_analysis_artifacts(
         self,
         *,
@@ -5029,7 +5076,18 @@ class StockAnalysisPipeline:
         news_result_count: Optional[int],
         query_id: str,
         portfolio_context: Optional[Dict[str, Any]] = None,
+        analysis_target: Optional[AnalysisTarget] = None,
     ) -> PipelineAnalysisArtifacts:
+        artifact_metadata: Dict[str, Any] = {
+            "query_id": query_id,
+            "trigger_source": getattr(self, "query_source", None),
+        }
+        if self._is_chip_structurally_not_supported(
+            code=code,
+            market=market,
+            analysis_target=analysis_target,
+        ):
+            artifact_metadata["chip_not_supported"] = True
         return PipelineAnalysisArtifacts(
             code=code,
             stock_name=stock_name,
@@ -5043,10 +5101,7 @@ class StockAnalysisPipeline:
             fundamental_context=fundamental_context,
             news_context=news_context,
             news_result_count=news_result_count,
-            metadata={
-                "query_id": query_id,
-                "trigger_source": self.query_source,
-            },
+            metadata=artifact_metadata,
             portfolio_context=dict(portfolio_context) if isinstance(portfolio_context, dict) else None,
         )
 
@@ -5062,6 +5117,7 @@ class StockAnalysisPipeline:
         query_id: str,
         base_context: Optional[Dict[str, Any]] = None,
         portfolio_context: Optional[Dict[str, Any]] = None,
+        analysis_target: Optional[AnalysisTarget] = None,
     ) -> PipelineAnalysisArtifacts:
         context_candidate = base_context
         if not isinstance(context_candidate, dict):
@@ -5080,6 +5136,17 @@ class StockAnalysisPipeline:
                 "yesterday": {},
             }
 
+        artifact_metadata: Dict[str, Any] = {
+            "query_id": query_id,
+            "trigger_source": getattr(self, "query_source", None),
+        }
+        if self._is_chip_structurally_not_supported(
+            code=code,
+            market=market,
+            analysis_target=analysis_target,
+        ):
+            artifact_metadata["chip_not_supported"] = True
+
         return PipelineAnalysisArtifacts(
             code=code,
             stock_name=stock_name,
@@ -5093,10 +5160,7 @@ class StockAnalysisPipeline:
             fundamental_context=fundamental_context,
             news_context=initial_context.get("news_context"),
             news_result_count=None,
-            metadata={
-                "query_id": query_id,
-                "trigger_source": self.query_source,
-            },
+            metadata=artifact_metadata,
             portfolio_context=dict(portfolio_context) if isinstance(portfolio_context, dict) else None,
         )
 
@@ -5109,7 +5173,19 @@ class StockAnalysisPipeline:
         query_id: str,
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
         try:
-            pack = AnalysisContextBuilder.build(artifacts)
+            effective_artifacts = artifacts
+            extra_meta: Dict[str, Any] = {}
+            pipeline_cfg = getattr(self, "config", None)
+            if not bool(getattr(pipeline_cfg, "enable_realtime_quote", True)):
+                extra_meta["quote_disabled"] = True
+            if not bool(getattr(pipeline_cfg, "enable_chip_distribution", True)):
+                extra_meta["chip_disabled"] = True
+            if extra_meta:
+                merged_meta = dict(artifacts.metadata or {})
+                for key, val in extra_meta.items():
+                    merged_meta.setdefault(key, val)
+                effective_artifacts = replace(artifacts, metadata=merged_meta)
+            pack = AnalysisContextBuilder.build(effective_artifacts)
             summary = format_analysis_context_pack_prompt_section(
                 pack,
                 report_language=report_language,
@@ -5326,25 +5402,24 @@ class StockAnalysisPipeline:
             })
 
         return context
-    
+
     @staticmethod
-    def _captured_news_matches_subject(
-        captured: Any,
+    def _captured_subject_matches(
         *,
+        stock_code: str,
+        query_code: str,
+        asset_type: str,
         code: str,
         analysis_target: Optional[AnalysisTarget] = None,
     ) -> bool:
-        """Verify a captured Agent SearchResponse belongs to the currently analyzed subject."""
-        if not isinstance(captured, CapturedNewsResponse):
-            return False
-        candidate_code = str(captured.stock_code or "").strip() or str(captured.query_code or "").strip()
+        candidate_code = str(stock_code or "").strip() or str(query_code or "").strip()
         if not candidate_code:
             return False
 
         target_parsed = analysis_target if analysis_target is not None else parse_analysis_target(code)
         is_index = target_parsed.asset_type == ParseStatus.INDEX
 
-        captured_asset_type = str(captured.asset_type or "").strip().lower()
+        captured_asset_type = str(asset_type or "").strip().lower()
         if captured_asset_type in {ParseStatus.INDEX, ParseStatus.STOCK}:
             captured_is_index = captured_asset_type == ParseStatus.INDEX
         else:
@@ -5386,6 +5461,572 @@ class StockAnalysisPipeline:
             return False
 
         return code.strip().upper() == candidate_code.strip().upper()
+
+    @staticmethod
+    def _captured_news_matches_subject(
+        captured: Any,
+        *,
+        code: str,
+        analysis_target: Optional[AnalysisTarget] = None,
+    ) -> bool:
+        """Verify a captured Agent SearchResponse belongs to the currently analyzed subject."""
+        if not isinstance(captured, CapturedNewsResponse):
+            return False
+        return StockAnalysisPipeline._captured_subject_matches(
+            stock_code=captured.stock_code,
+            query_code=captured.query_code,
+            asset_type=captured.asset_type,
+            code=code,
+            analysis_target=analysis_target,
+        )
+
+    @staticmethod
+    def _cf_block_has_valid_stock_flow(cf_block: Any) -> bool:
+        if not isinstance(cf_block, dict) or not cf_block:
+            return False
+        cf_status = str(cf_block.get("status") or "").strip().lower()
+        if "data" in cf_block:
+            if cf_status not in {"ok", "available", "partial"}:
+                return False
+            return _has_stock_level_capital_flow(cf_block.get("data"))
+        return cf_status in {"ok", "available"}
+
+    @staticmethod
+    def _recompute_fundamental_status_from_coverage(
+        fundamental_ctx: Dict[str, Any],
+        *,
+        code: str,
+    ) -> str:
+        cov = fundamental_ctx.get("coverage")
+        if not isinstance(cov, dict) or not cov:
+            return str(fundamental_ctx.get("status") or "partial")
+        values = [str(v or "").strip().lower() for v in cov.values() if str(v or "").strip()]
+        if not values or all(v == "not_supported" for v in values):
+            return "not_supported"
+        supported = [v for v in values if v != "not_supported"]
+        if supported and all(v == "failed" for v in supported):
+            return "failed"
+        if _is_etf_code(code) or any(v in {"failed", "partial", "missing"} for v in values):
+            return "partial"
+        return "ok"
+
+    _SUBBLOCK_METADATA_KEYS = frozenset({
+        "currency",
+        "report_date",
+        "period",
+        "as_of",
+        "source",
+        "coverage",
+        "unit",
+        "date",
+        "code",
+        "market",
+    })
+
+    @classmethod
+    def _has_non_metadata_payload(cls, data: Any) -> bool:
+        if isinstance(data, dict):
+            return any(
+                k not in cls._SUBBLOCK_METADATA_KEYS and cls._has_non_metadata_payload(v)
+                for k, v in data.items()
+            )
+        return DataFetcherManager._has_meaningful_payload(data)
+
+    @classmethod
+    def _subblock_adds_meaningful_data(
+        cls,
+        prev_b: Optional[Dict[str, Any]],
+        next_b: Optional[Dict[str, Any]],
+    ) -> bool:
+        if not isinstance(next_b, dict):
+            return False
+        next_data = next_b.get("data")
+        if not cls._has_non_metadata_payload(next_data):
+            return False
+        prev_data = prev_b.get("data") if isinstance(prev_b, dict) else None
+        if not cls._has_non_metadata_payload(prev_data):
+            return True
+        if isinstance(prev_data, dict) and isinstance(next_data, dict):
+            for k, v in next_data.items():
+                if k in cls._SUBBLOCK_METADATA_KEYS or not cls._has_non_metadata_payload(v):
+                    continue
+                pv = prev_data.get(k)
+                if not cls._has_non_metadata_payload(pv):
+                    return True
+                if isinstance(pv, dict) and isinstance(v, dict):
+                    for sub_k, sub_v in v.items():
+                        if sub_k in cls._SUBBLOCK_METADATA_KEYS:
+                            continue
+                        if cls._has_non_metadata_payload(sub_v) and not cls._has_non_metadata_payload(
+                            pv.get(sub_k)
+                        ):
+                            return True
+            return False
+        return False
+
+    @classmethod
+    def _merge_subblock_data(
+        cls,
+        b_key: str,
+        prev_b: Optional[Dict[str, Any]],
+        next_b: Dict[str, Any],
+    ) -> Tuple[Dict[str, Any], List[str]]:
+        merged_b = dict(next_b)
+        prev_data = prev_b.get("data") if isinstance(prev_b, dict) else None
+        next_data = next_b.get("data")
+        combined: Optional[Dict[str, Any]] = None
+        if isinstance(prev_data, dict) and isinstance(next_data, dict):
+            combined = dict(prev_data)
+            for k, v in next_data.items():
+                if isinstance(combined.get(k), dict) and isinstance(v, dict):
+                    sub = dict(combined[k])
+                    for sub_k, sub_v in v.items():
+                        if DataFetcherManager._has_meaningful_payload(sub_v) or sub_k not in sub:
+                            sub[sub_k] = sub_v
+                    combined[k] = sub
+                elif DataFetcherManager._has_meaningful_payload(v) or k not in combined:
+                    combined[k] = v
+            merged_b["data"] = combined
+
+        unresolved_prev_errs: List[str] = []
+        if isinstance(prev_b, dict) and isinstance(prev_b.get("errors"), list):
+            next_st = str(next_b.get("status") or "").strip().lower()
+            next_errs = list(merged_b.get("errors")) if isinstance(merged_b.get("errors"), list) else []
+            data_view = combined if isinstance(combined, dict) else (next_data if isinstance(next_data, dict) else {})
+            rep = data_view.get("financial_report") if isinstance(data_view.get("financial_report"), dict) else {}
+            div = data_view.get("dividend")
+            for err in prev_b["errors"]:
+                if not isinstance(err, str):
+                    continue
+                low = err.strip().lower()
+                if low.startswith(
+                    (
+                        "income_stmt:",
+                        "quarterly_income_stmt:",
+                        "futu_adapter:financials:",
+                        "financials:",
+                        "financials_income:",
+                        "financials_balance:",
+                    )
+                ):
+                    if b_key == "growth":
+                        if all(
+                            DataFetcherManager._has_meaningful_payload(data_view.get(f))
+                            for f in ("revenue_yoy", "net_profit_yoy", "gross_margin")
+                        ):
+                            continue
+                    elif (
+                        DataFetcherManager._has_meaningful_payload(rep.get("revenue"))
+                        and DataFetcherManager._has_meaningful_payload(rep.get("net_profit_parent"))
+                    ):
+                        continue
+                elif low.startswith(("cashflow:", "quarterly_cashflow:", "financials_cash_flow:")):
+                    if (
+                        DataFetcherManager._has_meaningful_payload(rep.get("operating_cash_flow"))
+                        or DataFetcherManager._has_meaningful_payload(rep.get("cashflow"))
+                        or DataFetcherManager._has_meaningful_payload(rep.get("cash_flow"))
+                    ):
+                        continue
+                elif low.startswith(("dividends:", "dividend_window:", "futu_adapter:dividends_and_splits:")):
+                    if DataFetcherManager._dividend_contract_has_values(div):
+                        continue
+                elif next_st in {"ok", "available"}:
+                    if b_key == "earnings":
+                        if (
+                            DataFetcherManager._has_meaningful_payload(rep.get("revenue"))
+                            and DataFetcherManager._has_meaningful_payload(rep.get("net_profit_parent"))
+                        ):
+                            continue
+                    elif b_key == "growth":
+                        if (
+                            DataFetcherManager._has_meaningful_payload(data_view.get("revenue_yoy"))
+                            and DataFetcherManager._has_meaningful_payload(data_view.get("net_profit_yoy"))
+                        ):
+                            continue
+                    elif cls._subblock_adds_meaningful_data(prev_b, next_b):
+                        continue
+                unresolved_prev_errs.append(err)
+                if err not in next_errs:
+                    next_errs.append(err)
+            if unresolved_prev_errs:
+                merged_b["errors"] = next_errs
+        return merged_b, unresolved_prev_errs
+
+    @staticmethod
+    def _is_synthetic_failed_subblock(
+        sub_b: Optional[Dict[str, Any]],
+        sub_status: str,
+        *,
+        is_capital_flow: bool = False,
+    ) -> bool:
+        if sub_status != "failed":
+            return False
+        if not isinstance(sub_b, dict):
+            return True
+        if DataFetcherManager._has_meaningful_payload(sub_b.get("data")):
+            return False
+        if is_capital_flow and _has_independent_capital_flow_evidence(sub_b, sub_status):
+            return False
+        raw_chain = sub_b.get("source_chain")
+        if isinstance(raw_chain, list) and any(
+            isinstance(step, dict)
+            and str(step.get("provider") or "").strip() not in {"", "fundamental_pipeline"}
+            for step in raw_chain
+        ):
+            return False
+        return True
+
+    def _should_replace_capital_flow_overlay_block(
+        self,
+        *,
+        prev_cf: Optional[Dict[str, Any]],
+        prev_cf_status: str,
+        next_cf: Optional[Dict[str, Any]],
+        next_cf_status: str,
+        is_synthetic_prev_cf: bool,
+    ) -> Tuple[bool, str]:
+        prev_has_sf = self._cf_block_has_valid_stock_flow(prev_cf)
+        next_has_sf = self._cf_block_has_valid_stock_flow(next_cf)
+        if prev_has_sf:
+            return False, prev_cf_status
+        if next_has_sf:
+            return True, "ok"
+        if not next_cf_status:
+            return False, prev_cf_status
+        if not prev_cf_status or is_synthetic_prev_cf:
+            return True, next_cf_status
+        if prev_cf_status == "not_supported":
+            if next_cf_status == "failed" and _has_independent_capital_flow_evidence(next_cf, next_cf_status):
+                return True, "failed"
+            if next_cf_status in {"partial", "ok", "available"}:
+                return True, next_cf_status
+        return False, prev_cf_status
+
+    def _merge_agent_fundamental_context_overlay(
+        self,
+        prev_ctx: Optional[Dict[str, Any]],
+        next_ctx: Dict[str, Any],
+        *,
+        code: str,
+    ) -> Tuple[Dict[str, Any], bool]:
+        """Monotonically merge per-sub-block fundamental quality without clobbering acquired blocks."""
+        if not isinstance(prev_ctx, dict) or not str(prev_ctx.get("status") or "").strip():
+            return dict(next_ctx), True
+
+        subblock_keys = (
+            "valuation",
+            "growth",
+            "earnings",
+            "institution",
+            "capital_flow",
+            "dragon_tiger",
+            "boards",
+        )
+        non_cf_keys = ("valuation", "growth", "earnings", "institution", "dragon_tiger", "boards")
+        prev_overall = str(prev_ctx.get("status") or "").strip().lower()
+        prev_cov = dict(prev_ctx.get("coverage")) if isinstance(prev_ctx.get("coverage"), dict) else {}
+        next_cov = next_ctx.get("coverage") if isinstance(next_ctx.get("coverage"), dict) else {}
+
+        prev_cf = prev_ctx.get("capital_flow") if isinstance(prev_ctx.get("capital_flow"), dict) else None
+        prev_cf_status = str((prev_cf or {}).get("status") or prev_cov.get("capital_flow") or "").strip().lower()
+        is_synthetic_prev_cf = (
+            self._is_synthetic_failed_subblock(prev_cf, prev_cf_status, is_capital_flow=True)
+            if isinstance(prev_cf, dict)
+            else (
+                prev_overall == "failed"
+                and all(str(prev_cov.get(k) or "").strip().lower() in {"", "failed"} for k in non_cf_keys)
+            )
+        )
+
+        merged = dict(prev_ctx)
+        merged_cov = dict(prev_cov)
+        changed = False
+        rank_map = {"ok": 3, "available": 3, "partial": 2, "not_supported": 1}
+
+        for b_key in non_cf_keys:
+            prev_b = prev_ctx.get(b_key) if isinstance(prev_ctx.get(b_key), dict) else None
+            next_b = next_ctx.get(b_key) if isinstance(next_ctx.get(b_key), dict) else None
+            prev_b_st = str(merged_cov.get(b_key) or (prev_b or {}).get("status") or "").strip().lower()
+            next_b_st = str(next_cov.get(b_key) or (next_b or {}).get("status") or "").strip().lower()
+            if not next_b_st:
+                continue
+
+            prev_rank = rank_map.get(prev_b_st, 0)
+            next_rank = rank_map.get(next_b_st, 0)
+            should_upgrade = False
+            candidate_b: Optional[Dict[str, Any]] = dict(next_b) if isinstance(next_b, dict) else None
+            effective_next_st = next_b_st
+            is_synthetic_prev_b = (
+                self._is_synthetic_failed_subblock(prev_b, prev_b_st)
+                if isinstance(prev_b, dict)
+                else (
+                    prev_b_st == "failed"
+                    and prev_overall == "failed"
+                    and all(str(prev_cov.get(k) or "").strip().lower() in {"", "failed"} for k in non_cf_keys)
+                )
+            )
+            if next_b_st == "not_supported":
+                should_upgrade = not prev_b_st or is_synthetic_prev_b
+            elif prev_b_st == "partial" and next_b_st in {"partial", "ok", "available"} and isinstance(prev_b, dict) and isinstance(next_b, dict):
+                merged_cand, unresolved_errs = self._merge_subblock_data(b_key, prev_b, next_b)
+                candidate_b = merged_cand
+                if unresolved_errs:
+                    effective_next_st = "partial"
+                    candidate_b["status"] = "partial"
+                    if not _has_timeout_error_marker(next_b.get("errors")) and self._subblock_adds_meaningful_data(
+                        prev_b, next_b
+                    ):
+                        should_upgrade = True
+                elif next_rank > prev_rank or (
+                    not _has_timeout_error_marker(next_b.get("errors"))
+                    and self._subblock_adds_meaningful_data(prev_b, next_b)
+                ):
+                    should_upgrade = True
+            elif next_rank > prev_rank:
+                if (
+                    next_b_st == "partial"
+                    and isinstance(prev_b, dict)
+                    and self._has_non_metadata_payload(prev_b.get("data"))
+                    and not (isinstance(next_b, dict) and self._has_non_metadata_payload(next_b.get("data")))
+                ):
+                    should_upgrade = False
+                else:
+                    should_upgrade = True
+
+            if should_upgrade:
+                if isinstance(candidate_b, dict):
+                    merged[b_key] = candidate_b
+                merged_cov[b_key] = effective_next_st
+                changed = True
+
+        next_cf = next_ctx.get("capital_flow") if isinstance(next_ctx.get("capital_flow"), dict) else None
+        next_cf_status = str((next_cf or {}).get("status") or next_cov.get("capital_flow") or "").strip().lower()
+        replace_cf, resolved_cf_cov = self._should_replace_capital_flow_overlay_block(
+            prev_cf=prev_cf,
+            prev_cf_status=prev_cf_status,
+            next_cf=next_cf,
+            next_cf_status=next_cf_status,
+            is_synthetic_prev_cf=is_synthetic_prev_cf,
+        )
+        if replace_cf:
+            if isinstance(next_cf, dict):
+                merged["capital_flow"] = dict(next_cf)
+            if resolved_cf_cov:
+                merged_cov["capital_flow"] = resolved_cf_cov
+            changed = True
+
+        if not merged.get("belong_boards") and isinstance(next_ctx.get("belong_boards"), list) and next_ctx["belong_boards"]:
+            merged["belong_boards"] = list(next_ctx["belong_boards"])
+
+        if not changed:
+            return prev_ctx, False
+
+        merged["coverage"] = merged_cov
+        merged["status"] = self._recompute_fundamental_status_from_coverage(merged, code=code)
+        has_any_subblock = any(isinstance(merged.get(b_key), dict) for b_key in subblock_keys)
+        if has_any_subblock:
+            rebuilt_errors: List[Any] = []
+            rebuilt_chain: List[Any] = []
+            for b_key in subblock_keys:
+                b_val = merged.get(b_key)
+                if isinstance(b_val, dict):
+                    if isinstance(b_val.get("errors"), list):
+                        rebuilt_errors.extend(b_val["errors"])
+                    if isinstance(b_val.get("source_chain"), list):
+                        rebuilt_chain.extend(b_val["source_chain"])
+            merged["errors"] = rebuilt_errors
+            if rebuilt_chain:
+                merged["source_chain"] = rebuilt_chain
+        else:
+            merged["errors"] = (
+                list(next_ctx.get("errors") or [])
+                if merged["status"] in {"failed", "partial"}
+                else []
+            )
+        return merged, True
+
+    def _build_post_agent_overview_overlay(
+        self,
+        *,
+        base_overview: Optional[Dict[str, Any]],
+        captured_artifacts: List[CapturedDataArtifact],
+        code: str,
+        stock_name: str,
+        market: Optional[str],
+        phase: Optional[Dict[str, Any]],
+        initial_context: Dict[str, Any],
+        analysis_context: Optional[Dict[str, Any]],
+        fundamental_context: Optional[Dict[str, Any]],
+        portfolio_context: Optional[Dict[str, Any]],
+        analysis_target: Optional[AnalysisTarget],
+        report_language: str,
+        query_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Derive a pure post-run display overview without mutating live decision inputs or P5 score."""
+        if not captured_artifacts:
+            return base_overview
+
+        overlay_initial = dict(initial_context)
+        overlay_daily = dict(analysis_context) if isinstance(analysis_context, dict) else None
+        overlay_fundamental = dict(fundamental_context) if isinstance(fundamental_context, dict) else None
+        refreshed = False
+
+        for captured in captured_artifacts:
+            if not isinstance(captured, CapturedDataArtifact):
+                continue
+            if not self._captured_subject_matches(
+                stock_code=captured.stock_code,
+                query_code=captured.query_code,
+                asset_type=captured.asset_type,
+                code=code,
+                analysis_target=analysis_target,
+            ):
+                continue
+
+            kind = captured.kind
+            payload = captured.payload
+            if kind == "realtime_quote" and not overlay_initial.get("realtime_quote") and payload is not None:
+                overlay_initial["realtime_quote"] = self._safe_to_dict(payload)
+                refreshed = True
+            elif kind == "chip_data" and not overlay_initial.get("chip_distribution") and payload is not None:
+                overlay_initial["chip_distribution"] = self._safe_to_dict(payload)
+                refreshed = True
+            elif (
+                kind == "trend_result"
+                and not is_trend_result_populated(overlay_initial.get("trend_result"))
+                and is_trend_result_populated(payload)
+            ):
+                overlay_initial["trend_result"] = self._safe_to_dict(payload)
+                refreshed = True
+            elif (
+                kind == "daily_bars"
+                and isinstance(payload, dict)
+                and not payload.get("data_missing")
+                and payload.get("today")
+                and (
+                    not isinstance(overlay_daily, dict)
+                    or bool(overlay_daily.get("data_missing"))
+                    or not overlay_daily.get("today")
+                    or (not overlay_daily.get("yesterday") and bool(payload.get("yesterday")))
+                )
+            ):
+                overlay_daily = dict(payload)
+                refreshed = True
+            elif kind == "fundamental_context" and isinstance(payload, dict):
+                merged_fund, fund_changed = self._merge_agent_fundamental_context_overlay(
+                    overlay_fundamental,
+                    payload,
+                    code=code,
+                )
+                if fund_changed:
+                    overlay_fundamental = merged_fund
+                    overlay_initial["fundamental_context"] = overlay_fundamental
+                    refreshed = True
+            elif kind == "capital_flow_block" and isinstance(payload, dict):
+                new_cf_status = str(payload.get("status") or "").strip().lower()
+                if not new_cf_status or new_cf_status == "not_supported":
+                    continue
+                new_has_stock_flow = self._cf_block_has_valid_stock_flow(payload)
+                if isinstance(overlay_fundamental, dict):
+                    existing_cov = (
+                        dict(overlay_fundamental.get("coverage"))
+                        if isinstance(overlay_fundamental.get("coverage"), dict)
+                        else {}
+                    )
+                    existing_cf = (
+                        overlay_fundamental.get("capital_flow")
+                        if isinstance(overlay_fundamental.get("capital_flow"), dict)
+                        else None
+                    )
+                    existing_cf_st = str(
+                        (existing_cf or {}).get("status") or existing_cov.get("capital_flow") or ""
+                    ).strip().lower()
+                    is_synthetic_cf = self._is_synthetic_failed_subblock(
+                        existing_cf, existing_cf_st, is_capital_flow=True
+                    )
+                    replace_cf, _ = self._should_replace_capital_flow_overlay_block(
+                        prev_cf=existing_cf,
+                        prev_cf_status=existing_cf_st,
+                        next_cf=payload,
+                        next_cf_status=new_cf_status,
+                        is_synthetic_prev_cf=is_synthetic_cf,
+                    )
+                    if replace_cf:
+                        updated_fund = dict(overlay_fundamental)
+                        updated_fund["capital_flow"] = dict(payload)
+                        effective_cf_cov = (
+                            "ok"
+                            if new_has_stock_flow
+                            else ("failed" if new_cf_status == "failed" else new_cf_status)
+                        )
+                        existing_cov["capital_flow"] = effective_cf_cov
+                        updated_fund["coverage"] = existing_cov
+                        updated_fund["status"] = self._recompute_fundamental_status_from_coverage(
+                            updated_fund,
+                            code=code,
+                        )
+                        sub_keys = (
+                            "valuation",
+                            "growth",
+                            "earnings",
+                            "institution",
+                            "capital_flow",
+                            "dragon_tiger",
+                            "boards",
+                        )
+                        if any(isinstance(updated_fund.get(sk), dict) for sk in sub_keys):
+                            rebuilt_cf_errs: List[Any] = []
+                            for sk in sub_keys:
+                                sb = updated_fund.get(sk)
+                                if isinstance(sb, dict) and isinstance(sb.get("errors"), list):
+                                    rebuilt_cf_errs.extend(sb["errors"])
+                            updated_fund["errors"] = rebuilt_cf_errs
+                        overlay_fundamental = updated_fund
+                        overlay_initial["fundamental_context"] = overlay_fundamental
+                        refreshed = True
+                else:
+                    effective_cf_cov = (
+                        "ok"
+                        if new_has_stock_flow
+                        else ("failed" if new_cf_status == "failed" else new_cf_status)
+                    )
+                    overlay_fundamental = {
+                        "market": market or "cn",
+                        "status": "partial",
+                        "coverage": {"capital_flow": effective_cf_cov},
+                        "capital_flow": dict(payload),
+                    }
+                    overlay_initial["fundamental_context"] = overlay_fundamental
+                    refreshed = True
+
+        if not refreshed:
+            return base_overview
+
+        _, rebuilt_overview = self._build_analysis_context_pack_outputs(
+            self._build_agent_analysis_artifacts(
+                code=code,
+                stock_name=stock_name,
+                market=market,
+                phase=phase,
+                initial_context=overlay_initial,
+                fundamental_context=overlay_fundamental,
+                query_id=query_id,
+                base_context=overlay_daily,
+                portfolio_context=portfolio_context,
+                analysis_target=analysis_target,
+            ),
+            report_language=report_language,
+            code=code,
+            query_id=query_id,
+        )
+        if not isinstance(rebuilt_overview, dict):
+            return base_overview
+        if isinstance(base_overview, dict) and "data_quality" in base_overview:
+            rebuilt_overview = dict(rebuilt_overview)
+            rebuilt_overview["data_quality"] = base_overview["data_quality"]
+            if "warnings" in base_overview:
+                rebuilt_overview["warnings"] = base_overview["warnings"]
+        return rebuilt_overview
 
     @staticmethod
     def _portfolio_market_symbol_candidates(code: str, target_market: str) -> List[str]:

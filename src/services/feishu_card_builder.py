@@ -376,6 +376,10 @@ def _build_stock_elements(s: Any, ui: Dict[str, str], *, show_stock_heading: boo
     if empty_news:
         detail_elems.append({"tag": "markdown", "content": f"<font color='orange'>{empty_news}</font>"})
 
+    degraded_dims = " ".join(_esc_md(getattr(s, "degraded_dimensions_disclosure", "")).splitlines()).strip()
+    if degraded_dims:
+        detail_elems.append({"tag": "markdown", "content": f"<font color='orange'>{degraded_dims}</font>"})
+
     for sec in list(getattr(s, "context_sections", ()) or ()):
         sec_lines = [f"**{_esc_md(sec.title)}**"] + [
             f"• {_esc_md(ln)}" for ln in (getattr(sec, "lines", ()) or ()) if ln

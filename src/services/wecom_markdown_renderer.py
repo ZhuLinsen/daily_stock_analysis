@@ -36,6 +36,17 @@ def _clean_text(val: object) -> str:
     return _LINE_BREAK_RE.sub(" ", text).strip()
 
 
+def _esc_disclosure_text(val: object) -> str:
+    text = _clean_text(val)
+    if not text:
+        return ""
+    text = text.replace("\\", "\\\\")
+    text = text.replace("<", "&lt;").replace(">", "&gt;")
+    for ch in ("*", "_", "`", "[", "]"):
+        text = text.replace(ch, f"\\{ch}")
+    return text
+
+
 def _utf8_bytes(text: str) -> int:
     return len(text.encode("utf-8"))
 
@@ -516,6 +527,8 @@ def _build_stock_sections(
         sec_lines.append(f'**{_clean_text(n.label)}**：<font color="comment">{_clean_text(n.value)}</font>')
     if getattr(s, "empty_news_disclosure", ""):
         sec_lines.append(f'<font color="warning">{_clean_text(s.empty_news_disclosure)}</font>')
+    if getattr(s, "degraded_dimensions_disclosure", ""):
+        sec_lines.append(f'<font color="warning">{_esc_disclosure_text(s.degraded_dimensions_disclosure)}</font>')
     sectors = [_clean_text(sec) for sec in (getattr(s, "sectors", ()) or ()) if _clean_text(sec)]
     if sectors:
         sec_lines.append(f'<font color="comment">{ui["boards"]}：{" / ".join(sectors)}</font>')

@@ -1920,11 +1920,13 @@ class HistoryService:
             AnalysisResult object or None
         """
         try:
+            from src.analysis_context_pack_overview import extract_analysis_context_pack_overview
             from src.analyzer import AnalysisResult
             from src.services.candlestick_evidence import extract_candlestick_patterns
             # Extract dashboard data if available
             dashboard = raw_result.get("dashboard", {})
             context_snapshot = parse_json_field(getattr(record, "context_snapshot", None))
+            analysis_context_pack_overview = extract_analysis_context_pack_overview(context_snapshot)
             news_result_count, news_result_count_known = persisted_news_result_state(
                 raw_result,
                 context_snapshot,
@@ -1975,6 +1977,7 @@ class HistoryService:
                 change_pct=raw_result.get("change_pct"),
                 model_used=raw_result.get("model_used"),
                 candlestick_patterns=candlestick_patterns,
+                analysis_context_pack_overview=analysis_context_pack_overview,
             )
             # These optional runtime markers are excluded from AnalysisResult.__init__.
             # Preserve unknown for historical reports that never recorded them.
@@ -2053,9 +2056,14 @@ class HistoryService:
             "",
         ]
 
+        from src.analysis_context_pack_overview import non_news_degraded_dimensions_disclosure
+
         news_disclosure = empty_news_disclosure(result, report_language)
         if news_disclosure:
             report_lines.extend([news_disclosure, ""])
+        degraded_disclosure = non_news_degraded_dimensions_disclosure(result, report_language)
+        if degraded_disclosure:
+            report_lines.extend([degraded_disclosure, ""])
 
         # ========== 舆情与基本面概览（放在最前面）==========
         intel = dashboard.get('intelligence') if isinstance(dashboard, dict) else None

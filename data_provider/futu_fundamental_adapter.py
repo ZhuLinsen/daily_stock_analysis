@@ -212,12 +212,23 @@ class FutuFundamentalAdapter:
             period = futu.PeriodType.DAY
         except Exception:
             period = "DAY"
-        payload, error = self._ok_payload(
-            self._fetcher.get_capital_flow(code, period_type=period, start=None, end=None)
-        )
-        if error:
-            result["errors"].append(f"capital_flow:{error}")
-        elif isinstance(payload, pd.DataFrame) and not payload.empty:
+        raw = self._fetcher.get_capital_flow(code, period_type=period, start=None, end=None)
+        if (
+            type(self._fetcher).__module__.startswith("data_provider.futu_fetcher")
+            and callable(getattr(self._fetcher, "get_last_capital_flow_outcome", None))
+        ):
+            attempted, sdk_error = self._fetcher.get_last_capital_flow_outcome()
+            if raw is None:
+                if attempted:
+                    result["errors"].append(f"capital_flow:{sdk_error or 'empty Futu response'}")
+                return
+            payload = raw
+        else:
+            payload, error = self._ok_payload(raw)
+            if error:
+                result["errors"].append(f"capital_flow:{error}")
+                return
+        if isinstance(payload, pd.DataFrame) and not payload.empty:
             result["capital_flow"] = {
                 "rows": payload.to_dict(orient="records"),
                 "latest": payload.iloc[-1].to_dict(),
@@ -248,7 +259,12 @@ class FutuFundamentalAdapter:
             result["belong_boards"] = boards
             result["source_chain"].extend(self._source("owner_plate"))
 
-    def get_fundamental_bundle(self, stock_code: str) -> Dict[str, Any]:
+    def get_fundamental_bundle(
+        self,
+        stock_code: str,
+        *,
+        _stage_sink: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         code = self._code(stock_code)
         result: Dict[str, Any] = {
             "status": "not_supported",
@@ -260,14 +276,40 @@ class FutuFundamentalAdapter:
             "source_chain": [],
             "errors": [],
         }
-        try:
-            self._profile(code, result)
-            self._financials(code, result)
-            self._dividends_and_splits(code, result)
-            self._capital_flow(code, result)
-            self._boards(code, result)
-        except Exception as exc:
-            result["errors"].append(f"futu_adapter:{type(exc).__name__}:{exc}")
+        for step_name, step_fn in (
+            ("profile", self._profile),
+            ("financials", self._financials),
+            ("dividends_and_splits", self._dividends_and_splits),
+            ("capital_flow", self._capital_flow),
+            ("owner_plate", self._boards),
+        ):
+            try:
+                step_fn(code, result)
+            except Exception as exc:
+                prefix = "capital_flow" if step_name == "capital_flow" else f"futu_adapter:{step_name}"
+                exc_name = type(exc).__name__
+                exc_tag = (
+                    f"TimeoutError({exc_name})"
+                    if isinstance(exc, TimeoutError) and "timeout" not in exc_name.lower()
+                    else exc_name
+                )
+                result["errors"].append(f"{prefix}:{exc_tag}:{exc}")
+            if step_name == "capital_flow" and isinstance(_stage_sink, dict):
+                cf_snapshot = (
+                    dict(result["capital_flow"]),
+                    [
+                        str(e)
+                        for e in result["errors"]
+                        if isinstance(e, str) and e.startswith("capital_flow:")
+                    ],
+                )
+                sink_lock = _stage_sink.get("lock")
+                if sink_lock is not None:
+                    with sink_lock:
+                        if not _stage_sink.get("closed"):
+                            _stage_sink["cf_snapshot"] = cf_snapshot
+                elif not _stage_sink.get("closed"):
+                    _stage_sink["cf_snapshot"] = cf_snapshot
         has_content = any(
             result[key]
             for key in ("growth", "earnings", "institution", "capital_flow", "belong_boards")
