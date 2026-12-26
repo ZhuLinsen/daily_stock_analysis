@@ -752,6 +752,98 @@ def test_chip_provider_diagnostics_and_short_disconnect_backoff(monkeypatch):
     assert request.call_count == 3
 
 
+@pytest.mark.parametrize("bad_date", ["2026-12-18", "2026-12-22", "", "bad-date"])
+def test_frozen_chip_date_skips_mismatched_sources_and_reuses_fallback(bad_date, monkeypatch):
+    from datetime import date
+
+    from src.agent.tools import data_tools
+    from src.services.history_loader import reset_frozen_target_date, set_frozen_target_date
+    from src.services.run_diagnostics import build_run_diagnostic_summary
+
+    get_chip_circuit_breaker().reset()
+    old = ChipDistribution(code="600519", date=bad_date, source="akshare", avg_cost=13)
+    valid = ChipDistribution(code="600519", date="2026-12-21 00:00:00", source="miaoxiang", avg_cost=11)
+    first = _ChipFetcher("AkshareFetcher", 0, old)
+    fallback = _ChipFetcher("MiaoxiangFetcher", 1, valid)
+    manager = DataFetcherManager([first, fallback])
+    token = set_frozen_target_date(date(2026, 12, 21))
+    try:
+        chip, diagnostics, _ = _run_with_chip_diagnostics(manager)
+        assert chip.source == "miaoxiang" and chip.date == "2026-12-21"
+        summary = build_run_diagnostic_summary(context_snapshot={"diagnostics": diagnostics})
+        assert "交易日" in summary["components"]["chip"]["message"]
+        monkeypatch.setattr(data_tools, "_get_fetcher_manager", lambda: manager)
+        with data_tools.agent_chip_scope(chip):
+            result = data_tools._handle_get_chip_distribution("SH600519")
+        assert result["source"] == "miaoxiang" and result["avg_cost"] == 11
+        assert first.calls == fallback.calls == 1
+    finally:
+        reset_frozen_target_date(token)
+
+
+def test_chip_series_selects_target_session_and_skips_invalid_profit_ratio(monkeypatch):
+    import sys
+    from datetime import date
+    from unittest.mock import Mock
+
+    import pandas as pd
+
+    from data_provider.akshare_fetcher import AkshareFetcher
+    from data_provider.miaoxiang_fetcher import MiaoxiangFetcher
+    from src.services.history_loader import reset_frozen_target_date, set_frozen_target_date
+
+    get_chip_circuit_breaker().reset()
+    frame = pd.DataFrame({
+        "日期": ["2026-12-21", "2026-12-22"], "平均成本": [12, 18],
+        "获利比例": [0.9, 0.2], "90集中度": [0.3, 0.4], "70集中度": [0.1, 0.2],
+    })
+    monkeypatch.setitem(sys.modules, "akshare", SimpleNamespace(stock_cyq_em=lambda symbol: frame))
+    ak = object.__new__(AkshareFetcher)
+    ak._set_random_user_agent = Mock()
+    ak._enforce_rate_limit = Mock()
+    mx = object.__new__(MiaoxiangFetcher)
+    mx._query_tables = Mock(return_value=[{
+        "table": {
+            "headName": ["2026-12-22(日)", "2026-12-21(日)"],
+            "平均成本": [13, 11], "获利比例": ["12%", "0.5％"],
+            "90%筹码集中度": ["20%", "15%"], "70%筹码集中度": ["12%", "10%"],
+        },
+    }])
+    manager = DataFetcherManager([ak, mx])
+    token = set_frozen_target_date(date(2026, 12, 21))
+    try:
+        chip, _, _ = _run_with_chip_diagnostics(manager)
+        assert chip.source == "akshare" and chip.avg_cost == 12
+        frame.loc[0, "获利比例"] = 1.2
+        chip, _, _ = _run_with_chip_diagnostics(manager)
+        assert chip.source == "miaoxiang" and chip.avg_cost == 11
+        assert chip.date == "2026-12-21"
+        assert chip.profit_ratio == pytest.approx(0.005)
+    finally:
+        reset_frozen_target_date(token)
+
+
+def test_frozen_chip_date_rejects_stale_tool_refetch(monkeypatch):
+    from datetime import date
+
+    from src.agent.tools import data_tools
+    from src.services.history_loader import reset_frozen_target_date, set_frozen_target_date
+
+    get_chip_circuit_breaker().reset()
+    stale = ChipDistribution(code="600519", date="2026-12-18", source="akshare", avg_cost=13)
+    provider = _ChipFetcher("AkshareFetcher", 0, stale)
+    manager = DataFetcherManager([provider])
+    monkeypatch.setattr(data_tools, "_get_fetcher_manager", lambda: manager)
+    token = set_frozen_target_date(date(2026, 12, 21))
+    try:
+        with patch("src.config.get_config", return_value=SimpleNamespace(enable_chip_distribution=True)):
+            with data_tools.agent_chip_scope(stale):
+                assert "error" in data_tools._handle_get_chip_distribution("600519")
+        assert provider.calls == 1
+    finally:
+        reset_frozen_target_date(token)
+
+
 def test_chip_scope_reuses_only_matching_success_and_resets(monkeypatch):
     from datetime import date
     from unittest.mock import Mock

@@ -1267,6 +1267,7 @@ def _chip_component(runs: List[Dict[str, Any]], skipped: Dict[str, Any]) -> Opti
     reasons = {
         "PermissionDenied": "接口权限不足",
         "PermissionCooldown": "权限不足，接口冷却中",
+        "ChipDateMismatch": "交易日不匹配或日期缺失",
         "ConnectionFailure": "连接中断或超时",
         "CircuitOpen": "暂时熔断，跳过请求",
         "NotConfigured": "未配置",
