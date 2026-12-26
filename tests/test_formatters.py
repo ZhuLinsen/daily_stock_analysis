@@ -442,6 +442,136 @@ class TestNotificationMarkdownFormatters(unittest.TestCase):
         self.assertIn("• 收盘价 23.50 · 昨收 23.10 · 开盘 23.20 · 最高 24.10", feishu_snapshot)
         self.assertIn("最低 23.00 · 涨跌幅 +1.73%", feishu_snapshot)
 
+    def test_format_feishu_markdown_blocks_separates_wide_rows_and_protects_commonmark_fences(self):
+        from src.formatters import format_feishu_markdown_blocks
+
+        text = (
+            "  Intro\n\n"
+            "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(亿) |\n"
+            "|------|------|--------|------|------|------|------|-----------|\n"
+            "| 上证指数 | 3000.62 | 🔴 +1.25% | 2988.10 | 3012.45 | 2985.00 | 0.92% | 4521.30 |\n"
+            "| 深证成指 | 9500.18 | 🔴 +1.68% | 9410.00 | 9540.20 | 9395.50 | 1.54% | 5810.45 |\n"
+            "  - 备注\n\n"
+            "~~~python\n"
+            "# keep verbatim\n"
+            "- keep verbatim\n"
+            "~~~\n\n"
+            "  ```python\n"
+            "  # indented fence\n"
+            "  ```\n"
+        )
+        blocks = format_feishu_markdown_blocks(text)
+        rejoined = "".join(f"{sep}{block}" for sep, block in blocks)
+        self.assertEqual(rejoined, format_feishu_markdown(text))
+
+        block_texts = [block for _, block in blocks]
+        self.assertEqual(block_texts[0], "Intro")
+        self.assertTrue(block_texts[1].startswith("• **上证指数**\n  "))
+        self.assertTrue(block_texts[2].startswith("• **深证成指**\n  "))
+        self.assertNotIn("备注", block_texts[2])
+        self.assertEqual(block_texts[3], "  - 备注")
+        self.assertEqual(block_texts[4], "~~~python\n# keep verbatim\n- keep verbatim\n~~~")
+        self.assertEqual(block_texts[5], "  ```python\n  # indented fence\n  ```")
+
+    def test_feishu_fence_scanner_handles_tilde_lengths_literal_placeholders_and_leaves_slack_unchanged(self):
+        from src.formatters import format_feishu_markdown_blocks, format_slack_mrkdwn
+
+        # 1. Slack mrkdwn only recognizes backticks; tilde fences must still escape <!here>.
+        self.assertEqual(
+            format_slack_mrkdwn("~~~\n<!here>\n~~~"),
+            "~~~\n&lt;!here&gt;\n~~~",
+        )
+
+        # 2. A 4-tilde fence is not closed by a 3-tilde line inside it, and an unclosed
+        #    4-tilde fence is not falsely closed by 3 tildes.
+        nested_tilde = "~~~~markdown\n~~~\n# inside\n~~~~"
+        blocks = format_feishu_markdown_blocks(nested_tilde)
+        self.assertEqual(blocks, [("", nested_tilde)])
+        self.assertEqual(format_feishu_markdown(nested_tilde), nested_tilde)
+
+        unclosed_tilde = "~~~~markdown\n~~~\n# outside"
+        self.assertIn("**outside**", format_feishu_markdown(unclosed_tilde))
+
+        # 3. Literal @@DSA_FENCED_CODE_BLOCK_0@@ after a fenced block must stay untouched.
+        literal_marker = "```python\nx = 1\n```\n\n@@DSA_FENCED_CODE_BLOCK_0@@"
+        marker_blocks = format_feishu_markdown_blocks(literal_marker)
+        self.assertEqual(
+            marker_blocks,
+            [("", "```python\nx = 1\n```"), ("\n\n", "@@DSA_FENCED_CODE_BLOCK_0@@")],
+        )
+        self.assertEqual(format_feishu_markdown(literal_marker), literal_marker)
+
+    def test_format_feishu_markdown_tree_preserves_text_and_ignores_dividers_inside_fences(self):
+        from src.formatters import format_feishu_markdown_tree
+
+        sample = (
+            "# 日报标题\n\n"
+            "---\n\n"
+            "## 🟢 民生银行 (600016)\n\n"
+            "~~~yaml\n"
+            "---\n"
+            "# fence comment must not split section\n"
+            "stop_loss: 26.25\n"
+            "~~~\n\n"
+            "| 点位 | 价格 |\n"
+            "|---|---|\n"
+            "| 止损位 | 26.25 |\n\n"
+            "---\n\n"
+            "## 🟢 日照港 (600017)\n\n"
+            "• 观望"
+        )
+        nodes = format_feishu_markdown_tree(sample)
+        # Heading sections (# -> ##) outrank horizontal dividers: Header, 600016 (incl. fenced ---), and 600017.
+        self.assertEqual(len(nodes), 3)
+        reconstructed = nodes[0].text + "".join(f"{n.sep}{n.text}" for n in nodes[1:])
+        self.assertEqual(reconstructed, format_feishu_markdown(sample))
+        self.assertIn("**🟢 民生银行 (600016)**", nodes[1].text)
+        self.assertIn("• 止损位：26.25", nodes[1].text)
+        self.assertNotIn("600017", nodes[1].text)
+        self.assertFalse(nodes[1].text.endswith("────────"))
+        self.assertIn("────────", nodes[1].sep)
+        self.assertIn("────────", nodes[2].sep)
+
+    def test_format_feishu_markdown_tree_keeps_embedded_headings_inside_divider_delimited_sections(self):
+        from src.formatters import format_feishu_markdown_tree
+
+        for embedded_news in (
+            "简报\n## 公告摘要\n正文内容",
+            "简报\n公告摘要\n===\n正文内容",
+            "简报\n# 公告摘要\n正文内容",
+        ):
+            sample = (
+                "# 🎯 2026-12-20 决策仪表盘\n\n"
+                "---\n\n"
+                "## 🟢 测试股票00 (600000)\n\n"
+                "• 止损位：18.00\n\n"
+                "---\n\n"
+                "## 🟢 测试股票16 (600016)\n\n"
+                "### 📰 重要信息\n\n"
+                f"**📢 最新消息**: {embedded_news}\n\n"
+                "### 🎯 作战计划\n\n"
+                "| 点位 | 价格 |\n"
+                "|---|---|\n"
+                "| 止损位 | 26.25 |\n\n"
+                "---\n\n"
+                "## 🟢 测试股票17 (600017)\n\n"
+                "• 止损位：20.00\n\n"
+                "---\n\n"
+                "*报告生成时间：2026-12-20 12:00:00*"
+            )
+            nodes = format_feishu_markdown_tree(sample)
+            self.assertEqual(len(nodes), 4)
+            reconstructed = nodes[0].text + "".join(f"{n.sep}{n.text}" for n in nodes[1:])
+            self.assertEqual(reconstructed, format_feishu_markdown(sample))
+            self.assertIn("**🟢 测试股票16 (600016)**", nodes[2].text)
+            self.assertIn("• 止损位：26.25", nodes[2].text)
+            self.assertFalse(nodes[2].text.endswith("────────"))
+            self.assertEqual(len(nodes[3].children), 2)
+            self.assertIn("**🟢 测试股票17 (600017)**", nodes[3].children[0].text)
+            self.assertNotIn("报告生成时间", nodes[3].children[0].text)
+            self.assertIn("报告生成时间", nodes[3].children[1].text)
+            self.assertIn("────────", nodes[3].children[1].sep)
+
     def test_feishu_formatter_preserves_empty_table_cells(self):
         text = (
             "| Header1 | Header2 | Header3 |\n"

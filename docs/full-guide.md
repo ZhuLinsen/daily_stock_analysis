@@ -1297,6 +1297,8 @@ WECOM_AIBOT_PUSH_CHAT_ID=          # 主动推送目标会话 chatid（单聊=�
 
 ### 飞书
 
+飞书和 Lark 的 Stream 会话回复在使用普通交互卡片时，会先转换完整表格，再按标题层级（含 ATX `#` 与 Setext `===`/`---`）、分隔线章节、段落、宽表微卡片记录、闭合代码块与行逐级分页（单页可容纳的个股章节、宽表微卡片记录与闭合代码块保持完整，跨页时整块移至下一页）。每页正文受 `FEISHU_MAX_BYTES` 限制，含转义和 @ 提及的卡片请求体另限 30,000 字节。分页优先保留页码；仅在预留页码会拆开原本可完整放下的章节、记录或单行时省略页码，只有单个章节、记录或单行本身超过预算时才向下一级或字符边界拆分。若连单个字符都放不下，发送前会返回失败。
+
 Webhook 和 App Bot 交互卡片可附带 Web 工作台按钮。优先读取 `FEISHU_CARD_WEB_URL`，留空时读取 `DSA_WEB_URL`。填写收件人可访问的 `http://` 或 `https://` 地址，两项均清空即可停用按钮。`FEISHU_MAX_BYTES` 控制每页正文预算。分页还会检查完整 JSON 请求体，Webhook 限为 20,000 字节，App Bot 限为 30,000 字节。若工作台 URL 过长导致卡片无法分页，发送时会省略按钮。[飞书自定义机器人指南](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot) · [飞书消息 API](https://open.feishu.cn/document/server-docs/im-v1/message/create)
 
 > ⚠️ **关键区分**：`FEISHU_WEBHOOK_SECRET`（Webhook 签名密钥）和 `FEISHU_APP_SECRET`（飞书应用 Secret）是两个完全不同的配置，不能互换。
