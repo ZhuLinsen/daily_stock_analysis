@@ -191,6 +191,22 @@ describe('ReportDiagnostics', () => {
     expect(screen.getAllByText('正常')).toHaveLength(3);
   });
 
+  it('separates chip fallback success from a missing initial block', () => {
+    render(<ReportDiagnostics
+      summary={{
+        ...diagnosticSummary,
+        components: { chip: { key: 'chip', label: '筹码分布', status: 'degraded',
+          message: 'Tushare 权限不足，AkShare 获取成功', details: { successfulSources: ['AkShare'] } } },
+      }}
+      overview={inputs([{ key: 'chip', label: '筹码', status: 'missing', warnings: [], missingReasons: [] }])}
+    />);
+    fireEvent.click(screen.getByText('运行状态'));
+    expect(screen.getByText('已获取')).toBeVisible();
+    expect(screen.getByText('初始输入无筹码')).toBeVisible();
+    expect(screen.queryByText('未进入分析')).toBeNull();
+    expect(screen.queryByText('筹码')).toBeNull();
+  });
+
   it('shows provider reasons when chip data is unavailable', () => {
     const message = 'Tushare 接口权限不足，AkShare 连接中断或超时，东方财富妙想 未配置 MX_APIKEY';
     render(<ReportDiagnostics summary={{
