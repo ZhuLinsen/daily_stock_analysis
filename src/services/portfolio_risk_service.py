@@ -9,10 +9,11 @@ from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.config import Config, get_config
+from src.core.trading_calendar import cn_trading_days_between
 from src.repositories.portfolio_repo import PortfolioRepository
 from src.services.decision_signal_service import DecisionSignalService
 from src.services.decision_signal_summary import summarize_decision_signal
-from src.services.portfolio_service import PortfolioService
+from src.services.portfolio_service import VALID_COST_METHODS, PortfolioService
 
 logger = logging.getLogger(__name__)
 
@@ -231,6 +232,13 @@ class PortfolioRiskService:
         lookback_days: int,
         include_realtime: bool,
     ) -> None:
+        """回补回撤窗口内缺失的快照行。
+
+        只写快照（``replay_daily_snapshot``），不覆盖最新持仓缓存；仅回补 A 股
+        交易日且不早于账户首个事件日，两种成本法对称补齐（账本失效会同时删掉
+        fifo/avg，只补一种会留下永久缺口）。``cost_method`` / ``include_realtime``
+        保留用于接口兼容，回补固定使用历史收盘口径。
+        """
         if lookback_days <= 0:
             return
 
@@ -242,43 +250,43 @@ class PortfolioRiskService:
         if start_date > as_of_date:
             return
 
-        existing_rows = self.repo.list_daily_snapshots_for_risk(
-            as_of=as_of_date,
-            cost_method=cost_method,
-            account_id=account_id,
-            lookback_days=lookback_days,
-        )
         if account_id is not None:
-            existing_dates = {row.snapshot_date for row in existing_rows if int(row.account_id) == int(account_id)}
-            current_date = start_date
-            while current_date <= as_of_date:
-                if current_date not in existing_dates:
-                    self.portfolio_service.get_portfolio_snapshot(
-                        account_id=account_id,
-                        as_of=current_date,
-                        cost_method=cost_method,
-                        include_realtime=include_realtime,
-                    )
-                    existing_dates.add(current_date)
-                current_date += timedelta(days=1)
+            account = self.repo.get_account(account_id, include_inactive=False)
+            accounts = [account] if account is not None else []
+        else:
+            accounts = list(self.repo.list_accounts(include_inactive=False))
+        if not accounts:
             return
 
-        account_ids = [int(account.id) for account in self.repo.list_accounts(include_inactive=False)]
-        if not account_ids:
+        target_dates = [
+            day for day in cn_trading_days_between(start_date, as_of_date) if day <= as_of_date
+        ]
+        if not target_dates:
             return
-        existing_pairs = {(int(row.account_id), row.snapshot_date) for row in existing_rows}
-        current_date = start_date
-        while current_date <= as_of_date:
-            if not all((aid, current_date) in existing_pairs for aid in account_ids):
-                self.portfolio_service.get_portfolio_snapshot(
-                    account_id=None,
-                    as_of=current_date,
-                    cost_method=cost_method,
-                    include_realtime=include_realtime,
-                )
-                for aid in account_ids:
-                    existing_pairs.add((aid, current_date))
-            current_date += timedelta(days=1)
+
+        for account in accounts:
+            first_activity = self.repo.get_first_activity_date(
+                account_id=int(account.id), as_of=as_of_date
+            )
+            if first_activity is None:
+                continue
+            for method in sorted(VALID_COST_METHODS):
+                existing_dates = {
+                    row.snapshot_date
+                    for row in self.repo.list_daily_snapshots(
+                        date_from=start_date,
+                        date_to=as_of_date,
+                        cost_method=method,
+                        account_id=int(account.id),
+                    )
+                }
+                for day in target_dates:
+                    if day < first_activity or day in existing_dates:
+                        continue
+                    self.portfolio_service.replay_daily_snapshot(
+                        account=account, as_of=day, cost_method=method
+                    )
+                    existing_dates.add(day)
 
     def _resolve_backfill_start_date(
         self,

@@ -1014,6 +1014,38 @@ class PortfolioRepository:
                     identities.append(identity)
             return identities
 
+    def list_accounts_missing_position_cache(self) -> List[int]:
+        """活跃、有账本事件但持仓缓存为空的账户 id。
+
+        账本写入会整账户清空持仓缓存（``_invalidate_account_cache_in_session``），
+        清空到回填之间的窗口内读方会把空表当成「无持仓」。此方法供读方识别该
+        状态并先行回填，避免订阅/信号链路误判。
+        """
+        with self.db.get_session() as session:
+            account_ids = [
+                int(value)
+                for value in session.execute(
+                    select(PortfolioAccount.id).where(PortfolioAccount.is_active.is_(True))
+                ).scalars().all()
+            ]
+            cached_ids = {
+                int(value)
+                for value in session.execute(
+                    select(PortfolioPosition.account_id)
+                    .where(PortfolioPosition.quantity > 0)
+                    .distinct()
+                ).scalars().all()
+            }
+
+        missing: List[int] = []
+        for account_id in account_ids:
+            if account_id in cached_ids:
+                continue
+            if self.earliest_event_date(account_id) is None:
+                continue
+            missing.append(account_id)
+        return missing
+
     # ------------------------------------------------------------------
     # Snapshot / position cache
     # ------------------------------------------------------------------

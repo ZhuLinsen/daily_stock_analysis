@@ -185,7 +185,19 @@ class QmtDealService:
             ):
                 result["cash_entries"] += 1
 
+        if result["inserted_count"] > 0 and result["account_id"] is not None:
+            self._refresh_position_cache(account_id=int(result["account_id"]))
+
         return result
+
+    def _refresh_position_cache(self, *, account_id: int) -> None:
+        """批量入账后一次性回填持仓缓存，避免清空窗口内读方误判为无持仓。"""
+        try:
+            self.portfolio_service.refresh_position_cache(account_id=account_id)
+        except Exception:
+            logger.exception(
+                "[QmtDeal] account_id=%s position cache refresh failed", account_id
+            )
 
     def _record_balancing_cash(self, deal: Dict[str, Any], *, account_id: int, account: str) -> bool:
         """为刚入账的成交配平等额反向现金流水，使现金余额恒 0。

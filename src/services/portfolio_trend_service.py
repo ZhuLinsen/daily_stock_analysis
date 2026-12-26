@@ -166,3 +166,59 @@ class PortfolioTrendService:
             written, day.isoformat(), len(accounts),
         )
         return {"trade_date": day.isoformat(), "accounts": len(accounts), "snapshots": written}
+
+    def backfill_recent_gaps(
+        self,
+        *,
+        end: Optional[date] = None,
+        start: Optional[date] = None,
+        lookback_days: int = 30,
+    ) -> Dict[str, Any]:
+        """回补窗口内缺失的交易日快照（fifo + avg），用于调度漏跑后的自愈。
+
+        只写快照行（``replay_daily_snapshot``），不覆盖最新持仓缓存；非交易日与
+        账户首个事件日之前的日期一律跳过。``start`` 缺省时按 ``lookback_days``
+        自然日回推。
+        """
+        end_date = end or date.today()
+        start_date = start or (end_date - timedelta(days=max(1, int(lookback_days)) - 1))
+        if start_date > end_date:
+            return {"end": end_date.isoformat(), "written": 0, "truncated": False}
+        accounts = [item for item in self.repo.list_accounts() if item.is_active]
+        target_dates = [
+            day for day in cn_trading_days_between(start_date, end_date) if day <= end_date
+        ]
+        written = 0
+        truncated = False
+        for account in accounts:
+            earliest = self.repo.earliest_event_date(account.id)
+            if earliest is None:
+                continue
+            for method in sorted(_VALID_COST_METHODS):
+                existing = {
+                    row.snapshot_date
+                    for row in self.repo.list_daily_snapshots(
+                        date_from=start_date,
+                        date_to=end_date,
+                        cost_method=method,
+                        account_id=account.id,
+                    )
+                }
+                for day in target_dates:
+                    if day < earliest or day in existing:
+                        continue
+                    if written >= BACKFILL_ACCOUNT_DAY_LIMIT:
+                        truncated = True
+                        break
+                    self.portfolio_service.replay_daily_snapshot(
+                        account=account, as_of=day, cost_method=method
+                    )
+                    existing.add(day)
+                    written += 1
+                if truncated:
+                    break
+            if truncated:
+                break
+        if written:
+            logger.info("[PortfolioTrend] healed %d missing snapshots", written)
+        return {"end": end_date.isoformat(), "written": written, "truncated": truncated}

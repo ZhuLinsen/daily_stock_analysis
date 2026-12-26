@@ -1074,6 +1074,7 @@ class DecisionSignalService:
         return "minimal"
 
     def _cached_holding_identities(self, *, account_id: Optional[int]) -> set[Tuple[str, str]]:
+        self._heal_position_cache()
         identities = self.portfolio_repo.list_cached_position_identities(account_id=account_id)
         normalized: set[Tuple[str, str]] = set()
         for market, symbol in identities:
@@ -1082,6 +1083,32 @@ class DecisionSignalService:
             market_norm = self._normalize_market(market)
             normalized.add((market_norm, self._normalize_stock_code(symbol, market=market_norm)))
         return normalized
+
+    def _heal_position_cache(self) -> None:
+        """持仓缓存被账本写入清空时先回填，避免把空表当成「无持仓」。
+
+        仅在「账户有账本事件但缓存为空」这一失效状态下写库；正常状态不触发。
+        """
+        try:
+            missing = self.portfolio_repo.list_accounts_missing_position_cache()
+        except Exception:
+            logger.warning("持仓缓存状态检查失败，跳过回填", exc_info=True)
+            return
+        if not missing:
+            return
+        from src.services.portfolio_service import PortfolioService
+
+        service = PortfolioService(repo=self.portfolio_repo)
+        for missing_account_id in missing:
+            logger.warning(
+                "持仓缓存为空但账户有事件，回填 account_id=%s", missing_account_id
+            )
+            try:
+                service.refresh_position_cache(account_id=missing_account_id)
+            except Exception:
+                logger.warning(
+                    "持仓缓存回填失败 account_id=%s", missing_account_id, exc_info=True
+                )
 
     @classmethod
     def _stock_filter_codes(

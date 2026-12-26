@@ -389,7 +389,7 @@ class PortfolioPr2TestCase(unittest.TestCase):
         aid = account["id"]
         self.service.record_cash_ledger(
             account_id=aid,
-            event_date=date(2026, 1, 1),
+            event_date=date(2026, 1, 5),
             direction="in",
             amount=20000,
             currency="CNY",
@@ -397,17 +397,17 @@ class PortfolioPr2TestCase(unittest.TestCase):
         self.service.record_trade(
             account_id=aid,
             symbol="600519",
-            trade_date=date(2026, 1, 1),
+            trade_date=date(2026, 1, 5),
             side="buy",
             quantity=100,
             price=100,
             market="cn",
             currency="CNY",
         )
-        self._save_close("600519", date(2026, 1, 1), 100.0)
-        self._save_close("600519", date(2026, 1, 2), 70.0)
+        self._save_close("600519", date(2026, 1, 5), 100.0)
+        self._save_close("600519", date(2026, 1, 6), 70.0)
 
-        report = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
+        report = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 6), cost_method="fifo")
         self.assertGreaterEqual(report["drawdown"]["series_points"], 2)
         self.assertGreater(report["drawdown"]["max_drawdown_pct"], 10.0)
         self.assertTrue(report["drawdown"]["alert"])

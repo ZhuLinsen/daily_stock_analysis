@@ -63,7 +63,9 @@ class QmtQuotesService:
         """全部活跃资金账户的沪深持仓（自动剔除港/美、场外基金、北交所）。"""
         from src.repositories.portfolio_repo import PortfolioRepository
 
-        identities = PortfolioRepository(self.db).list_cached_position_identities()
+        repo = PortfolioRepository(self.db)
+        self._heal_position_cache(repo)
+        identities = repo.list_cached_position_identities()
         symbols: Set[str] = set()
         for market, symbol in identities:
             if str(market or "").lower() != "cn":
@@ -72,6 +74,30 @@ class QmtQuotesService:
             if qmt_symbol:
                 symbols.add(qmt_symbol)
         return sorted(symbols)
+
+    def _heal_position_cache(self, repo: Any) -> None:
+        """持仓缓存被账本写入清空时先回填，避免把空表当成「无持仓」。
+
+        仅在「账户有账本事件但缓存为空」这一失效状态下写库；正常状态不触发。
+        """
+        from src.services.portfolio_service import PortfolioService
+
+        try:
+            missing = repo.list_accounts_missing_position_cache()
+        except Exception:
+            logger.exception("[QMT订阅] 持仓缓存状态检查失败")
+            return
+        if not missing:
+            return
+        service = PortfolioService(repo=repo)
+        for account_id in missing:
+            logger.warning(
+                "[QMT订阅] 持仓缓存为空但账户有事件，回填 account_id=%s", account_id
+            )
+            try:
+                service.refresh_position_cache(account_id=account_id)
+            except Exception:
+                logger.exception("[QMT订阅] 持仓缓存回填失败 account_id=%s", account_id)
 
     def list_alert_symbols(self) -> List[str]:
         """启用中告警规则的沪深标的（single_symbol 直取；watchlist 展开自选股）。"""

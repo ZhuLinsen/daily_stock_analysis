@@ -286,23 +286,36 @@ def build_portfolio_snapshot_background_tasks(config: Config) -> List[Dict[str, 
     交易日为全部活跃账户生成 fifo/avg 两种成本法的当日快照。
     """
     from src.services.portfolio_trend_service import PortfolioTrendService
-    state = {"date": None}
+    state = {"date": None, "fail_day": None, "failures": 0}
 
     def task() -> None:
         now = datetime.now()
-        hhmm = getattr(config, "portfolio_snapshot_time", "20:05")
-        if now.strftime("%H:%M") != hhmm or state["date"] == now.date():
+        today = now.date()
+        if state["date"] == today:
+            return
+        hhmm = str(getattr(config, "portfolio_snapshot_time", "20:05"))
+        # 到点后首次轮询即执行：进程重启或漏跑可补跑，不再要求精确分钟匹配
+        if now.strftime("%H:%M") < hhmm:
+            return
+        if state["fail_day"] != today:
+            state["fail_day"] = today
+            state["failures"] = 0
+        if state["failures"] >= 3:
             return
         # 仅 A 股交易日运行（exchange-calendars 不可用时 fail-open 视为交易日）
-        if not _is_cn_trading_day(now.date()):
-            logger.info("Skip portfolio snapshot on non-trading day %s", now.date())
+        if not _is_cn_trading_day(today):
+            state["date"] = today
+            logger.info("Skip portfolio snapshot on non-trading day %s", today)
             return
         try:
-            result = PortfolioTrendService().run_daily_snapshot(trade_date=now.date())
-            state["date"] = now.date()
-            logger.info("[PortfolioSnapshot] scheduled run ok: %s", result)
+            service = PortfolioTrendService()
+            result = service.run_daily_snapshot(trade_date=today)
+            healed = service.backfill_recent_gaps(end=today)
+            state["date"] = today
+            logger.info("[PortfolioSnapshot] scheduled run ok: %s healed=%s", result, healed)
             return True
         except Exception as exc:
+            state["failures"] += 1
             logger.exception("Portfolio daily snapshot failed")
             return task_failed(exc)
 

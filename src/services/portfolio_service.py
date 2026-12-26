@@ -842,6 +842,41 @@ class PortfolioService:
         )
         return snapshot
 
+    def refresh_position_cache(
+        self,
+        *,
+        account_id: int,
+        as_of: Optional[date] = None,
+        cost_methods: Optional[Iterable[str]] = None,
+        include_realtime: bool = True,
+    ) -> None:
+        """重放并只回填持仓/批次缓存，不写每日快照。
+
+        账本写入会整账户清空持仓缓存（见
+        ``PortfolioRepository._invalidate_account_cache_in_session``），批量写入
+        完成后调用本方法一次性回填，避免读方在清空窗口内把空表当成「无持仓」。
+        """
+        account = self._require_active_account(account_id)
+        as_of_date = as_of or date.today()
+        methods = [
+            self._normalize_cost_method(item)
+            for item in (cost_methods or sorted(VALID_COST_METHODS))
+        ]
+        for method in methods:
+            snapshot = self._replay_account(
+                account=account,
+                as_of_date=as_of_date,
+                cost_method=method,
+                include_realtime=include_realtime,
+            )
+            self.repo.replace_positions_and_lots(
+                account_id=account.id,
+                cost_method=method,
+                positions=snapshot["positions_cache"],
+                lots=snapshot["lots_cache"],
+                valuation_currency=account.base_currency,
+            )
+
     def refresh_fx_rates(
         self,
         *,
