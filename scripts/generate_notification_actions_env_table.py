@@ -41,8 +41,8 @@ class EnvTableRow:
     default: str
 
 
-def load_daily_analysis_env(workflow_path: Path = WORKFLOW_PATH) -> dict[str, str]:
-    """Load the env block from the daily analysis workflow."""
+def _load_analysis_step(workflow_path: Path) -> dict:
+    """Read the step containing both Actions mappings and runtime defaults."""
 
     workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
     steps = workflow["jobs"]["analyze"]["steps"]
@@ -53,7 +53,18 @@ def load_daily_analysis_env(workflow_path: Path = WORKFLOW_PATH) -> dict[str, st
             f"Expected 00-daily-analysis.yml job analyze to include a step named "
             f"{ANALYZE_STEP_NAME!r}; available step names: {available_step_names}"
         )
-    return analyze_step["env"]
+    return analyze_step
+
+
+def load_daily_analysis_env(workflow_path: Path = WORKFLOW_PATH) -> dict[str, str]:
+    """Load the env block from the daily analysis workflow."""
+    return _load_analysis_step(workflow_path)["env"]
+
+
+def _runtime_defaults(script: str) -> dict[str, str]:
+    """Read literal same-key fallbacks applied after DSA_ENV_FILE, without running shell code."""
+    pattern = r'^[ \t]*export ([A-Z_][A-Z0-9_]*)="\$\{\1:-([^"$`{}\\\n]+)\}"[ \t]*$'
+    return dict(re.findall(pattern, script, re.MULTILINE))
 
 
 def _ordered_unique(values: Iterable[str]) -> tuple[str, ...]:
@@ -108,8 +119,11 @@ def _markdown_cell(value: str) -> str:
     return value.replace("|", "\\|").replace("\n", " ").strip()
 
 
-def build_notification_actions_env_rows(env: dict[str, str]) -> list[EnvTableRow]:
+def build_notification_actions_env_rows(
+    env: dict[str, str], runtime_defaults: dict[str, str] | None = None,
+) -> list[EnvTableRow]:
     """Build rows for notification keys that are explicitly mapped in Actions."""
+    runtime_defaults = runtime_defaults or {}
 
     metadata = _key_metadata()
     rows: list[EnvTableRow] = []
@@ -118,13 +132,16 @@ def build_notification_actions_env_rows(env: dict[str, str]) -> list[EnvTableRow
             continue
         expression = str(env[key])
         tier, channels = metadata[key]
+        default = _extract_default(expression)
+        if default in ("-", "empty") and key in runtime_defaults:
+            default = f"`{runtime_defaults[key]}`"
         rows.append(
             EnvTableRow(
                 key=key,
                 tier=tier,
                 channels=channels,
                 source=classify_actions_source(expression, key),
-                default=_extract_default(expression),
+                default=default,
             )
         )
     return rows
@@ -198,9 +215,11 @@ def validate_required_mappings(env: dict[str, str]) -> None:
 
 
 def generate_table() -> str:
-    env = load_daily_analysis_env()
+    step = _load_analysis_step(WORKFLOW_PATH)
+    env = step["env"]
     validate_required_mappings(env)
-    return render_markdown_table(build_notification_actions_env_rows(env))
+    defaults = _runtime_defaults(step["run"])
+    return render_markdown_table(build_notification_actions_env_rows(env, defaults))
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -6,6 +6,7 @@ from pathlib import Path
 import yaml
 
 from scripts.generate_notification_actions_env_table import (
+    _runtime_defaults,
     extract_managed_block,
     generate_table,
     normalize_markdown_block,
@@ -84,6 +85,16 @@ def test_daily_analysis_keeps_deferred_behavior_switches_unmapped() -> None:
 
     for key in P0_EXCLUDED_BEHAVIOR_SWITCHES:
         assert key not in env
+
+
+def test_notification_defaults_only_read_literal_same_key_exports() -> None:
+    script = """
+    export TTL="${TTL:-0}"
+    export OTHER="${TTL:-1}"
+    export DYNAMIC="${DYNAMIC:-$(echo 2)}"
+    # export COMMENT="${COMMENT:-3}"
+    """
+    assert _runtime_defaults(script) == {"TTL": "0"}
 
 
 def test_notification_actions_env_table_matches_generated_output() -> None:

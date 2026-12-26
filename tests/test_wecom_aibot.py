@@ -697,7 +697,7 @@ class TestConfigChain:
             get_registered_field_keys,
         )
 
-        env_example = Path(__file__).resolve().parents[1] / ".env.example"
+        env_example = Path(__file__).resolve().parents[1] / "docs" / "env-reference.md"
         active = {
             m.group(1)
             for line in env_example.read_text(encoding="utf-8").splitlines()

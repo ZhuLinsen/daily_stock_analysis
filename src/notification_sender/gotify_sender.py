@@ -120,7 +120,7 @@ class GotifySender:
                     endpoint,
                     response.text,
                     response=response,
-                    extra_secrets=(self._gotify_token,),
+                    extra_secrets=(self._gotify_url, self._gotify_token),
                     max_len=300,
                 ),
             )

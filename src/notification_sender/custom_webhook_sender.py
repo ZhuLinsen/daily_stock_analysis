@@ -957,10 +957,11 @@ class CustomWebhookSender:
                     )
                 )
             except Exception as exc:
+                safe_exc = self._sanitize_exception_for_log(url, exc)
                 attempts.append({
                     "channel": "custom",
                     "success": False,
-                    "message": f"自定义 Webhook {index + 1} 测试异常: {exc}",
+                    "message": f"自定义 Webhook {index + 1} 测试异常: {safe_exc}",
                     "target": url,
                     "error_code": self._classify_custom_webhook_exception(exc)[0],
                     "stage": "notification_send",
@@ -997,10 +998,11 @@ class CustomWebhookSender:
             )
         except Exception as exc:
             error_code, retryable = self._classify_custom_webhook_exception(exc)
+            safe_exc = self._sanitize_exception_for_log(url, exc)
             return {
                 "channel": "custom",
                 "success": False,
-                "message": f"自定义 Webhook {index + 1} 测试失败: {exc}",
+                "message": f"自定义 Webhook {index + 1} 测试失败: {safe_exc}",
                 "target": url,
                 "error_code": error_code,
                 "stage": "notification_send",

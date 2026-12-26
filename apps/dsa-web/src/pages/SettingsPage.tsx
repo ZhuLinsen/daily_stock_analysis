@@ -241,7 +241,6 @@ const ESSENTIAL_SETTING_KEYS = new Set([
   'STOCK_LIST',
   'REPORT_LANGUAGE',
   'MARKET_REVIEW_ENABLED',
-  'LLM_CHANNELS',
   'MODELFLARE_KEY',
   'AIHUBMIX_KEY',
   'GEMINI_API_KEY',
@@ -251,15 +250,49 @@ const ESSENTIAL_SETTING_KEYS = new Set([
   'OLLAMA_API_BASE',
   'TUSHARE_TOKEN',
   'TICKPLUS_API_KEY',
+  'TAVILY_API_KEYS',
+  'BOCHA_API_KEYS',
   'WECHAT_WEBHOOK_URL',
   'FEISHU_WEBHOOK_URL',
+  'DINGTALK_WEBHOOK_URL',
   'TELEGRAM_BOT_TOKEN',
   'TELEGRAM_CHAT_ID',
   'EMAIL_SENDER',
-  'SCHEDULE_ENABLED',
-  'SCHEDULE_TIME',
+  'EMAIL_PASSWORD',
+  'EMAIL_RECEIVERS',
   'AGENT_MODE',
+  'BACKTEST_ENABLED',
 ]);
+
+function resolveCategoryVisibleItems(
+  category: string,
+  rawItems: SystemConfigItem[],
+  settingsMode: 'all' | 'essential',
+  aiModelHasConfiguredChannels: boolean,
+  aiModelHasConfiguredYaml: boolean,
+) {
+  const activeItems = rawItems.filter(
+    (item) => !isItemHiddenInSettings(category, item, aiModelHasConfiguredChannels, aiModelHasConfiguredYaml),
+  );
+  const promptCacheAdvancedItems = category === 'ai_model'
+    ? activeItems.filter(isPromptCacheAdvancedSetting)
+    : [];
+  const visibleItems = category === 'ai_model'
+    ? activeItems.filter((item) => !isPromptCacheAdvancedSetting(item))
+    : activeItems;
+  const essentialVisibleItems = visibleItems.filter((item) => ESSENTIAL_SETTING_KEYS.has(item.key));
+  const effectiveVisibleItems = settingsMode === 'essential' && essentialVisibleItems.length > 0
+    ? essentialVisibleItems
+    : visibleItems;
+  const effectivePromptCacheAdvancedItems = settingsMode === 'essential' ? [] : promptCacheAdvancedItems;
+  const displayedItems = [...effectiveVisibleItems, ...effectivePromptCacheAdvancedItems];
+  return {
+    activeItems,
+    effectiveVisibleItems,
+    effectivePromptCacheAdvancedItems,
+    displayedItems,
+  };
+}
 
 function getConfigItem(items: SystemConfigItem[], key: string) {
   return items.find((item) => item.key === key);
@@ -1093,24 +1126,37 @@ const SettingsPage: React.FC = () => {
     setSchedulerOverrideFromUi(overrideEnabled);
   }, []);
 
-  const activeItems = rawActiveItems.filter(
-    (item) => !isItemHiddenInSettings(activeCategory, item, aiModelHasConfiguredChannels, aiModelHasConfiguredYaml),
+  const {
+    activeItems,
+    effectiveVisibleItems,
+    effectivePromptCacheAdvancedItems,
+    displayedItems: activeDisplayedItems,
+  } = resolveCategoryVisibleItems(
+    activeCategory,
+    rawActiveItems,
+    settingsMode,
+    aiModelHasConfiguredChannels,
+    aiModelHasConfiguredYaml,
   );
-  const promptCacheAdvancedItems = activeCategory === 'ai_model'
-    ? activeItems.filter(isPromptCacheAdvancedSetting)
-    : [];
-  const visibleActiveItems = activeCategory === 'ai_model'
-    ? activeItems.filter((item) => !isPromptCacheAdvancedSetting(item))
-    : activeItems;
-  const essentialVisibleItems = visibleActiveItems.filter((item) => ESSENTIAL_SETTING_KEYS.has(item.key));
-  const effectiveVisibleItems = settingsMode === 'essential' && essentialVisibleItems.length > 0
-    ? essentialVisibleItems
-    : visibleActiveItems;
-  const effectivePromptCacheAdvancedItems = settingsMode === 'essential' ? [] : promptCacheAdvancedItems;
   const hiddenEssentialCount = settingsMode === 'essential'
-    ? Math.max(0, activeItems.length - effectiveVisibleItems.length)
+    ? Math.max(0, activeItems.length - activeDisplayedItems.length)
     : 0;
-  const hasActiveConfigItems = effectiveVisibleItems.length > 0 || effectivePromptCacheAdvancedItems.length > 0;
+  const hasActiveConfigItems = activeDisplayedItems.length > 0;
+  const navItemsByCategory = useMemo(() => {
+    const filtered: Record<string, SystemConfigItem[]> = {};
+    for (const category of categories) {
+      const cat = category.category;
+      filtered[cat] = resolveCategoryVisibleItems(
+        cat,
+        itemsByCategory[cat] || [],
+        settingsMode,
+        aiModelHasConfiguredChannels,
+        aiModelHasConfiguredYaml,
+      ).displayedItems;
+    }
+    return filtered;
+  }, [categories, itemsByCategory, aiModelHasConfiguredChannels, aiModelHasConfiguredYaml, settingsMode]);
+
   const trimmedSearchQuery = searchQuery.trim().toLowerCase();
   const searchMatches = useMemo(() => {
     if (!trimmedSearchQuery) {
@@ -1645,7 +1691,7 @@ const SettingsPage: React.FC = () => {
           <aside className="lg:sticky lg:top-4 lg:self-start">
             <SettingsCategoryNav
               categories={categories}
-              itemsByCategory={itemsByCategory}
+              itemsByCategory={navItemsByCategory}
               activeCategory={activeCategory}
               onSelect={setActiveCategory}
             />

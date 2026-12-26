@@ -273,6 +273,13 @@ class FeishuSender:
     # Shared helpers
     # ------------------------------------------------------------------
 
+    def _sanitize_error(self, error: Any, *, max_length: int = 300) -> str:
+        return self._sanitize_webhook_log_text(
+            error,
+            exc=error if isinstance(error, BaseException) else None,
+            max_len=max_length,
+        )
+
     @staticmethod
     def _is_web_url(value: str) -> bool:
         try:
@@ -488,7 +495,7 @@ class FeishuSender:
                 )
                 logger.info("Feishu App Bot client initialized (domain=%s)", self._feishu_domain)
             except Exception as e:
-                logger.error("Feishu App Bot client initialization failed: %s", e)
+                logger.error("Feishu App Bot client initialization failed: %s", self._sanitize_error(e))
                 self._app_client = None
             return self._app_client
 
@@ -675,7 +682,7 @@ class FeishuSender:
             except Exception as e:
                 logger.warning(
                     "App Bot send exception (attempt=%d/%d): %s: %s",
-                    attempt + 1, _APP_SEND_RETRIES, type(e).__name__, e,
+                    attempt + 1, _APP_SEND_RETRIES, type(e).__name__, self._sanitize_error(e),
                 )
                 if attempt < _APP_SEND_RETRIES - 1:
                     time.sleep(
@@ -696,7 +703,7 @@ class FeishuSender:
             except (AttributeError, Exception):
                 log_id = "N/A"
             status = "code=%s, msg=%s, log_id=%s" % (
-                resp.code, resp.msg, log_id,
+                resp.code, self._sanitize_error(resp.msg), log_id,
             )
             last_status = status
             logger.warning(
@@ -868,7 +875,7 @@ class FeishuSender:
                 )
                 resp = client.im.v1.file.create(req)
         except Exception as e:
-            logger.error("App Bot file upload exception: %s: %s", type(e).__name__, e)
+            logger.error("App Bot file upload exception: %s: %s", type(e).__name__, self._sanitize_error(e))
             return False
 
         if not resp.success():
@@ -878,7 +885,7 @@ class FeishuSender:
                 log_id = "N/A"
             logger.error(
                 "App Bot file upload failed: code=%s, msg=%s, log_id=%s",
-                resp.code, resp.msg, log_id,
+                resp.code, self._sanitize_error(resp.msg), log_id,
             )
             return False
 
@@ -924,7 +931,14 @@ class FeishuSender:
         """Redact the configured and redirected webhook URL credentials from log text."""
         from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 
-        return sanitize_webhook_log_text(self._feishu_url, raw_text, response=response, exc=exc, max_len=max_len)
+        return sanitize_webhook_log_text(
+            self._feishu_url,
+            raw_text,
+            response=response,
+            exc=exc,
+            extra_secrets=(self._feishu_secret, self._feishu_app_secret),
+            max_len=max_len,
+        )
 
     def _post_webhook_payload_status(
         self, payload: Dict[str, Any], timeout_seconds: Optional[float]

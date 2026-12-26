@@ -41,6 +41,10 @@ daily_stock_analysis/
 
 ## GitHub Actions 详细配置
 
+可将多行配置保存在 Actions 的 `DSA_ENV_FILE` Secret 中。单独设置的非空变量或 Secret 优先，`STOCK_LIST` 还会优先使用运行器注入的值。其余键从文件读取，最后应用工作流原有默认值（单次运行工作流始终强制 `SCHEDULE_ENABLED=false` 与 `RUN_IMMEDIATELY=true`，避免粘贴本地定时配置导致任务常驻挂起或静默跳过分析）。可用 `${NAME}` 引用上方已定义的配置，Webhook 正文模板中的占位符保留给通知程序处理。带引号的多行 `LITELLM_CONFIG_YAML` 会被写入 runner 临时文件（不会写入 `reports/`、`logs/` 等上传产物目录，运行结束自动清理），无论 `LITELLM_CONFIG` 指向何处。请勿将密钥放进 Variables。
+
+Docker Compose 兼容旧配置。`main.py` 与 `webui.py` 均以进程显式端口优先于 `.env` 配置文件；同层级同时设置 `API_PORT` 与 `WEBUI_PORT` 时，Docker Compose、健康检查、`main.py`、`server.py`、`webui.py` 均统一采用 `API_PORT` 优先于 `WEBUI_PORT`（缺省 `8000`），且 Compose `server` 健康检查也会自动适配 `command` 中覆盖的 `--port`。直接运行 `python server.py` 仅从进程读取监听参数，缺省仍监听所有网卡；`python webui.py` 默认仅监听本机；桌面端保留监听地址设置。
+
 ### 1. Fork 本仓库
 
 点击右上角 `Fork` 按钮
@@ -476,7 +480,7 @@ Flex Web Service token 只能下载预先配置的 Flex 报表，不能下单、
 | `ENABLE_CHIP_DISTRIBUTION` | 启用筹码分布分析。报告「运行状态」按来源说明权限、断连、冷却、未配置或数据不足。连续两次连接失败后该来源暂停 60 秒，仍尝试其他来源。分析已确定目标交易日时，会核对筹码日期。日期缺失或不符时继续尝试其他来源，均不匹配时不使用筹码。同次分析的 Agent 可复用同一标的、同一交易日的有效预取结果。预取尝试完所有可用来源仍无数据时，同一分析中该标的当日的工具查询会暂缓 60 秒，其他标的、交易日和新分析不受这次暂缓影响。运行状态会区分关闭、指数跳过和获取失败，能匹配输入来源时展示交易日。接口不稳定，云端部署建议关闭。GitHub Actions 用户需在 Repository Variables 中设置 `ENABLE_CHIP_DISTRIBUTION=true` 方可启用；workflow 默认关闭。 | `true` | 可选 |
 | `ENABLE_CHIP_ESTIMATE` | 需开启筹码分析并确定目标交易日。仅当沪深 A 股直接来源都不可用时，从 BaoStock 查询不复权日线和换手率。先查 1460 个自然日，期初未换手权重超过 1% 时按需补到 2920、4380 天，上市时间短时提前停止。至少 60 个成交日，交易日连续，目标日须有成交，最终未知权重超过 10% 时不出数。按除权参考价对齐，停牌日不换手。主指标按全周期换手衰减，用日成交均价作为三角分布峰值，加权成本单独用成交均价计算。最近至多 210 个成交日的四价均值、150 档算法仅用于对照获利比例。报告注明估算、日期和来源，无法还原真实持仓。`data/chip_history/` 按股票缓存原始行情，每次重取最近一周并补缺，30 天后重新拉取，缓存不可写时仍可计算。Actions 定时运行需在 Variables 同时开启两个开关。 | `false` | 可选 |
 | `ENABLE_EASTMONEY_PATCH` | 东财接口补丁：东财接口频繁失败（如 RemoteDisconnected、连接被关闭）时建议设为 `true`，注入 NID 令牌与随机 User-Agent 以降低被限流概率 | `false` | 可选 |
-| `REALTIME_SOURCE_PRIORITY` | 实时行情源优先级，逗号分隔；Actions 未设置此 Variable 时保留空值，由运行时按已配置的 Key 自动选择 TickPlus / Tushare / 免费源；显式配置保持用户顺序。需要显式加入 `tickflow` 才会使用 TickFlow 实时行情。 | 见 `.env.example` | 可选 |
+| `REALTIME_SOURCE_PRIORITY` | 实时行情源优先级，逗号分隔。Actions 依次取非空的单项 Variable、单项 Secret 和 `DSA_ENV_FILE` 中的值。均未配置时由运行时按已配置的 Key 自动选择 TickPlus / Tushare / 免费源。需要显式加入 `tickflow` 才会使用 TickFlow 实时行情。 | 见 [配置参考](env-reference.md) | 可选 |
 | `ENABLE_FUNDAMENTAL_PIPELINE` | 基本面聚合总开关；关闭时仅返回 `not_supported` 块，不改变原分析链路 | `true` | 可选 |
 | `FUNDAMENTAL_STAGE_TIMEOUT_SECONDS` | 基本面阶段总时延预算（秒） | `8.0` | 可选 |
 | `FUNDAMENTAL_FETCH_TIMEOUT_SECONDS` | 单能力源调用超时（秒）；市场结构行业/概念排行也复用该预算 | `8.0` | 可选 |
@@ -693,9 +697,9 @@ services:
   server:
     <<: *common
     container_name: stock-server
-    command: ["python", "main.py", "--serve-only", "--host", "0.0.0.0", "--port", "${API_PORT:-8000}"]
+    command: ["python", "main.py", "--serve-only", "--host", "0.0.0.0", "--port", "${API_PORT:-${WEBUI_PORT:-8000}}"]
     ports:
-      - "${API_PORT:-8000}:${API_PORT:-8000}"
+      - "${API_PORT:-${WEBUI_PORT:-8000}}:${API_PORT:-${WEBUI_PORT:-8000}}"
 ```
 
 ### `.env` 与数据目录映射说明
@@ -1164,7 +1168,7 @@ P5 在不修改 `PACK_VERSION = "1.0"`、不新增数据源和不改变报告 JS
 
 P6 只做文档与配置可见性收口，不新增 pack runtime、不新增 pack enable/disable feature flag、不修改 `PACK_VERSION = "1.0"`、不新增 API 参数、不改变报告 JSON schema，也不做数据库迁移。完整契约、字段状态、低敏摘要可见性、脱敏边界、迁移和回滚说明见 [AnalysisContextPack 专题文档](analysis-context-pack.md)。
 
-`SAVE_CONTEXT_SNAPSHOT` 是既有环境变量，P6 只是把它同步到 `.env.example`、配置注册表和 Web 设置帮助。默认 `true`；设为 `false` 或 CLI 使用 `--no-context-snapshot` 时，新历史记录不再持久化整份 `analysis_history.context_snapshot`，包括 `enhanced_context`、`market_phase_summary`、`analysis_context_pack_overview`、诊断快照和 raw snapshot 字段。该设置不关闭当次 `AnalysisContextPack` 构建，不移除 Prompt 中的低敏 `analysis_context_pack_summary`，也不改变分析结果 JSON schema 或 API 请求参数。
+`SAVE_CONTEXT_SNAPSHOT` 是既有环境变量，P6 只是把它同步到完整环境变量参考模板（`docs/env-reference.md`）、配置注册表和 Web 设置帮助。默认 `true`；设为 `false` 或 CLI 使用 `--no-context-snapshot` 时，新历史记录不再持久化整份 `analysis_history.context_snapshot`，包括 `enhanced_context`、`market_phase_summary`、`analysis_context_pack_overview`、诊断快照和 raw snapshot 字段。该设置不关闭当次 `AnalysisContextPack` 构建，不移除 Prompt 中的低敏 `analysis_context_pack_summary`，也不改变分析结果 JSON schema 或 API 请求参数。
 
 当前没有运行时 pack 总开关；如果需要关闭 P3-P5 的 pack Prompt 摘要、overview 或数据质量接入，只能通过发布回滚或代码回滚完成。旧历史记录没有 `analysis_context_pack_overview` / `data_quality` 时继续返回空字段，报告读取保持兼容。
 

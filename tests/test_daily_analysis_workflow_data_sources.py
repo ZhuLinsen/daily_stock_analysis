@@ -18,9 +18,11 @@ def _apply_actions_env(monkeypatch, *, tickplus='', tushare='', explicit=''):
     step = next(s for s in workflow['jobs']['analyze']['steps'] if s.get('name') == '执行股票分析')
     env = step['env']
     assert env['TICKPLUS_API_KEY'] == '${{ secrets.TICKPLUS_API_KEY }}'
-    # An unset Actions variable expands to ''. A literal nonempty fallback here
+    # Unset Actions variables and secrets expand to ''. A literal nonempty fallback here
     # bypasses Config's automatic source selection and must fail this regression.
-    assert env['REALTIME_SOURCE_PRIORITY'] == '${{ vars.REALTIME_SOURCE_PRIORITY }}'
+    assert env['REALTIME_SOURCE_PRIORITY'] == (
+        '${{ vars.REALTIME_SOURCE_PRIORITY || secrets.REALTIME_SOURCE_PRIORITY }}'
+    )
     monkeypatch.setenv('TICKPLUS_API_KEY', tickplus)
     monkeypatch.setenv('TUSHARE_TOKEN', tushare)
     monkeypatch.setenv('REALTIME_SOURCE_PRIORITY', explicit)
