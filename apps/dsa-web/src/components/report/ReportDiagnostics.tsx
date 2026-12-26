@@ -287,9 +287,63 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
   }
 
   const components = getOrderedComponents(visibleSummary.components);
-  const represented = new Set(components.map(({ key }) => INPUT_KEYS[key] ?? key));
+  const inputCards = new Map<string, React.ReactNode>();
+  const serviceCards: React.ReactNode[] = [];
+  for (const component of components) {
+    const inputKey = INPUT_KEYS[component.key];
+    const details = component.details;
+    const recorded = details?.analysisInputStatus ?? details?.analysis_input_status;
+    const block = overview?.blocks?.find(item => item.key === inputKey);
+    const status = block?.status ?? recorded;
+    // Agent searches can run after the input snapshot. Keep the run's news
+    // diagnosis authoritative, including when it confirms later delivery.
+    const missingNews = component.key === 'news' && component.status === 'degraded'
+      && recorded === 'missing' && !(details?.evidenceScope ?? details?.evidence_scope);
+    const inputStatus = typeof status === 'string' && Object.hasOwn(text.input, status)
+      ? text.input[status as keyof typeof text.input] : text.input.unknown;
+    const chipSources = component.key === 'chip' ? details?.successfulSources ?? details?.successful_sources : null;
+    const chipOutcome = Array.isArray(chipSources) && component.status === 'degraded'
+      ? (chipSources.length ? text.chip.recovered : text.chip.unavailable) : null;
+    const estimatedChip = component.key === 'chip' && (component.status === 'degraded' || component.status === 'ok')
+      && (status === 'estimated' || recorded === 'estimated') && chipOutcome !== text.chip.unavailable;
+    const componentLabel = estimatedChip ? text.chip.estimated : chipOutcome ?? (text.component[component.status] || component.status);
+    const showInput = inputKey && component.status !== 'skipped'
+      && (status || (component.status !== 'unknown' && !chipOutcome));
+    const style = estimatedChip && component.status === 'degraded'
+      ? { variant: 'info', tone: 'info' } as const
+      : COMPONENT_STATUS_STYLE[component.status] ?? COMPONENT_STATUS_STYLE.unknown;
+    const card = (
+      <div key={component.key} className="home-subpanel min-w-0 p-3">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
+            <span className="break-words text-sm font-medium text-foreground">{component.label}</span>
+            {showInput && (
+              <span className="text-xs text-secondary-text">
+                {component.key === 'chip' && status === 'missing' && (component.status === 'ok' || chipOutcome === text.chip.recovered)
+                  ? text.chip.later : estimatedChip && status === 'estimated' ? text.input.available : inputStatus}
+              </span>
+            )}
+          </div>
+          <Badge variant={style.variant} className="shrink-0 gap-1.5 shadow-none">
+            <StatusDot tone={style.tone} className="h-1.5 w-1.5" />
+            {componentLabel}
+          </Badge>
+        </div>
+        <p className="mt-1 break-words text-xs leading-5 text-secondary-text">
+          {!estimatedChip && block?.source && !component.message?.toLowerCase().includes(block.source.toLowerCase()) && `${block.source} · `}
+          {component.message}{missingNews && ` ${text.missingNews}`}
+        </p>
+      </div>
+    );
+    const key = inputKey ?? component.key;
+    if (inputKey || key === 'news' || overview?.blocks?.some(item => item.key === key)) {
+      inputCards.set(key, card);
+    } else {
+      serviceCards.push(card);
+    }
+  }
   const inputIssues = overview?.blocks?.filter(block =>
-    !represented.has(block.key) && ['missing', 'fetch_failed'].includes(block.status)).length ?? 0;
+    !inputCards.has(block.key) && ['missing', 'fetch_failed'].includes(block.status)).length ?? 0;
   const issues = inputIssues + components.filter(({ status }) => status === 'failed' || status === 'degraded').length;
   const gaps = components.filter(({ status }) => status === 'unknown').length;
   const incomplete = visibleSummary.status === 'normal' && (gaps > 0 || issues > 0);
@@ -374,8 +428,8 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
               <Activity className="h-4 w-4" aria-hidden="true" />
             </span>
             <span className="min-w-0">
-              <span className="sr-only">{text.eyebrow}</span>
-              <span className="block text-base font-semibold text-foreground">
+              <span className="label-uppercase mr-2 hidden sm:inline">{text.eyebrow}</span>
+              <span className="text-base font-semibold text-foreground">
                 {text.title}
               </span>
               {(issues > 0 || gaps > 0) && (
@@ -400,7 +454,7 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
           </span>
         </summary>
 
-        <div className="home-divider space-y-4 border-t px-4 pb-4 pt-3">
+        <div className="home-divider @container space-y-3 border-t px-4 pb-4 pt-3">
           <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
             {showReason && <p className="min-w-0 text-sm leading-6 text-foreground">{reason}</p>}
             <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -435,62 +489,15 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
             </div>
           </div>
 
-          <div>
-            <div className="divide-y divide-current/10">
-              {components.length > 0 ? components.map((component) => {
-                const inputKey = INPUT_KEYS[component.key];
-                const details = component.details;
-                const recorded = details?.analysisInputStatus ?? details?.analysis_input_status;
-                const block = overview?.blocks?.find(item => item.key === inputKey);
-                const status = block?.status ?? recorded;
-                // Agent searches can run after the input snapshot. Keep the run's news
-                // diagnosis authoritative, including when it confirms later delivery.
-                const missingNews = component.key === 'news' && component.status === 'degraded'
-                  && recorded === 'missing' && !(details?.evidenceScope ?? details?.evidence_scope);
-                const inputStatus = typeof status === 'string' && Object.hasOwn(text.input, status)
-                  ? text.input[status as keyof typeof text.input] : text.input.unknown;
-                const componentStyle = COMPONENT_STATUS_STYLE[component.status] || COMPONENT_STATUS_STYLE.unknown;
-                const chipSources = component.key === 'chip' ? details?.successfulSources ?? details?.successful_sources : null;
-                const chipOutcome = Array.isArray(chipSources) && component.status === 'degraded'
-                  ? (chipSources.length ? text.chip.recovered : text.chip.unavailable) : null;
-                const estimatedChip = component.key === 'chip' && (status === 'estimated' || recorded === 'estimated');
-                const componentLabel = estimatedChip ? text.chip.estimated : chipOutcome ?? (text.component[component.status] || component.status);
-                const showInput = inputKey && component.status !== 'skipped'
-                  && (status || (component.status !== 'unknown' && !chipOutcome));
-                return (
-                  <div key={component.key} className="py-3">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-                          <span className="text-sm font-medium text-foreground">{component.label}</span>
-                          {showInput && (
-                            <span className="text-xs text-secondary-text">
-                              {component.key === 'chip' && status === 'missing' && (component.status === 'ok' || chipOutcome === text.chip.recovered)
-                                ? text.chip.later : estimatedChip && status === 'estimated' ? text.input.available : inputStatus}
-                            </span>
-                          )}
-                        </div>
-                        <p className="mt-1 break-words text-xs leading-5 text-secondary-text">
-                          {!estimatedChip && block?.source && !component.message?.toLowerCase().includes(block.source.toLowerCase()) && `${block.source} · `}
-                          {component.message}{missingNews && ` ${text.missingNews}`}
-                        </p>
-                      </div>
-                      <Badge variant={componentStyle.variant} className="shrink-0 gap-1.5 shadow-none">
-                        <StatusDot tone={componentStyle.tone} className="h-1.5 w-1.5" />
-                        {componentLabel}
-                      </Badge>
-                    </div>
-                  </div>
-                );
-              }) : hasInputs ? null : (
-                <p className="home-subpanel p-3 text-sm text-secondary-text">
-                  {text.noComponents}
-                </p>
-              )}
+          <AnalysisContextSummary overview={overview} cards={inputCards} language={reportLanguage} />
+          {serviceCards.length > 0 && (
+            <div className="grid grid-cols-1 gap-2 @min-[32rem]:grid-cols-3">
+              {serviceCards}
             </div>
-          </div>
-
-          <AnalysisContextSummary overview={overview} represented={represented} language={reportLanguage} />
+          )}
+          {!components.length && !hasInputs && (
+            <p className="home-subpanel p-3 text-sm text-secondary-text">{text.noComponents}</p>
+          )}
 
           {hasAdvancedPayload ? (
             <details className="home-subpanel group/advanced p-3">

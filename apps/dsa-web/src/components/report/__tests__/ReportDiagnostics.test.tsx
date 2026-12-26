@@ -207,6 +207,29 @@ describe('ReportDiagnostics', () => {
     expect(screen.queryByText('筹码')).toBeNull();
   });
 
+  it('keeps the input card order, replaces duplicate inputs and groups services separately', () => {
+    render(<ReportDiagnostics summary={{
+      ...diagnosticSummary,
+      components: {
+        realtime_quote: { key: 'realtime_quote', label: '实时行情', status: 'ok', message: '腾讯' },
+        news: { key: 'news', label: '新闻搜索', status: 'ok', message: '检索到 3 条新闻' },
+        history: { key: 'history', label: '历史保存', status: 'ok', message: '已保存' },
+      },
+    }} overview={inputs([
+      { key: 'technical', label: '技术', status: 'available', warnings: [], missingReasons: [] },
+      { key: 'quote', label: '行情', status: 'available', warnings: [], missingReasons: [] },
+    ])} />);
+    fireEvent.click(screen.getByText('运行状态'));
+    const group = screen.getByTestId('analysis-context-summary');
+    const cards = group.querySelectorAll('.home-subpanel');
+    expect(cards).toHaveLength(3);
+    expect(cards[0]).toHaveTextContent('技术');
+    expect(cards[1]).toHaveTextContent('实时行情');
+    expect(cards[2]).toHaveTextContent('新闻搜索');
+    expect(group).not.toHaveTextContent('历史保存');
+    expect(screen.queryByText('行情')).toBeNull();
+  });
+
   it('distinguishes local estimates from retrieved provider data', () => {
     render(<ReportDiagnostics
       summary={{
