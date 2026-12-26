@@ -1,9 +1,9 @@
 name: Human review declaration
 
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, reopened, edited, synchronize, ready_for_review, converted_to_draft, closed]
+  workflow_run:
+    workflows: [Human review signal]
+    types: [requested]
   workflow_dispatch:
   schedule:
     - cron: '17 2 * * *'
@@ -26,18 +26,24 @@ jobs:
         with:
           retries: 3
           script: |
-            const { pull_request: pr, action, before } = context.payload;
-            if (pr) {
-              // A push may leave other open PRs on the previous commit.
-              const heads = new Set([pr.head.sha]);
-              if (action === 'synchronize' && before && !/^0+$/.test(before)) heads.add(before);
-              return [...heads];
+            // A signal is an untrusted hint. Never consume PR artifacts, code or a verdict.
+            // Fork runs can have an empty pull_requests array. Resolve against live heads.
+            let hints;
+            if (context.eventName === 'workflow_run') {
+              const run = context.payload.workflow_run;
+              if (run?.event !== 'pull_request') return [];
+              hints = new Set([run.head_sha]);
+              const match = /^Review ([a-f0-9]{40}) from ([a-f0-9]{40}|none)$/.exec(run.display_title || '');
+              if (match) {
+                hints.add(match[1]);
+                hints.add(match[2]);
+              }
             }
-            // Pass only the identities to the workers, never a snapshot of a declaration.
             const pulls = await github.paginate(github.rest.pulls.list, {
               ...context.repo, state: 'open', base: 'main', per_page: 100,
             });
-            return [...new Set(pulls.map(pr => pr.head.sha))];
+            const heads = new Set(pulls.map(pr => pr.head.sha));
+            return [...heads].filter(sha => !hints || hints.has(sha));
 
   declaration:
     needs: targets
@@ -105,17 +111,12 @@ jobs:
             }
 
             const repo = context.repo;
-            const event = context.payload.pull_request;
             const sha = process.env.REVIEW_SHA;
             const publish = (sha, state, description) => github.rest.repos.createCommitStatus({
               ...repo, sha, state, description, context: 'human-review',
               target_url: context.serverUrl + '/' + repo.owner + '/' + repo.repo + '/blob/main/.github/PULL_REQUEST_TEMPLATE.md',
             });
-            if (event?.head.sha === sha && context.payload.action !== 'closed') {
-              await publish(sha, 'pending', 'Checking the current human review declaration');
-            }
-            // Target events run on the base SHA. Explicitly publish to the PR
-            // head and read current declarations even when rerunning old events.
+            // Publish only for live PR heads, never the default branch workflow SHA.
             // ZhuLinsen's immutable GitHub user ID. Never exempt an editor,
             // a workflow actor, a commit author, or other repository members.
             const eligible = pr => pr.user?.id === 42829555 || confirmed(pr.body);
@@ -132,6 +133,9 @@ jobs:
                 ok ? 'Human review requirement satisfied' : '请勾选真人核验，缺失满 7 天将关闭 / Check Human review within 7 days');
             };
             const sameHead = await openForHead();
+            if (sameHead.length && context.payload.workflow_run?.head_sha === sha) {
+              await publish(sha, 'pending', 'Checking the current human review declaration');
+            }
             await publishFor(sameHead);
 
             // A separate clock per PR, even when the commit status is shared.
