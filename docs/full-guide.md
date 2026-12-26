@@ -473,7 +473,7 @@ Flex Web Service token 只能下载预先配置的 Flex 报表，不能下单、
 | `LONGBRIDGE_*`（可选） | 见官方 [环境变量](https://open.longbridge.com/zh-CN/docs/getting-started#环境变量)；另有 `LONGBRIDGE_STATIC_INFO_TTL_SECONDS` 与 `LONGBRIDGE_CONNECTION_COOLDOWN_SECONDS` | - | 可选 |
 | `ENABLE_REALTIME_QUOTE` | 启用实时行情（关闭后使用历史收盘价分析） | `true` | 可选 |
 | `ENABLE_REALTIME_TECHNICAL_INDICATORS` | 盘中实时技术面：启用时用实时价计算 MA5/MA10/MA20 与多头排列（Issue #234）；关闭则用昨日收盘 | `true` | 可选 |
-| `ENABLE_CHIP_DISTRIBUTION` | 启用筹码分布分析。报告「运行状态」按来源说明权限、断连、冷却、未配置或数据不足。连续两次连接失败后该来源暂停 60 秒，仍尝试其他来源。分析已确定目标交易日时，会核对筹码日期。日期缺失或不符时继续尝试其他来源，均不匹配时不使用筹码。同次分析的 Agent 可复用同一标的、同一交易日的有效预取结果。接口不稳定，云端部署建议关闭。GitHub Actions 用户需在 Repository Variables 中设置 `ENABLE_CHIP_DISTRIBUTION=true` 方可启用；workflow 默认关闭。 | `true` | 可选 |
+| `ENABLE_CHIP_DISTRIBUTION` | 启用筹码分布分析。报告「运行状态」按来源说明权限、断连、冷却、未配置或数据不足。连续两次连接失败后该来源暂停 60 秒，仍尝试其他来源。分析已确定目标交易日时，会核对筹码日期。日期缺失或不符时继续尝试其他来源，均不匹配时不使用筹码。同次分析的 Agent 可复用同一标的、同一交易日的有效预取结果。预取尝试完所有可用来源仍无数据时，同一分析中该标的当日的工具查询会暂缓 60 秒，其他标的、交易日和新分析不受这次暂缓影响。运行状态会区分关闭、指数跳过和获取失败，能匹配输入来源时展示交易日。接口不稳定，云端部署建议关闭。GitHub Actions 用户需在 Repository Variables 中设置 `ENABLE_CHIP_DISTRIBUTION=true` 方可启用；workflow 默认关闭。 | `true` | 可选 |
 | `ENABLE_EASTMONEY_PATCH` | 东财接口补丁：东财接口频繁失败（如 RemoteDisconnected、连接被关闭）时建议设为 `true`，注入 NID 令牌与随机 User-Agent 以降低被限流概率 | `false` | 可选 |
 | `REALTIME_SOURCE_PRIORITY` | 实时行情源优先级，逗号分隔；Actions 未设置此 Variable 时保留空值，由运行时按已配置的 Key 自动选择 TickPlus / Tushare / 免费源；显式配置保持用户顺序。需要显式加入 `tickflow` 才会使用 TickFlow 实时行情。 | 见 `.env.example` | 可选 |
 | `ENABLE_FUNDAMENTAL_PIPELINE` | 基本面聚合总开关；关闭时仅返回 `not_supported` 块，不改变原分析链路 | `true` | 可选 |

@@ -3842,6 +3842,7 @@ class DataFetcherManager:
 
         # 如果筹码分布功能被禁用，直接返回 None
         if not config.enable_chip_distribution:
+            record_chip_skip("pipeline", "Disabled")
             logger.debug(f"[chip distribution] disabled, skipping {stock_code}")
             return None
 

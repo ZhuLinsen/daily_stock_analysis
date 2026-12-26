@@ -1291,6 +1291,10 @@ def _chip_component(runs: List[Dict[str, Any]], skipped: Dict[str, Any]) -> Opti
         if provider in names:
             outcomes.setdefault(provider, reason)
     if not outcomes:
+        if skipped.get("pipeline") == "Disabled":
+            return _component("chip", "筹码分布", "skipped", "已关闭筹码分布，本次未请求数据源")
+        if skipped.get("pipeline") == "Unsupported":
+            return _component("chip", "筹码分布", "skipped", "指数不适用筹码分布，本次未请求数据源")
         return None
     supported = [reason for reason in outcomes.values() if reason != "NotConfigured"]
     if supported and all(reason == "Unsupported" for reason in supported):
@@ -1298,12 +1302,16 @@ def _chip_component(runs: List[Dict[str, Any]], skipped: Dict[str, Any]) -> Opti
     messages = []
     for provider, reason in outcomes.items():
         label = reasons.get(str(reason), "获取失败")
+        if provider == "TushareFetcher" and reason in ("PermissionDenied", "PermissionCooldown"):
+            label = f"cyq_chips {label}"
         if provider == "MiaoxiangFetcher" and reason == "NotConfigured":
             label = "未配置 MX_APIKEY"
         messages.append(f"{names[provider]} {label}")
-    success = "ok" in outcomes.values()
-    status = "ok" if success and len(outcomes) == 1 else "degraded"
-    return _component("chip", "筹码分布", status, "；".join(messages))
+    successful = [names[provider] for provider, reason in outcomes.items() if reason == "ok"]
+    status = "ok" if successful and len(outcomes) == 1 else "degraded"
+    if not successful:
+        messages.insert(0, "未获取到可用筹码")
+    return _component("chip", "筹码分布", status, "；".join(messages), {"successful_sources": successful})
 
 
 def _news_component(context_snapshot: Dict[str, Any], raw_result: Dict[str, Any]) -> RunDiagnosticComponent:
@@ -1538,6 +1546,18 @@ def build_run_diagnostic_summary(
 
     chip = _chip_component(provider_runs, _as_dict(diagnostics.get("chip_skips")))
     if chip is not None:
+        # Never attach a primary source's date to a later, unrelated tool lookup.
+        payload = _as_dict(snapshot.get("chip_distribution_raw"))
+        source = {"akshare": "AkShare", "tushare": "Tushare", "miaoxiang": "东方财富妙想"}.get(
+            str(payload.get("source") or "").lower()
+        )
+        if source and source in chip.details.get("successful_sources", []):
+            from data_provider.realtime_types import chip_session_date
+
+            session = chip_session_date(payload.get("date"))
+            if session:
+                chip.details.update(provider=source, trade_date=session.isoformat())
+                chip.message = chip.message.replace(f"{source} 获取成功", f"{source} 获取成功（交易日 {session.isoformat()}）")
         components["chip"] = chip
 
     has_evidence = bool(snapshot or raw or diagnostics or report_saved is not None)
