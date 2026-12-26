@@ -173,3 +173,71 @@ def test_history_share_image_returns_not_found(monkeypatch):
         history_endpoint.get_history_share_image("missing", db_manager=object())
 
     assert exc_info.value.status_code == 404
+
+
+def test_history_share_image_forwards_persisted_language_from_context_snapshot(monkeypatch):
+    market_payload = {"kind": "market_review", "date": "2026-08-01"}
+    _patch_service(
+        monkeypatch,
+        {
+            "id": 22,
+            "report_type": "market_review",
+            "raw_result": {"raw_response": "market report"},
+            "context_snapshot": {
+                "report_language": "zh",
+                "market_review_payload": market_payload,
+            },
+        },
+        markdown="# 韩股市场复盘\n\n- 삼성전자",
+    )
+    html_captured = {}
+    png_captured = {}
+
+    monkeypatch.setattr(
+        history_endpoint,
+        "build_share_image_html",
+        lambda _md, **kwargs: (html_captured.update(kwargs), "<html>ok</html>")[1],
+    )
+    monkeypatch.setattr(
+        history_endpoint,
+        "markdown_to_image",
+        lambda _md, **kwargs: (png_captured.update(kwargs), b"png")[1],
+    )
+
+    history_endpoint.get_history_share_image_html("22", db_manager=object())
+    history_endpoint.get_history_share_image("22", db_manager=object())
+
+    assert html_captured["report_language"] == "zh"
+    assert png_captured["report_language"] == "zh"
+
+
+def test_history_share_image_leaves_legacy_unpersisted_language_unset(monkeypatch):
+    _patch_service(
+        monkeypatch,
+        {
+            "id": 23,
+            "report_type": "detailed",
+            "raw_result": {"code": "AAPL", "name": "Apple"},
+            "context_snapshot": {},
+        },
+        markdown="# AAPL\n\n## Core Conclusion\n\n- Bullish",
+    )
+    html_captured = {}
+    png_captured = {}
+
+    monkeypatch.setattr(
+        history_endpoint,
+        "build_share_image_html",
+        lambda _md, **kwargs: (html_captured.update(kwargs), "<html>ok</html>")[1],
+    )
+    monkeypatch.setattr(
+        history_endpoint,
+        "markdown_to_image",
+        lambda _md, **kwargs: (png_captured.update(kwargs), b"png")[1],
+    )
+
+    history_endpoint.get_history_share_image_html("23", db_manager=object())
+    history_endpoint.get_history_share_image("23", db_manager=object())
+
+    assert html_captured["report_language"] is None
+    assert png_captured["report_language"] is None

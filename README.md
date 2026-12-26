@@ -23,9 +23,7 @@
 
 > 🤖 基于 AI 大模型的 A股/港股/美股/日股/韩股/台股/澳股自选股智能分析系统，每日自动分析并推送「决策仪表盘」到企业微信/飞书/Telegram/Discord/Slack/邮箱
 
-[**产品预览**](#-产品预览) · [**功能特性**](#-功能特性) · [**快速开始**](#-快速开始) · [**推送效果**](#-推送效果) · [**文档中心**](docs/INDEX.md) · [**完整指南**](docs/full-guide.md)
-
-简体中文 | [English](docs/README_EN.md) | [繁體中文](docs/README_CHT.md)
+[**快速开始**](#-快速开始) · [示例](https://dsa.zhulinsen.tech) · [下载](https://github.com/ZhuLinsen/daily_stock_analysis/releases/latest) · [文档](docs/INDEX.md) · [EN](docs/README_EN.md) · [繁體](docs/README_CHT.md)
 
 </div>
 
@@ -175,6 +173,9 @@ pip install -r requirements.txt
 # 配置环境变量
 cp .env.example .env && vim .env
 
+# 离线自检配置与环境（可选）
+python main.py --doctor
+
 # 运行分析
 python main.py
 ```
@@ -190,7 +191,7 @@ python main.py --schedule
 python main.py --serve-only
 ```
 
-> Docker 部署、定时任务、云服务器访问请参考 [完整指南](docs/full-guide.md)；桌面客户端打包请参考 [桌面端打包说明](docs/desktop-package.md)。
+> Docker 部署、定时任务、云服务器访问请参考 [完整指南](docs/full-guide.md)；桌面客户端安装包请前往 [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases/latest) 下载，自行打包参考 [桌面端打包说明](docs/desktop-package.md)。
 
 ### 作为 Agent 插件安装
 
@@ -210,7 +211,16 @@ codex plugin add daily-stock-analysis@daily-stock-analysis
 /plugin install daily-stock-analysis@daily-stock-analysis
 ```
 
-本地 checkout：`codex plugin marketplace add /path/to/daily_stock_analysis`。使用技能前请先按 [完整指南](docs/full-guide.md) 部署并配置 DSA，或通过 `DSA_REPO_ROOT` / 询问用户定位已有检出后再调用分析示例（示例会 `chdir` 到检出根目录，以便与 Web 共用相对 `DATABASE_PATH` / 复盘锁）。对话内大盘复盘（`send_notification=False`）需要检出已支持该参数；仅有 v3.35.0 等旧检出时应先更新，避免 `TypeError` 或意外推送。HTTP 对接见 [OpenClaw 集成](docs/openclaw-skill-integration.md) / [Grok Bot 对接](docs/grok-bot-integration.md)（对话内个股须 `"notify": false`，大盘复盘须 `"send_notification": false`）。只读 MCP（`python -m src.mcp_server`，可选依赖 `mcp>=1.0.0,<2`）同样需在完整仓库 checkout 中按 [完整指南](docs/full-guide.md#只读-mcp-stdio-服务可选) 手动配置，不写入插件清单。
+**只读 MCP 服务（可选，需完整仓库检出）：**
+
+```bash
+pip install "mcp>=1.0.0,<2"
+python -m src.mcp_server  # 仅在仓库根目录启动时可直接解析 src
+```
+
+从仓库外启动时，Cursor 全局配置（`~/.cursor/mcp.json`）和 Claude Code 请在启动命令中先 `cd` 到仓库根目录。Codex 在 `config.toml` 的 `[mcp_servers.dsa]` 中设置 `cwd`。完整可复制配置示例、安全边界、批量 `resolve_stock` 与可选 `--include-macro` 详见 [完整指南](docs/full-guide.md#只读-mcp-stdio-服务可选)（不写入插件清单）。
+
+本地 checkout：`codex plugin marketplace add /path/to/daily_stock_analysis`。使用技能前请先按 [完整指南](docs/full-guide.md) 部署并配置 DSA，或通过 `DSA_REPO_ROOT` / 询问用户定位已有检出后再调用分析示例（示例会 `chdir` 到检出根目录，以便与 Web 共用相对 `DATABASE_PATH` / 复盘锁）。对话内大盘复盘（`send_notification=False`）需要检出已支持该参数；仅有 v3.35.0 等旧检出时应先更新，避免 `TypeError` 或意外推送。HTTP 对接见 [OpenClaw 集成](docs/openclaw-skill-integration.md) / [Grok Bot 对接](docs/grok-bot-integration.md)（对话内个股须 `"notify": false`，大盘复盘须 `"send_notification": false`）。
 
 ## 📱 推送效果
 
@@ -270,8 +280,8 @@ codex plugin add daily-stock-analysis@daily-stock-analysis
 Web 工作台提供配置管理、任务监控、手动分析、历史报告、完整 Markdown 报告、Agent 问股、回测、持仓管理、智能导入和浅色 / 深色主题。启动方式：
 
 ```bash
-python main.py --webui
-python main.py --webui-only
+python main.py --serve
+python main.py --serve-only
 ```
 
 访问 `http://127.0.0.1:8000` 即可使用。认证、智能导入、搜索补全、历史报告复制、云服务器访问等细节见 [本地 WebUI 管理界面](docs/full-guide.md#本地-webui-管理界面)。

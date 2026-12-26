@@ -130,8 +130,8 @@ Go to your forked repo → `Settings` → `Secrets and variables` → `Actions` 
 | `MARKDOWN_TO_IMAGE_MAX_CHARS` | Skip image conversion above this Markdown length (default 15000) | Optional |
 | `MD2IMG_ENGINE` | Image renderer: `wkhtmltoimage` (default), `markdown-to-file`, or `playwright`. Debian/Ubuntu deployments using `wkhtmltoimage` should install both `wkhtmltopdf` and `fonts-noto-cjk` so supported Chinese and Korean report text renders correctly | Optional |
 | `SHARE_IMAGE_XIAOHONGSHU_URL` | Xiaohongshu profile URL shown in share images; empty disables the link | Optional |
-| `SHARE_IMAGE_XIAOHONGSHU_HANDLE` | Xiaohongshu nickname shown in share images; when all Xiaohongshu settings are empty, uses bundled nickname `@霸天土小豆` | Optional |
-| `SHARE_IMAGE_XIAOHONGSHU_QR_PATH` | QR image path, absolute or relative to the project root; when all Xiaohongshu settings are empty, uses the bundled QR | Optional |
+| `SHARE_IMAGE_XIAOHONGSHU_HANDLE` | Xiaohongshu nickname shown in share images; when all Xiaohongshu settings are empty, uses bundled nickname `@霸天土小豆` on Chinese (`zh`) posters only (omitted on `en`/`ko`); explicit custom settings apply to all languages | Optional |
+| `SHARE_IMAGE_XIAOHONGSHU_QR_PATH` | QR image path, absolute or relative to the project root; when all Xiaohongshu settings are empty, uses the bundled QR on Chinese (`zh`) posters only (omitted on `en`/`ko`); explicit custom settings apply to all languages | Optional |
 | `NOTIFICATION_REPORT_CHANNELS` | Report route channels for single-stock, aggregate daily, market review, merged push, and Feishu document success notifications. Empty means all configured channels | Optional |
 | `NOTIFICATION_ALERT_CHANNELS` | Alert route channels for EventMonitor notifications. Empty means all configured channels | Optional |
 | `NOTIFICATION_SYSTEM_ERROR_CHANNELS` | Reserved system_error route channels. No automatic system error producer is added in P3; empty means all configured channels | Optional |
@@ -1971,25 +1971,53 @@ External AI clients (such as Claude Code, Cursor, Codex, and Gemini CLI) can con
    pip install "mcp>=1.0.0,<2"
    ```
 
-2. Configure your MCP client to run:
+2. Start the server from the repository root. By default it loads `.env` from the root of the source tree. Use `ENV_FILE` to specify a different file. A relative `DATABASE_PATH` resolves against the process working directory.
 
    ```bash
    python -m src.mcp_server
    ```
 
-   Pass `--include-macro` if you also want optional `fxmacrodata_*` tools exposed. Minimal `mcpServers` configuration example:
+   Pass `--include-macro` if you also want optional `fxmacrodata_*` tools exposed.
 
-   ```json
-   {
-     "mcpServers": {
-       "daily-stock-analysis": {
-         "command": "python",
-         "args": ["-m", "src.mcp_server"],
-         "cwd": "/path/to/daily_stock_analysis"
+3. Add the server using your client's config format, pointing its working directory at the full repository checkout (use the venv Python executable path when using a virtualenv):
+
+   - **`mcpServers` JSON clients that explicitly support `cwd`**:
+
+     ```json
+     {
+       "mcpServers": {
+         "dsa": {
+           "command": "python",
+           "args": ["-m", "src.mcp_server"],
+           "cwd": "/path/to/daily_stock_analysis"
+         }
        }
      }
-   }
-   ```
+     ```
+
+   - **Global Cursor configuration (`~/.cursor/mcp.json`), Claude Code and other JSON clients that may ignore `cwd`**: change to the repository root in the command before starting Python:
+
+     ```json
+     {
+       "mcpServers": {
+         "dsa": {
+           "command": "/bin/sh",
+           "args": ["-c", "cd \"/path/to/daily_stock_analysis\" && exec \"/path/to/venv/bin/python\" -m src.mcp_server"]
+         }
+       }
+     }
+     ```
+
+     On Windows, use `"command": "cmd"` and `"args": ["/c", "cd /d \"C:\\path\\to\\daily_stock_analysis\" && \"C:\\path\\to\\venv\\Scripts\\python.exe\" -m src.mcp_server"]`.
+
+   - **Codex (`~/.codex/config.toml` or trusted `.codex/config.toml`)**:
+
+     ```toml
+     [mcp_servers.dsa]
+     command = "python"
+     args = ["-m", "src.mcp_server"]
+     cwd = "/path/to/daily_stock_analysis"
+     ```
 
 Built-in strategy resources (MCP `resources`):
 - Exposes all 20 built-in analysis strategies (`strategies/*.yaml`) via `resources/list` and `resources/read`, sorted alphabetically by strategy name under read-only URIs `dsa://strategies/{name}` (for example `dsa://strategies/dragon_head` and `dsa://strategies/shrink_pullback`) with `application/json` MIME type.

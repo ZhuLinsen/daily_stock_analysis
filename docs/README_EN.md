@@ -25,9 +25,7 @@
 
 Analyze your watchlist daily -> generate a decision dashboard -> push to Telegram / Discord / Slack / Email / WeChat Work / Feishu.
 
-[**Product Preview**](#-product-preview) · [**Key Features**](#-key-features) · [**Quick Start**](#-quick-start) · [**Sample Output**](#-sample-output) · [**Documentation Index**](./INDEX_EN.md) · [**Full Guide**](./full-guide_EN.md)
-
-English | [简体中文](../README.md) | [繁體中文](README_CHT.md)
+[**Start**](#-quick-start) · [Demo](https://dsa.zhulinsen.tech) · [Download](https://github.com/ZhuLinsen/daily_stock_analysis/releases/latest) · [Docs](./INDEX_EN.md) · [简](../README.md) · [繁](README_CHT.md)
 
 </div>
 
@@ -101,7 +99,7 @@ Start with one provider and one API key. For multi-model routing, image recognit
 | `OPENAI_API_KEY` | OpenAI-compatible relay or official OpenAI API key | Optional |
 | `OPENAI_BASE_URL` / `OPENAI_MODEL` | Fill these when using an OpenAI-compatible relay (accepts raw model IDs directly; if an upstream ID starts with `openai/` such as `openai/gpt-4o`, write `openai/openai/gpt-4o`) | Optional |
 
-> **Using [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns) (Recommended multi-model aggregator for Claude, GPT & 100+ models)**: x6.ai uses channel mode—besides adding `LLM_X6AI_API_KEY` in **Secrets**, also set `LLM_CHANNELS=x6ai`, `LLM_X6AI_PROTOCOL=openai`, `LLM_X6AI_BASE_URL=https://api.x6.ai/v1`, and `LLM_X6AI_MODELS=<model-id>` in **Variables** (`LLM_X6AI_API_KEY` alone does not activate a route; if a console model ID starts with `openai/` such as `openai/gpt-4o`, write `openai/openai/gpt-4o` so the upstream prefix is preserved—verify available models via the [x6.ai Models API docs](https://x6.ai/zh/docs/api/models) and your account connection test). Ollama is better suited for local or Docker deployment.
+> **Using [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns) (Recommended multi-model aggregator for Claude, GPT & 100+ models)**: x6.ai uses channel mode—besides adding `LLM_X6AI_API_KEY` in **Secrets**, also set `LLM_CHANNELS=x6ai`, `LLM_X6AI_PROTOCOL=openai`, `LLM_X6AI_BASE_URL=https://api.x6.ai/v1`, and `LLM_X6AI_MODELS=<model-id>` in **Variables** (`LLM_X6AI_API_KEY` alone does not activate a route; if a console model ID starts with `openai/` such as `openai/gpt-4o`, write `openai/openai/gpt-4o` so the upstream prefix is preserved—verify available models via the [x6.ai Models API docs](https://x6.ai/en/docs/api/models) and your account connection test). Ollama is better suited for local or Docker deployment.
 
 **Notification channels (configure at least one)**
 
@@ -155,7 +153,7 @@ Open the `Actions` tab and click `I understand my workflows, go ahead and enable
 
 #### 4. Manual Test
 
-`Actions` -> `每日股票分析` (`.github/workflows/00-daily-analysis.yml`) -> `Run workflow` -> `Run workflow`.
+`Actions` -> `每日股票分析` (daily analysis workflow, titled in Chinese; `.github/workflows/00-daily-analysis.yml`) -> `Run workflow` -> `Run workflow`.
 
 #### Done
 
@@ -175,6 +173,9 @@ pip install -r requirements.txt
 # Configure environment variables
 cp .env.example .env && vim .env
 
+# Offline config & environment self-check (optional)
+python main.py --doctor
+
 # Run analysis
 python main.py
 ```
@@ -190,7 +191,7 @@ python main.py --schedule
 python main.py --serve-only
 ```
 
-> Docker deployment, scheduling, and cloud-server WebUI access are documented in the [Full Guide](./full-guide_EN.md).
+> Docker deployment, scheduling, and cloud-server WebUI access are documented in the [Full Guide](./full-guide_EN.md). Pre-built desktop installers are available on [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases/latest); see [desktop packaging](./desktop-package.md) to build from source.
 
 ### Install as an agent plugin
 
@@ -210,46 +211,51 @@ codex plugin add daily-stock-analysis@daily-stock-analysis
 /plugin install daily-stock-analysis@daily-stock-analysis
 ```
 
-Local checkout: `codex plugin marketplace add /path/to/daily_stock_analysis`. Before using the skill, deploy and configure DSA per the [Full Guide](./full-guide_EN.md), or point the agent at an existing checkout via `DSA_REPO_ROOT` / asking the user (examples `chdir` into that root so relative `DATABASE_PATH` / market-review locks match the Web process). In-chat market review with `send_notification=False` requires a checkout that supports that parameter; older checkouts such as v3.35.0 should be updated first to avoid `TypeError` or accidental pushes. For HTTP, see [OpenClaw integration](./openclaw-skill-integration.md) / [Grok Bot integration](./grok-bot-integration.md): in-chat stock analysis must send `"notify": false`, and market review must send `"send_notification": false`. The optional read-only MCP server (`python -m src.mcp_server`, dependency `mcp>=1.0.0,<2`) is likewise configured manually from a full checkout per the [Full Guide](./full-guide_EN.md#read-only-mcp-stdio-server-optional); it is not bundled in the plugin package.
+**Read-only MCP server (optional, requires a full repo checkout):**
+
+```bash
+pip install "mcp>=1.0.0,<2"
+python -m src.mcp_server  # Resolves src directly only from the repo root
+```
+
+When starting outside the checkout, use a command that runs `cd` to the repository root before launching Python for global Cursor settings (`~/.cursor/mcp.json`) and Claude Code. For Codex, set `cwd` under `[mcp_servers.dsa]` in `config.toml`. See the [Full Guide](./full-guide_EN.md#read-only-mcp-stdio-server-optional) for copyable client configs, safety boundaries, batch `resolve_stock`, and optional `--include-macro` (not bundled in the plugin package).
+
+Local checkout: `codex plugin marketplace add /path/to/daily_stock_analysis`. Before using the skill, deploy and configure DSA per the [Full Guide](./full-guide_EN.md), or point the agent at an existing checkout via `DSA_REPO_ROOT` / asking the user (examples `chdir` into that root so relative `DATABASE_PATH` / market-review locks match the Web process). In-chat market review with `send_notification=False` requires a checkout that supports that parameter; older checkouts such as v3.35.0 should be updated first to avoid `TypeError` or accidental pushes. For HTTP, see [OpenClaw integration](./openclaw-skill-integration.md) / [Grok Bot integration](./grok-bot-integration.md): in-chat stock analysis must send `"notify": false`, and market review must send `"send_notification": false`.
 
 ## 📱 Sample Output
+
+> Illustrative format sample mirroring the static demo data in [`apps/dsa-site/src/data/daily_signals.us.json`](../apps/dsa-site/src/data/daily_signals.us.json) (browse interactively at [dsa.zhulinsen.tech](https://dsa.zhulinsen.tech)). Not live market data or investment advice.
 
 ### Decision Dashboard
 
 ```markdown
-🎯 2026-02-08 Decision Dashboard
-Analyzed 3 stocks | 🟢 Buy:0 🟡 Watch:2 🔴 Sell:1
+🎯 Decision Dashboard (Illustrative US Watchlist)
+Analyzed 4 stocks | 🟢 Buy:1 🟡 Hold/Watch:2 🔴 Reduce:1
 
 📊 Summary
-🟡 000657: Watch | Score 65 | Bullish
-🟡 600105: Watch | Score 48 | Range-bound
-🔴 300260: Sell | Score 35 | Bearish
+🟡 NVDA (NVIDIA): Hold | Score 76 | Strong Bullish | Entry 118.50 / Stop 102.00
+🟡 MSFT (Microsoft): Watch | Score 68 | Bullish | Entry 392.00 / Stop 360.00
+🟢 AAPL (Apple): Buy | Score 63 | Bullish | Entry 218.00 / Target 245.00 / Stop 198.00
+🔴 TSLA (Tesla): Reduce | Score 44 | Sideways | Stop 240.00
 
-🚨 Risk Alerts:
-Risk 1: Main-force funds showed notable outflow.
-Risk 2: Chip concentration suggests short-term resistance.
+🚨 Risk Alerts (NVDA):
+- RSI is extended; crowded long positioning amplifies any pullback.
+- Valuation is sensitive to any growth re-rating from hyperscaler capex commentary.
 
-✨ Positive Catalysts:
-Catalyst 1: AI-server supply-chain exposure remains a market focus.
-Catalyst 2: Recent earnings growth provides fundamental support.
+✨ Positive Catalysts (NVDA):
+- Hyperscaler AI capex guidance remains strong into the next cycle.
+- Data-center GPU demand visibility extends through next-gen platform ramp.
 ```
 
-### Market Review
+### Market Review (Structure)
 
 ```markdown
-🎯 2026-01-10 Market Review
+🎯 Market Review (Supports US / HK / A-shares / JP / KR / TW / AU)
 
-📊 Major Indices
-- SSE Composite: 3250.12 (🟢+0.85%)
-- SZSE Component: 10521.36 (🟢+1.02%)
-- ChiNext: 2156.78 (🟢+1.35%)
-
-📈 Market Breadth
-Up: 3920 | Down: 1349 | Limit up: 155 | Limit down: 3
-
-🔥 Sector Performance
-Leading: Internet Services, Media & Entertainment, Minor Metals
-Lagging: Insurance, Airlines & Airports, Solar Equipment
+📊 Major Indices      — Benchmark closes, daily %, and session status
+📈 Market Breadth     — Advancers / decliners (honestly marks missing feeds)
+🔥 Sector Performance — Leading vs. lagging themes and sector rotation
+🧭 Tomorrow's Plan    — Signal breakdown, catalysts, and risk boundaries
 ```
 
 ## ⚙️ Configuration
@@ -261,8 +267,8 @@ Full environment variables, model routing, notification channels, data-source pr
 The Web workspace supports settings, task monitoring, manual analysis, history reports, full Markdown reports, Agent strategy chat, backtest, portfolio management, smart import, and light/dark themes.
 
 ```bash
-python main.py --webui
-python main.py --webui-only
+python main.py --serve
+python main.py --serve-only
 ```
 
 Visit `http://127.0.0.1:8000`. Authentication, smart import, autocomplete, report copying, and cloud-server access are documented in [Local WebUI Management](./full-guide_EN.md#local-webui-management-interface).
@@ -287,18 +293,10 @@ After configuring any available AI API key, the Web `/chat` page can use strateg
       <a href="mailto:zhuls345@gmail.com">zhuls345@gmail.com</a><br>
       Project consulting, deployment support, and feature extensions
     </td>
-    <td align="center" rowspan="3" valign="middle" width="148">
-      <a href="http://xhslink.com/m/tU520DWCKT" target="_blank"><img src="assets/xiaohongshu_tick.jpg" width="112" alt="Xiaohongshu QR code"></a><br>
-      <sub>Follow on Xiaohongshu</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="92" valign="top"><strong>Xiaohongshu</strong></td>
-    <td valign="top"><a href="http://xhslink.com/m/tU520DWCKT">Follow on Xiaohongshu</a></td>
   </tr>
   <tr>
     <td width="92" valign="top"><strong>Feedback</strong></td>
-    <td valign="top"><a href="https://github.com/ZhuLinsen/daily_stock_analysis/issues">GitHub Issues</a> · <a href="https://github.com/ZhuLinsen/daily_stock_analysis/discussions">Discussions</a></td>
+    <td valign="top"><a href="https://github.com/ZhuLinsen/daily_stock_analysis/issues">GitHub Issues</a></td>
   </tr>
 </table>
 

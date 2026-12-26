@@ -143,6 +143,43 @@ def test_chat_send_reports_dispatch_outcome(tmp_path, settings, deliveries, expe
         assert message_hint in body["message"]
 
 
+@pytest.mark.parametrize(
+    "report_language, content, expected_lang",
+    [
+        ("zh", "# Ask AI Session\n\n## AI\n\n### Core Conclusion\n\nWatch AAPL.", "en"),
+        ("en", "# 问股会话\n\n## AI\n\n### 核心结论\n\n关注苹果。", "zh-CN"),
+        ("zh", "## AI\n\n### 핵심 결론\n\n삼성전자를 관찰하세요.", "ko"),
+    ],
+)
+def test_chat_send_image_uses_session_markdown_language(tmp_path, report_language, content, expected_lang):
+    from src.share_image import DEFAULT_XIAOHONGSHU_HANDLE
+
+    config = Config(
+        stock_list=[],
+        report_language=report_language,
+        telegram_bot_token="test-token",
+        telegram_chat_id="test-chat",
+        markdown_to_image_channels=["telegram"],
+    )
+    with patch("api.middlewares.auth.is_auth_enabled", return_value=False), \
+         patch("src.config.get_config", return_value=config), \
+         patch("src.notification.get_config", return_value=config), \
+         patch("imgkit.from_string", return_value=b"png") as render, \
+         patch("src.notification.NotificationService._send_telegram_photo", return_value=True) as send, \
+         patch("src.notification.NotificationService.send_to_telegram") as send_text:
+        client = TestClient(create_app(static_dir=tmp_path / "static"))
+        response = client.post("/api/v1/agent/chat/send", json={"content": content})
+
+    assert response.json() == {"success": True}
+    send.assert_called_once_with(b"png")
+    send_text.assert_not_called()
+    render.assert_called_once()
+    html = render.call_args.args[0]
+    assert f'<html lang="{expected_lang}">' in html
+    assert (DEFAULT_XIAOHONGSHU_HANDLE in html) == (expected_lang == "zh-CN")
+    assert ('class="qr-card' in html) == (expected_lang == "zh-CN")
+
+
 def test_chat_send_reports_cooldown_not_duplicate_when_distinct_chats_overlap(tmp_path):
     import threading
     from src.notification_noise import reset_notification_noise_state
