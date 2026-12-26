@@ -538,8 +538,34 @@ def _is_ascii_alnum_or_hyphen(ch: str) -> bool:
     return _is_ascii_alpha(ch) or ("0" <= ch <= "9") or ch == "-"
 
 
+def _next_code_span_ends(lines: list[str]) -> dict[tuple[int, int], tuple[int, int]]:
+    """Index the first matching backtick run on a later line in the same paragraph."""
+    ends: dict[tuple[int, int], tuple[int, int]] = {}
+    nearest: dict[int, tuple[int, int]] = {}
+    for row in reversed(range(len(lines))):
+        line = lines[row]
+        if (
+            not line.strip() or _ANY_ATX_HEADING_RE.match(line)
+            or _FENCE_OPEN_BACKTICK_RE.match(line) or _FENCE_OPEN_TILDE_RE.match(line)
+            or _THEMATIC_BREAK_RE.match(line) or _SETEXT_UNDERLINE_RE.match(line)
+        ):
+            nearest.clear()
+            continue
+        first: dict[int, tuple[int, int]] = {}
+        for match in re.finditer(r"`+", line):
+            width = len(match[0])
+            if width in nearest:
+                ends[row, width] = nearest[width]
+            first.setdefault(width, (row, match.end()))
+        nearest.update(first)
+    return ends
+
+
 class _HtmlContainerScanner:
-    def __init__(self) -> None:
+    def __init__(self, lines: list[str]) -> None:
+        self.span_ends = _next_code_span_ends(lines)
+        self.span_end: tuple[int, int] | None = None
+        self.row = 0
         self.stack: list[tuple[str, int]] = []
         self.tag_counts: dict[str, int] = {}
         self.in_comment = False
@@ -676,6 +702,12 @@ class _HtmlContainerScanner:
                         idx = close_pos + r_len
                     else:
                         ptr_by_len[r_len] = ptr
+                        # Inline code can quote a closing HTML tag on the next line.
+                        # Only consume a span if an equal-width closer really exists.
+                        if self.in_container():
+                            self.span_end = self.span_ends.get((self.row, r_len))
+                            if self.span_end:
+                                return True
                         idx = tick_end
                 else:
                     idx = tick_end
@@ -723,7 +755,7 @@ def _markdown_block_line_masks(
     is_pure_comment = [False] * len(lines)
     # Each container entry is [kind, child_indent, awaiting_first_content].
     containers: list[list[object]] = []
-    scanner = _HtmlContainerScanner()
+    scanner = _HtmlContainerScanner(lines)
     fence: tuple[str, int, int] | None = None
     html_block: tuple[int, int] | None = None
     pure_comment_start_idx: int | None = None
@@ -737,6 +769,14 @@ def _markdown_block_line_masks(
             entry[2] = False
 
     for idx, line in enumerate(lines):
+        scanner.row = idx
+        if scanner.span_end is not None:
+            end_row, offset = scanner.span_end
+            protected[idx] = True
+            if idx == end_row:
+                scanner.span_end = None
+                scanner.scan_line(line[offset:], len(containers), allow_backticks=True)
+            continue
         rem = line
         matched_depth = 0
         lazy_continued = False
@@ -1396,7 +1436,14 @@ def _strip_downloads_section(body: str, tag: str | None = None, repo: str | None
             ),
             None,
         )
-        if first_pair_content_idx is None or has_non_downloads_ancestor[first_pair_content_idx]:
+        if first_pair_content_idx is None:
+            # A maintainer may have deleted the generated heading and table.
+            # The empty top-level slot still precedes any manual reinstall list.
+            if first_heading_end == end_idx and not has_non_downloads_ancestor[start_idx]:
+                first_headingless_pair = (end_idx, end_idx, start_idx, end_idx)
+                break
+            continue
+        if has_non_downloads_ancestor[first_pair_content_idx]:
             continue
         has_table_before_heading = False
         for cursor in range(start_idx + 1, first_heading_end - 1):

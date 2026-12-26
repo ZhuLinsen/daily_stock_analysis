@@ -2358,6 +2358,33 @@ def test_archive_preserves_subsequent_reinstall_table_after_edited_first_table_o
     assert module._section_for(archived, "1.2.5") == expected_125
 
 
+def test_archive_respects_multiline_code_in_rollback_and_empty_generated_slot() -> None:
+    module = _load_release_notes_module()
+    tag, repo = "v1.2.0", "owner/project"
+    generated = module._downloads_section(tag, repo=repo)
+    manual = "\n".join(generated[1:-1])
+    for ticks in ("`", "``"):
+        body = (
+            "### Rollback\n\n<details>\n<summary>Restore</summary>\n\n"
+            f"Example {ticks}template\n</details> end{ticks}\n\n{manual}\n\n</details>"
+        )
+        assert module._strip_downloads_section(body, tag=tag, repo=repo) == body
+
+    rollback = f"### Rollback\n\nUse these packages.\n\n{manual}"
+    for filler in ("", "\n  \n", "<!-- template removed -->\n"):
+        empty = f"{generated[0]}\n{filler}{generated[-1]}"
+        assert module._strip_downloads_section(
+            f"{empty}\n\n{rollback}", tag=tag, repo=repo
+        ) == (f"{filler.strip()}\n\n{rollback}" if filler.strip() else rollback)
+
+    # Unmatched ticks must not hide the real closing tag or the next generated slot.
+    for end in ("", "``", "\n\n`"):
+        prefix = f"<details>\n\nOpen `example\n</details>{end}"
+        assert module._strip_downloads_section(
+            f"{prefix}\n\n{manual}", tag=tag, repo=repo
+        ) == prefix
+
+
 def test_archive_preserves_downloads_inside_open_details_containers_across_blank_lines(
     monkeypatch,
     tmp_path,
