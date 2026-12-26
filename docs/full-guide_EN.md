@@ -1629,6 +1629,8 @@ Skill opinion outcomes use the same intraday anchor. New results are stored sepa
 
 Backtesting triggers automatically after the daily analysis flow completes (non-blocking; failures do not affect notifications). It can also be triggered manually via API.
 
+> Benchmark comparison currently covers A-shares (CSI 300, `sh000300`) and US stocks (S&P 500, `SPX`) using the same actual evaluation start/end dates as the stock backtest (`eval_start_date`/`eval_end_date` are persisted at evaluation time, avoiding premarket-date or suspension misalignment). Samples with an unknown end date or missing/non-positive benchmark start/end prices are excluded as unavailable; it never falls back to the benchmark's own Nth bar. `POST /api/v1/backtest/run` sets `include_benchmark=true` by default and best-effort backfills missing benchmark index daily bars into local cache; `include_benchmark=false` only skips network backfill while cached bars still participate. With `include_benchmark=true` and local benchmark data available, overall and all per-stock summaries for the current window are refreshed so revised benchmark history stays consistent between stored and dynamic queries. For partial coverage, the page shows "Comparable samples X/Y" and the comparable simulated return; excess return only uses paired samples with both simulated and benchmark returns.
+
 ### Evaluation Metrics
 
 | Metric | Description |
@@ -1639,6 +1641,7 @@ Backtesting triggers automatically after the daily analysis flow completes (non-
 | `avg_simulated_return_pct` | Average simulated execution return (including SL/TP exits) |
 | `stop_loss_trigger_rate` | Stop-loss trigger rate (only counts records with SL configured) |
 | `take_profit_trigger_rate` | Take-profit trigger rate (only counts records with TP configured) |
+| `benchmark` | Benchmark comparison object: `status` (`ok`/`partial`/`unavailable`), `symbols`, `aligned_count`, `completed_count`, `avg_benchmark_return_pct` (average benchmark return), `avg_aligned_simulated_return_pct` (average simulated return of comparable samples), `avg_excess_return_pct` (comparable simulated return minus benchmark return) |
 
 ---
 

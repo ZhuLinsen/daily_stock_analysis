@@ -219,11 +219,27 @@ function phaseBreakdownText(metrics: PerformanceMetrics, language: UiLanguage): 
   return parts;
 }
 
+const BENCHMARK_SYMBOL_LABELS: Record<string, { zh: string; en: string }> = {
+  sh000300: { zh: '沪深300', en: 'CSI 300' },
+  SPX: { zh: '标普500', en: 'S&P 500' },
+};
+
+function benchmarkText(metrics: PerformanceMetrics, language: UiLanguage): string | null {
+  const benchmark = metrics.benchmark;
+  if (!benchmark || benchmark.status === 'unavailable' || !Array.isArray(benchmark.symbols) || benchmark.symbols.length === 0) {
+    return null;
+  }
+  return benchmark.symbols
+    .map((symbol) => BENCHMARK_SYMBOL_LABELS[symbol]?.[language] ?? symbol)
+    .join(' / ');
+}
+
 // ============ Performance Card ============
 
 const PerformanceCard: React.FC<{ metrics: PerformanceMetrics; title: string; language: UiLanguage }> = ({ metrics, title, language }) => {
   const text = BACKTEST_TEXT[language];
   const phaseText = phaseBreakdownText(metrics, language);
+  const benchmarkName = benchmarkText(metrics, language);
   return (
     <Card variant="gradient" padding="md" className="animate-fade-in">
       <div className="mb-3">
@@ -233,6 +249,15 @@ const PerformanceCard: React.FC<{ metrics: PerformanceMetrics; title: string; la
       <MetricRow label={text.winRate} value={pct(metrics.winRatePct)} accent />
       <MetricRow label={text.avgSimulatedReturn} value={pct(metrics.avgSimulatedReturnPct)} />
       <MetricRow label={text.avgStockReturn} value={pct(metrics.avgStockReturnPct)} />
+      {metrics.benchmark && metrics.benchmark.status !== 'unavailable' ? (
+        <>
+          <MetricRow label={text.benchmarkReturn} value={pct(metrics.benchmark.avgBenchmarkReturnPct)} />
+          {metrics.benchmark.status === 'partial' ? (
+            <MetricRow label={text.avgComparableReturn} value={pct(metrics.benchmark.avgAlignedSimulatedReturnPct)} />
+          ) : null}
+          <MetricRow label={text.excessReturn} value={pct(metrics.benchmark.avgExcessReturnPct)} />
+        </>
+      ) : null}
       <MetricRow label={text.stopLossTriggerRate} value={pct(metrics.stopLossTriggerRate)} />
       <MetricRow label={text.takeProfitTriggerRate} value={pct(metrics.takeProfitTriggerRate)} />
       <MetricRow label={text.avgDaysToFirstHit} value={metrics.avgDaysToFirstHit != null ? metrics.avgDaysToFirstHit.toFixed(1) : '--'} />
@@ -252,6 +277,17 @@ const PerformanceCard: React.FC<{ metrics: PerformanceMetrics; title: string; la
           <span className="text-warning">{metrics.neutralCount}</span>
         </span>
       </div>
+      {benchmarkName ? (
+        <div className="mt-3 border-t border-white/10 pt-2 text-xs text-muted-text">
+          {formatUiText(text.benchmarkSummary, { names: benchmarkName })}
+          {metrics.benchmark?.status === 'partial'
+            ? ` · ${formatUiText(text.benchmarkPartial, {
+                aligned: metrics.benchmark.alignedCount,
+                completed: metrics.benchmark.completedCount,
+              })}`
+            : ''}
+        </div>
+      ) : null}
       {phaseText ? (
         <div className="mt-3 border-t border-white/10 pt-2 text-xs text-muted-text">
           {formatUiText(text.phaseDistribution, { text: phaseText })}

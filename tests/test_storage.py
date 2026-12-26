@@ -2432,5 +2432,43 @@ class TestStorage(unittest.TestCase):
             Config.reset_instance()
             self._cleanup_temp_dir(db_dir)
 
+    def test_backtest_result_eval_date_migration_adds_columns(self):
+        DatabaseManager.reset_instance()
+        Config.reset_instance()
+        temp_dir = tempfile.TemporaryDirectory()
+        db_path = os.path.join(temp_dir.name, "backtest_eval_dates.db")
+        try:
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE backtest_results (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        analysis_history_id INTEGER NOT NULL,
+                        code VARCHAR(10) NOT NULL,
+                        analysis_date DATE,
+                        eval_window_days INTEGER NOT NULL DEFAULT 10,
+                        engine_version VARCHAR(16) NOT NULL DEFAULT 'v1',
+                        eval_status VARCHAR(16) NOT NULL DEFAULT 'pending',
+                        evaluated_at DATETIME
+                    )
+                    """
+                )
+                conn.commit()
+
+            DatabaseManager(db_url=f"sqlite:///{db_path}")
+
+            with sqlite3.connect(db_path) as conn:
+                columns = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(backtest_results)").fetchall()
+                }
+            self.assertIn("eval_start_date", columns)
+            self.assertIn("eval_end_date", columns)
+        finally:
+            DatabaseManager.reset_instance()
+            Config.reset_instance()
+            temp_dir.cleanup()
+
+
 if __name__ == '__main__':
     unittest.main()
