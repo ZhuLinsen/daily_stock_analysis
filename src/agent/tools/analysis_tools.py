@@ -158,6 +158,7 @@ def _with_scoped_intraday_volume(stock_code: str, df):
         and str(partial.get("date"))[:10] == scoped_session_date.isoformat()
     ):
         augmented = _concat_aligned_partial_bar(clean_df, partial)
+        augmented.attrs = dict(getattr(clean_df, "attrs", {}))
         return augmented, scoped_ctx
     return clean_df, None
 
@@ -407,6 +408,8 @@ calculate_ma_tool = ToolDefinition(
 
 def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
     """Analyse volume-price patterns over recent trading days."""
+    import pandas as pd
+    from data_provider.base import effective_volume_series
     from src.services.history_loader import load_history_df
 
     df, source = load_history_df(stock_code, days=max(days + 20, 60))
@@ -416,8 +419,10 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
 
     df, scoped_intraday_ctx = _with_scoped_intraday_volume(stock_code, df)
     df = _drop_invalid_date_rows(df)
+    attrs_backup = dict(getattr(df, "attrs", {}))
     if "date" in df.columns:
         df = df.sort_values("date", key=_date_sort_key).reset_index(drop=True)
+        df.attrs = dict(attrs_backup)
     # Select the requested number of completed sessions before computing baselines;
     # exclude both today's active partial session and any older pre-close cached rows.
     base_df = df.iloc[:-1] if scoped_intraday_ctx is not None else df
@@ -426,21 +431,36 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
         for row in base_df.to_dict(orient="records")
     ]
     completed_pool = base_df if all(keep_completed) else base_df.loc[keep_completed]
-    completed_df = completed_pool.tail(days)
+    completed_df = completed_pool.tail(days).copy()
+    completed_df.attrs = dict(attrs_backup)
     if len(completed_df) < 5:
         return {"error": f"Insufficient data for volume analysis (got {len(completed_df)} days, need >= 5)"}
 
     close = completed_df["close"]
-    volume = completed_df["volume"]
+    volume = effective_volume_series(completed_df)
 
-    # Average volumes (exclude incomplete US intraday bar and stale partial bars from completed-day baselines)
-    avg_vol_5 = float(volume.tail(5).mean())
-    avg_vol_10 = float(volume.tail(10).mean())
-    avg_vol_20 = float(volume.tail(20).mean()) if len(completed_df) >= 20 else avg_vol_10
-    latest_vol = (
-        float(df["volume"].iloc[-1])
-        if scoped_intraday_ctx is not None
-        else float(completed_df["volume"].iloc[-1])
+    def _complete_window_mean(series) -> Optional[float]:
+        if len(series) == 0 or bool(series.isna().any()):
+            return None
+        mean_val = float(series.mean())
+        return mean_val if math.isfinite(mean_val) else None
+
+    # Average volumes (exclude incomplete US intraday bar and stale partial bars from completed-day baselines).
+    # Known missing volume in a window makes that window's average unavailable (no substitute older day).
+    # Short-window (< 20 completed sessions) keeps the existing avg_vol_10 fallback when volumes are valid.
+    avg_vol_5 = _complete_window_mean(volume.tail(5))
+    avg_vol_10 = _complete_window_mean(volume.tail(10))
+    if len(completed_df) >= 20:
+        avg_vol_20 = _complete_window_mean(volume.tail(20))
+    else:
+        avg_vol_20 = None if bool(volume.isna().any()) else avg_vol_10
+
+    full_volume = effective_volume_series(df) if scoped_intraday_ctx is not None else volume
+    raw_latest_vol = full_volume.iloc[-1] if len(full_volume) > 0 else float("nan")
+    latest_vol: Optional[float] = (
+        float(raw_latest_vol)
+        if pd.notna(raw_latest_vol) and math.isfinite(float(raw_latest_vol))
+        else None
     )
 
     volume_ratio_basis: Optional[str] = None
@@ -473,15 +493,26 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
             volume_ratio_basis = "intraday_unavailable"
         vol_ratio_20d = None
     else:
-        vol_ratio_5d = round(latest_vol / avg_vol_5, 2) if avg_vol_5 > 0 else None
-        vol_ratio_20d = round(latest_vol / avg_vol_20, 2) if avg_vol_20 > 0 else None
+        vol_ratio_5d = (
+            round(latest_vol / avg_vol_5, 2)
+            if (latest_vol is not None and avg_vol_5 is not None and avg_vol_5 > 0)
+            else None
+        )
+        vol_ratio_20d = (
+            round(latest_vol / avg_vol_20, 2)
+            if (latest_vol is not None and avg_vol_20 is not None and avg_vol_20 > 0)
+            else None
+        )
 
     # Price direction for each day
     price_change = close.diff()
 
-    # Volume-price correlation (last N days)
+    # Volume-price correlation (last N days, using effective volumes so missing days aren't zero-filled)
     try:
-        pairs = completed_df[["volume", "close"]].astype(float).replace([math.inf, -math.inf], float("nan")).dropna()
+        pairs = pd.DataFrame({
+            "volume": volume,
+            "close": pd.to_numeric(close, errors="coerce"),
+        }).replace([math.inf, -math.inf], float("nan")).dropna()
         vp_corr = None
         # Floating-point centering can give a constant decimal series nonzero variance.
         if pairs["volume"].nunique() > 1 and pairs["close"].nunique() > 1:
@@ -491,24 +522,33 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
         vp_corr = None
 
     # Detect shrinking volume on up days (bearish divergence) vs expanding on up days (healthy)
-    up_days = completed_df[price_change > 0]
-    down_days = completed_df[price_change < 0]
-    both_directions = not up_days.empty and not down_days.empty
-    avg_up_vol = float(up_days["volume"].mean()) if len(up_days) > 0 else 0
-    avg_down_vol = float(down_days["volume"].mean()) if len(down_days) > 0 else 0
+    up_vols = volume[price_change > 0].dropna()
+    down_vols = volume[price_change < 0].dropna()
+    both_directions = not up_vols.empty and not down_vols.empty
+    avg_up_vol = float(up_vols.mean()) if not up_vols.empty else 0.0
+    avg_down_vol = float(down_vols.mean()) if not down_vols.empty else 0.0
 
-    # Volume trend: compare last 5 days vs prior 5 days
+    # Volume trend: compare last 5 days vs prior 5 days (requires complete non-missing 5d windows)
     if len(volume) >= 10:
-        recent_5_avg = float(volume.tail(5).mean())
-        prior_5_avg = float(volume.iloc[-10:-5].mean())
-        vol_trend_pct = round((recent_5_avg - prior_5_avg) / prior_5_avg * 100, 1) if prior_5_avg > 0 else 0
-        vol_trend = "放量" if vol_trend_pct > 20 else "缩量" if vol_trend_pct < -20 else "量能平稳"
+        recent_5_avg = _complete_window_mean(volume.tail(5))
+        prior_5_avg = _complete_window_mean(volume.iloc[-10:-5])
+        if recent_5_avg is None or prior_5_avg is None:
+            vol_trend_pct = None
+            vol_trend = "数据不足"
+        else:
+            vol_trend_pct = round((recent_5_avg - prior_5_avg) / prior_5_avg * 100, 1) if prior_5_avg > 0 else 0
+            vol_trend = "放量" if vol_trend_pct > 20 else "缩量" if vol_trend_pct < -20 else "量能平稳"
     else:
         vol_trend_pct = 0
         vol_trend = "数据不足"
 
-    # High-volume days (> 2x 20d avg)
-    high_vol_days = int((volume > avg_vol_20 * 2).sum()) if avg_vol_20 > 0 else 0
+    # High-volume days (> 2x 20d avg); unavailable when 20d average is unavailable
+    if avg_vol_20 is None:
+        high_vol_days = None
+    elif avg_vol_20 > 0:
+        high_vol_days = int((volume > avg_vol_20 * 2).sum())
+    else:
+        high_vol_days = 0
 
     # Volume-price pattern interpretation
     pattern = "未知"
@@ -516,9 +556,9 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
         pattern = "量价配合良好（上涨放量、下跌缩量）"
     elif both_directions and avg_down_vol > avg_up_vol * 1.3:
         pattern = "量价背离（下跌放量、上涨缩量，偏空）"
-    elif vol_ratio_5d and vol_ratio_5d > 1.5:
+    elif vol_ratio_5d is not None and vol_ratio_5d > 1.5:
         pattern = "近期明显放量"
-    elif vol_ratio_5d and vol_ratio_5d < 0.6:
+    elif vol_ratio_5d is not None and vol_ratio_5d < 0.6:
         pattern = "近期明显缩量"
     else:
         pattern = "量价关系中性"
@@ -528,8 +568,8 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
         "source": source,
         "period_days": len(completed_df),
         "latest_volume": latest_vol,
-        "avg_volume_5d": round(avg_vol_5, 0),
-        "avg_volume_20d": round(avg_vol_20, 0),
+        "avg_volume_5d": round(avg_vol_5, 0) if avg_vol_5 is not None else None,
+        "avg_volume_20d": round(avg_vol_20, 0) if avg_vol_20 is not None else None,
         "volume_ratio_vs_5d": vol_ratio_5d,
         "volume_ratio_vs_20d": vol_ratio_20d,
         **(
@@ -598,8 +638,10 @@ def _handle_analyze_pattern(stock_code: str, days: int = 60) -> dict:
 
     from src.services.history_loader import closed_agent_bars
     df = closed_agent_bars(stock_code, df)
+    attrs_backup = dict(getattr(df, "attrs", {}))
     history = df  # full loaded history: pre-trend before a candle may precede the scan window
     df = df.tail(days).copy().reset_index(drop=True)
+    df.attrs = dict(attrs_backup)
     if len(df) < 10:
         return {"error": f"Insufficient data for pattern analysis (got {len(df)} days, need >= 10)"}
 
@@ -650,10 +692,26 @@ def _handle_analyze_pattern(stock_code: str, days: int = 60) -> dict:
         if "volume" not in df:
             return False
         try:
-            if df.attrs.get("volume_unverified") or agent_volume_unverified(stock_code):
+            if (
+                df.attrs.get("volume_unverified")
+                or df.attrs.get("volume_unavailable")
+                or agent_volume_unverified(stock_code)
+            ):
                 return False
+            from data_provider.base import extract_volume_missing_dates, normalize_iso_date_str
+
+            tail_6 = df.tail(6)
+            if len(tail_6) < 6:
+                return False
+            missing_dates = extract_volume_missing_dates(df)
+            if missing_dates and "date" in tail_6.columns:
+                if any(
+                    (d := normalize_iso_date_str(v)) is not None and d in missing_dates
+                    for v in tail_6["date"].tolist()
+                ):
+                    return False
             # Decimal strings reject boolean flags and preserve equality at the 1.5x boundary.
-            volumes = [Decimal(str(value)) for value in df["volume"].tail(6)]
+            volumes = [Decimal(str(value)) for value in tail_6["volume"]]
             if not all(v.is_finite() and v >= 0 for v in volumes):
                 return False
             avg_5d = sum(volumes[:-1]) / 5

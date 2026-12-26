@@ -552,13 +552,26 @@ def clamp_db_analysis_context_to_cutoff(
             rebuilt["yesterday"] = (
                 prev_bar.to_dict() if hasattr(prev_bar, "to_dict") else dict(prev_bar)
             )
-            prev_vol = getattr(prev_bar, "volume", None)
-            latest_vol = getattr(latest_bar, "volume", None)
-            if prev_vol and prev_vol > 0 and latest_vol is not None:
+            prev_vol = rebuilt["yesterday"].get("volume")
+            latest_vol = rebuilt["today"].get("volume")
+            if (
+                prev_vol is not None
+                and latest_vol is not None
+                and math.isfinite(float(prev_vol))
+                and math.isfinite(float(latest_vol))
+                and float(prev_vol) > 0
+                and float(latest_vol) >= 0
+            ):
                 rebuilt["volume_change_ratio"] = round(float(latest_vol) / float(prev_vol), 2)
-            prev_close = getattr(prev_bar, "close", None)
-            latest_close = getattr(latest_bar, "close", None)
-            if prev_close and prev_close > 0 and latest_close is not None:
+            prev_close = rebuilt["yesterday"].get("close")
+            latest_close = rebuilt["today"].get("close")
+            if (
+                prev_close is not None
+                and latest_close is not None
+                and math.isfinite(float(prev_close))
+                and math.isfinite(float(latest_close))
+                and float(prev_close) > 0
+            ):
                 rebuilt["price_change_ratio"] = round(
                     (float(latest_close) - float(prev_close)) / float(prev_close) * 100, 2
                 )

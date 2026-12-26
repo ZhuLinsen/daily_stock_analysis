@@ -482,15 +482,30 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
             )
 
     # A float column cannot hold None: convert missing bar fields at export.
+    from data_provider.base import (
+        extract_volume_missing_dates,
+        normalize_iso_date_set,
+        normalize_iso_date_str,
+    )
+    attrs = getattr(df, "attrs", None) or {}
+    missing_vol_dates = extract_volume_missing_dates(df)
+    amount_unavailable = bool(attrs.get("amount_unavailable"))
+    missing_amt_dates = normalize_iso_date_set(attrs.get("amount_missing_dates"))
+
     history = df.tail(effective_days)
     # Both providers and old cached bars may contain infinite returns after a zero close.
     valid = history.notna() & ~history.isin([float("inf"), float("-inf")])
     records = history.astype(object).where(valid, None).to_dict(orient="records")
-    # Ensure date is string. Missing volume ratios are null, matching
-    # get_analysis_context(); do not fill them back to 1.0.
+    # Ensure date is string. Missing volume / volume ratios are null, matching
+    # get_analysis_context() and DB cache behavior; do not fill them back to 0 or 1.0.
     for r in records:
+        row_date_iso = normalize_iso_date_str(r.get("date"))
         if "date" in r:
             r["date"] = str(r["date"])
+        if "volume" in r and row_date_iso and row_date_iso in missing_vol_dates:
+            r["volume"] = None
+        if "amount" in r and (amount_unavailable or (row_date_iso and row_date_iso in missing_amt_dates)):
+            r["amount"] = None
         if "volume_ratio" in r:
             r["volume_ratio"] = finite_volume_ratio(r["volume_ratio"])
 
