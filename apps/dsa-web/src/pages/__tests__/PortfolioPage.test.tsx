@@ -941,7 +941,26 @@ describe('PortfolioPage FX refresh', () => {
     expect(within(drawdownFlag as HTMLElement).getAllByText('不可用')).toHaveLength(2);
   });
 
-  it('treats stale-FX drawdown as unavailable instead of normal', async () => {
+  it('keeps valid weekend drawdown visible after FX refresh while the quote badge stays stale', async () => {
+    getSnapshot.mockResolvedValue(makeSnapshot({ fxStale: true }));
+    getRisk.mockResolvedValue(makeRisk({
+      drawdown: { seriesPoints: 3, maxDrawdownPct: 0, currentDrawdownPct: 0, alert: false, fxStale: true, fxFallback: false },
+    }));
+    refreshFx.mockResolvedValueOnce({
+      asOf: '2026-01-04', accountCount: 1, pairCount: 1, updatedCount: 0, staleCount: 1, errorCount: 0,
+    });
+    render(<PortfolioPage />);
+    await waitForInitialLoad();
+    fireEvent.click(screen.getByRole('button', { name: '刷新汇率' }));
+    expect(await screen.findByText(/本次刷新已更新 0 对，1 对有可用报价/)).toBeInTheDocument();
+    expect(screen.getByText('过期')).toBeInTheDocument();
+    const card = within(screen.getByText('回撤监控').closest('div.rounded-2xl') as HTMLElement);
+    expect(card.getByText('最大回撤: 0.00%')).toBeInTheDocument();
+    expect(card.getByText('当前回撤: 0.00%')).toBeInTheDocument();
+    expect(card.getByText('告警: 否')).toBeInTheDocument();
+  });
+
+  it.each([undefined, true])('hides unreliable or unverified stale drawdown (fxFallback=%s)', async (fxFallback) => {
     getRisk.mockResolvedValueOnce(makeRisk({
       drawdown: {
         seriesPoints: 10,
@@ -949,6 +968,7 @@ describe('PortfolioPage FX refresh', () => {
         currentDrawdownPct: 0,
         alert: false,
         fxStale: true,
+        fxFallback,
       },
     }));
 
@@ -2262,7 +2282,8 @@ describe('PortfolioPage FX refresh', () => {
     expect(screen.queryByText('当前范围无可刷新的汇率对。')).not.toBeInTheDocument();
   });
 
-  it('shows warning feedback when FX refresh still falls back to stale rates', async () => {
+  it.each([false, true])('keeps refresh counts separate from snapshot fxStale=%s', async (fxStale) => {
+    getSnapshot.mockResolvedValue(makeSnapshot({ fxStale }));
     refreshFx.mockResolvedValueOnce({
       asOf: '2026-03-19',
       accountCount: 1,
@@ -2278,7 +2299,8 @@ describe('PortfolioPage FX refresh', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '刷新汇率' }));
 
-    expect(await screen.findByText(/stale\/fallback 汇率/)).toBeInTheDocument();
+    expect(await screen.findByText('本次刷新已更新 1 对，1 对有可用报价但未保存查询日汇率，失败 0 对。')).toBeInTheDocument();
+    expect(screen.getByText(fxStale ? '过期' : '最新')).toBeInTheDocument();
   });
 
   it('shows warning feedback when FX refresh returns online errors without stale pairs', async () => {
@@ -4622,7 +4644,35 @@ describe('PortfolioPage FX refresh', () => {
       getAccounts.mockResolvedValue({ accounts: [replacement] });
       fireEvent.click(screen.getByRole('button', { name: '刷新数据' }));
       await expectReadOnly();
-      expect(getSnapshot).toHaveBeenLastCalledWith(expect.objectContaining({ accountId: undefined }));
+      // The aggregate snapshot effect can run after the read-only UI commits.
+      await waitFor(() => {
+        expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: undefined, costMethod: 'avg', includeRealtime: false });
+      });
+    });
+
+    it('keeps the aggregate snapshot when the old account responds after ID reuse', async () => {
+      await openRestoredAccount();
+      const pending = deferredPromise<ReturnType<typeof makeSnapshot>>();
+      getAccounts.mockResolvedValue({ accounts: [{ ...original, createdAt: '2026-11-12T00:00:00Z' }] });
+      getSnapshot.mockClear();
+      getSnapshot.mockImplementation(({ accountId }: { accountId?: number }) => (
+        accountId === original.id ? pending.promise : Promise.resolve({ ...makeSnapshot(), totalEquity: 4321 })
+      ));
+      getRisk.mockClear();
+
+      fireEvent.click(screen.getByRole('button', { name: '刷新数据' }));
+      expect(getSnapshot).toHaveBeenLastCalledWith(expect.objectContaining({ accountId: original.id }));
+      await expectReadOnly();
+      expect(await screen.findByText('CNY 4,321.00')).toBeInTheDocument();
+
+      await act(async () => {
+        pending.resolve(makeSnapshot({ accountId: original.id }));
+        await pending.promise;
+      });
+
+      expect(screen.getByText('CNY 4,321.00')).toBeInTheDocument();
+      expect(getRisk).toHaveBeenCalledWith(expect.objectContaining({ accountId: undefined }));
+      expect(getRisk).not.toHaveBeenCalledWith(expect.objectContaining({ accountId: original.id }));
     });
 
     it('checks the selected account before sending a trade even without an explicit refresh', async () => {

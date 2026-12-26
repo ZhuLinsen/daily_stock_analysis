@@ -23,7 +23,7 @@ from src.services.decision_signal_service import DecisionSignalService
 from src.services.portfolio_import_service import PortfolioImportService
 from src.services.portfolio_risk_service import PortfolioRiskService
 from src.services.portfolio_service import PortfolioBusyError, PortfolioService
-from src.storage import DatabaseManager
+from src.storage import DatabaseManager, PortfolioDailySnapshot, PortfolioPositionLot
 
 
 def _reset_auth_globals() -> None:
@@ -814,10 +814,766 @@ class PortfolioPr2TestCase(unittest.TestCase):
             is_stale=False,
         )
 
-        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", side_effect=AssertionError("should not call")):
+        with patch("src.services.portfolio_service.yf") as provider:
             self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 1), cost_method="fifo")
+        provider.Ticker.assert_not_called()
 
-    def test_fx_refresh_fallback_marks_stale(self) -> None:
+    def _fx_cash_account(self, base: str) -> int:
+        aid = self.service.create_account(name="FX", broker="Demo", market="us", base_currency=base)["id"]
+        self.service.record_cash_ledger(
+            account_id=aid, event_date=date(2026, 1, 2), direction="in", amount=100, currency="USD",
+        )
+        return aid
+
+    def _usd_quote(self, day: int, rate: float, *, stale: bool = False) -> None:
+        self.service.repo.save_fx_rate(
+            from_currency="USD", to_currency="CNY", rate_date=date(2026, 1, day), rate=rate, is_stale=stale,
+        )
+
+    def _refresh_usd(self, aid: int, requested: int, quoted: int, rate: float) -> None:
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.return_value = pd.DataFrame(
+                {"Close": [rate]}, index=[date(2026, 1, quoted)],
+            )
+            result = self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, requested))
+            self.assertEqual(result["stale_count" if requested != quoted else "updated_count"], 1)
+
+    def test_fx_race_backfill_between_replay_and_snapshot_write(self) -> None:
+        from sqlalchemy import event
+
+        aid = self._fx_cash_account("CNY")
+        self._usd_quote(1, 8)
+        with self.db.get_session() as session:
+            engine = session.get_bind()
+        for snapshot_only in (False, True):
+            with self.subTest(snapshot_only=snapshot_only):
+                self._usd_quote(2, 8, stale=True)
+                self.assertEqual(self.service.get_portfolio_snapshot(
+                    account_id=aid, as_of=date(2026, 1, 2), read_only=True,
+                )["total_equity"], 800)
+                refreshed = False
+
+                def refresh_before_write(conn, cursor, statement, parameters, context, executemany):
+                    nonlocal refreshed
+                    writes = ("BEGIN IMMEDIATE", "DELETE", "INSERT", "UPDATE")
+                    if refreshed or not statement.lstrip().upper().startswith(writes):
+                        return
+                    refreshed = True
+                    self._refresh_usd(aid, 4, 2, 6.4)
+
+                event.listen(engine, "before_cursor_execute", refresh_before_write)
+                try:
+                    result = self.service.get_portfolio_snapshot(
+                        account_id=aid, as_of=date(2026, 1, 2), snapshot_only=snapshot_only,
+                    )
+                finally:
+                    event.remove(engine, "before_cursor_execute", refresh_before_write)
+                self.assertTrue(refreshed)
+                self.assertEqual(result["total_equity"], 640)
+                with self.db.get_session() as session:
+                    saved = session.query(PortfolioDailySnapshot).filter_by(
+                        account_id=aid, snapshot_date=date(2026, 1, 2),
+                    ).one()
+                    self.assertEqual(saved.total_equity, 640)
+                risk = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 4))
+                self.assertEqual(risk["drawdown"]["max_drawdown_pct"], 0)
+                self.assertFalse(risk["drawdown"]["alert"])
+
+    def test_fx_retry_preserves_stop_loss_precision(self) -> None:
+        day = date(2026, 1, 2)
+        aid = self._fx_cash_account("CNY")
+        self.service.record_trade(
+            account_id=aid, symbol="AAPL", trade_date=day, side="buy",
+            quantity=1, price=100, market="us", currency="USD",
+        )
+        self._save_close("AAPL", day, 75.0000000001)
+        self._usd_quote(2, 8, stale=True)
+        write = self.service.repo.replace_positions_lots_and_snapshot
+        attempts = []
+
+        def refresh_before_first_write(**kwargs):
+            if not attempts:
+                self._refresh_usd(aid, 4, 2, 6.4)
+            attempts.append(kwargs["total_equity"])
+            return write(**kwargs)
+
+        with patch.object(self.service.repo, "replace_positions_lots_and_snapshot", refresh_before_first_write):
+            report = self.risk_service.get_risk_report(account_id=aid, as_of=day, include_realtime=False)
+
+        self.assertEqual(len(attempts), 2)
+        self.assertAlmostEqual(attempts[0], 600)
+        self.assertAlmostEqual(attempts[1], 480)
+        self.assertEqual(report["stop_loss"]["near_count"], 1)
+        self.assertEqual(report["stop_loss"]["triggered_count"], 0)
+
+    def test_fx_unused_backfill_preserves_realtime_drawdown_peak(self) -> None:
+        friday, sunday = date(2026, 1, 2), date(2026, 1, 4)
+        aid = self.service.create_account(name="Peak", broker="Demo", market="us", base_currency="CNY")["id"]
+        self.service.record_cash_ledger(
+            account_id=aid, event_date=friday, direction="in", amount=1000, currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid, symbol="AAPL", trade_date=friday, side="buy",
+            quantity=1, price=100, market="us", currency="USD",
+        )
+        self._save_close("AAPL", friday, 100)
+        self._usd_quote(2, 7)
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch.object(
+            self.service, "_fetch_realtime_position_price", return_value=(150, "test"),
+        ):
+            clock.today.return_value = friday
+            peak = self.service.get_portfolio_snapshot(account_id=aid, as_of=friday)
+        self.assertEqual(peak["total_equity"], 1350)
+        self.assertNotIn("fx_inputs", peak["accounts"][0])
+        before = self.risk_service.get_risk_report(account_id=aid, as_of=sunday)["drawdown"]
+        self.assertAlmostEqual(before["max_drawdown_pct"], 25.9259, places=4)
+        self.assertTrue(before["alert"])
+        with self.db.get_session() as session:
+            original = session.query(PortfolioDailySnapshot).filter_by(account_id=aid, snapshot_date=friday).one()
+            timestamp = original.updated_at
+        self._refresh_usd(aid, 4, 1, 7)
+        after = self.risk_service.get_risk_report(account_id=aid, as_of=sunday)["drawdown"]
+        self.assertEqual(after, before)
+        with self.db.get_session() as session:
+            unchanged = session.query(PortfolioDailySnapshot).filter_by(account_id=aid, snapshot_date=friday).one()
+            self.assertEqual(unchanged.updated_at, timestamp)
+
+        # A real correction should reprice the same 150 USD observation, not
+        # substitute the 100 USD close. Equity becomes 1000 + (150 - 100) * 8.
+        self._usd_quote(2, 8)
+        corrected = self.risk_service.get_risk_report(account_id=aid, as_of=sunday)["drawdown"]
+        self.assertAlmostEqual(corrected["max_drawdown_pct"], 28.5714, places=4)
+        with self.db.get_session() as session:
+            saved = session.query(PortfolioDailySnapshot).filter_by(account_id=aid, snapshot_date=friday).one()
+            self.assertEqual(saved.total_equity, 1400)
+
+    def test_fx_later_refresh_corrects_intraday_quote_and_saved_drawdown(self) -> None:
+        from src.services.portfolio_alerts import PortfolioRiskAlert, _evaluate_drawdown
+
+        aid = self._fx_cash_account("CNY")
+        friday, sunday, monday = date(2026, 1, 2), date(2026, 1, 4), date(2026, 1, 5)
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account", target=str(aid), alert_type="portfolio_drawdown", parameters={},
+        )
+        self._refresh_usd(aid, 2, 2, 9)
+        self.assertEqual(self.service.get_portfolio_snapshot(account_id=aid, as_of=friday)["total_equity"], 900)
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=sunday)
+        self._refresh_usd(aid, 4, 2, 7.5)
+        with self.subTest(refresh="Sunday"):
+            weekend = self.service.get_portfolio_snapshot(account_id=aid, as_of=sunday)
+            self.assertEqual((weekend["total_equity"], weekend["fx_stale"]), (750, True))
+
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.return_value = pd.DataFrame(
+                {"Close": [7.5, 7.5]}, index=[friday, monday],
+            )
+            result = self.service.refresh_fx_rates(account_id=aid, as_of=monday)
+        self.assertEqual((result["updated_count"], result["stale_count"], result["error_count"]), (1, 0, 0))
+        report = self.risk_service.get_risk_report(account_id=aid, as_of=monday)
+        alert = _evaluate_drawdown(rule, report)
+        self.assertEqual((report["drawdown"]["max_drawdown_pct"], alert["triggered"]), (0, False))
+        rows = self.service.repo.list_daily_snapshots_for_risk(account_id=aid, as_of=monday, cost_method="fifo")
+        self.assertEqual([row.total_equity for row in rows], [750] * 4)
+
+    def test_fx_monday_batch_revises_friday_without_weekend_refresh(self) -> None:
+        aid = self._fx_cash_account("USD")
+        friday, monday = date(2026, 1, 2), date(2026, 1, 5)
+        self._refresh_usd(aid, 2, 2, 9)
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.return_value = pd.DataFrame(
+                {"Close": [7.5, 7.5]}, index=[monday, friday],
+            )
+            self.service.refresh_fx_rates(account_id=aid, as_of=monday)
+        weekend = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 4))
+        drawdown = self.risk_service.get_risk_report(account_id=aid, as_of=monday)["drawdown"]
+        self.assertEqual((weekend["total_equity"], drawdown["max_drawdown_pct"], drawdown["alert"]), (750, 0, False))
+
+    def test_fx_delayed_refresh_cannot_undo_same_value_confirmation(self) -> None:
+        aid = self._fx_cash_account("CNY")
+        self._refresh_usd(aid, 2, 2, 7.5)
+        self._usd_quote(5, 7.5)
+        self._check_delayed_fx_refresh(aid, slow_day=4, confirmation_days=[2])
+
+    def test_fx_delayed_refresh_for_requested_day_cannot_undo_monday_batch(self) -> None:
+        aid = self._fx_cash_account("CNY")
+        self._refresh_usd(aid, 2, 2, 9)
+        self._check_delayed_fx_refresh(aid, slow_day=2, confirmation_days=[2, 5])
+
+    def _check_delayed_fx_refresh(self, aid, slow_day, confirmation_days):
+        friday, sunday, monday = date(2026, 1, 2), date(2026, 1, 4), date(2026, 1, 5)
+        confirmations = []
+
+        def delayed_history(**kwargs):
+            with patch("src.services.portfolio_service.yf") as other:
+                dates = [date(2026, 1, day) for day in confirmation_days]
+                other.Ticker.return_value.history.return_value = pd.DataFrame({"Close": 7.5}, index=dates)
+                confirmations.append(self.service.refresh_fx_rates(account_id=aid, as_of=dates[-1]))
+            return pd.DataFrame({"Close": [9.0]}, index=[friday])
+
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.side_effect = delayed_history
+            result = self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, slow_day))
+        self.assertEqual(confirmations[0]["updated_count"], 1)
+        weekend = self.service.get_portfolio_snapshot(account_id=aid, as_of=sunday)
+        drawdown = self.risk_service.get_risk_report(account_id=aid, as_of=monday)["drawdown"]
+        self.assertEqual((weekend["total_equity"], drawdown["max_drawdown_pct"], drawdown["alert"]), (750, 0, False))
+        self.assertEqual((result["updated_count"], result["stale_count"], result["error_count"]), (0, 1, 0))
+
+    def test_fx_later_request_can_correct_an_earlier_response_that_finished_first(self) -> None:
+        from datetime import datetime, timedelta
+
+        aid = self._fx_cash_account("CNY")
+        friday = date(2026, 1, 2)
+        earlier_start = datetime.now() - timedelta(seconds=1)
+
+        def history_after_first_response(**kwargs):
+            self.service.repo.save_fx_history(
+                "USD", "CNY", friday, {friday: 9}, fetch_started_at=earlier_start,
+            )
+            return pd.DataFrame({"Close": [7.5]}, index=[friday])
+
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.side_effect = history_after_first_response
+            self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, 4))
+        self.assertEqual(self.service.get_portfolio_snapshot(account_id=aid, as_of=friday)["total_equity"], 750)
+
+    def test_fx_risk_backfill_preserves_concurrent_price_correction(self) -> None:
+        from sqlalchemy import event
+
+        friday, sunday = date(2026, 1, 2), date(2026, 1, 4)
+        aid = self.service.create_account(name="Race", broker="Demo", market="us", base_currency="CNY")["id"]
+        self.service.record_cash_ledger(
+            account_id=aid, event_date=friday, direction="in", amount=1000, currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid, symbol="AAPL", trade_date=friday, side="buy",
+            quantity=1, price=100, market="us", currency="USD",
+        )
+        self._save_close("AAPL", friday, 150)
+        self._usd_quote(2, 7)
+        old = self.service.get_portfolio_snapshot(account_id=aid, as_of=friday, include_realtime=False)
+        self.assertEqual(old["total_equity"], 1350)
+        self._save_close("AAPL", friday, 100)
+        self._usd_quote(2, 7.5)
+        with self.db.get_session() as session:
+            engine = session.get_bind()
+        corrected = []
+
+        def save_corrected_snapshot(conn, cursor, statement, parameters, context, executemany):
+            if (not corrected and (context.isinsert or context.isupdate)
+                    and "portfolio_daily_snapshots" in statement and friday.isoformat() in parameters):
+                corrected.append(None)
+                corrected[0] = self.service.get_portfolio_snapshot(
+                    account_id=aid, as_of=friday, include_realtime=False,
+                )["total_equity"]
+
+        event.listen(engine, "before_cursor_execute", save_corrected_snapshot)
+        try:
+            report = self.risk_service.get_risk_report(account_id=aid, as_of=sunday, include_realtime=False)
+        finally:
+            event.remove(engine, "before_cursor_execute", save_corrected_snapshot)
+        self.assertEqual(corrected, [1000])
+        rows = self.service.repo.list_daily_snapshots_for_risk(account_id=aid, as_of=friday, cost_method="fifo")
+        again = self.risk_service.get_risk_report(as_of=sunday, include_realtime=False)
+        self.assertEqual(
+            (rows[0].total_equity, report["drawdown"]["max_drawdown_pct"], report["drawdown"]["alert"],
+             again["drawdown"]["max_drawdown_pct"], again["drawdown"]["alert"]),
+            (1000, 0, False, 0, False),
+        )
+
+    def test_fx_delayed_backfill_preserves_newer_provider_write(self) -> None:
+        aid = self._fx_cash_account("CNY")
+        friday = date(2026, 1, 2)
+        self._refresh_usd(aid, 2, 2, 9)
+
+        def delayed_history(**kwargs):
+            self._refresh_usd(aid, 2, 2, 7.5)
+            return pd.DataFrame({"Close": [8]}, index=[friday])
+
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.side_effect = delayed_history
+            self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, 4))
+            provider.Ticker.return_value.history.assert_called_once()
+        self.assertEqual(self.service.get_portfolio_snapshot(account_id=aid, as_of=friday)["total_equity"], 750)
+
+    def test_fx_first_monday_refresh_retains_friday_from_same_batch(self) -> None:
+        aid = self._fx_cash_account("CNY")
+        friday, saturday, monday = date(2026, 1, 2), date(2026, 1, 3), date(2026, 1, 5)
+        pair = dict(from_currency="USD", to_currency="CNY")
+        self.service.repo.save_fx_rate(**pair, rate_date=saturday, rate=9, source="yfinance")
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=saturday)
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.return_value = pd.DataFrame(
+                {"Close": [7.5, 7.5]}, index=[monday, friday],
+            )
+            result = self.service.refresh_fx_rates(account_id=aid, as_of=monday)
+        self.assertEqual((result["updated_count"], result["stale_count"], result["error_count"]), (1, 0, 0))
+        drawdown = self.risk_service.get_risk_report(account_id=aid, as_of=monday)["drawdown"]
+        snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=saturday)
+        self.assertEqual((snapshot["total_equity"], drawdown["max_drawdown_pct"], drawdown["alert"]), (750, 0, False))
+        self.assertEqual(self.service.repo.get_latest_fx_rate(**pair, as_of=friday).rate, 7.5)
+
+    def test_fx_history_preserves_existing_quotes_and_rolls_back_a_failed_batch(self) -> None:
+        from sqlalchemy import event
+        from sqlalchemy.exc import IntegrityError
+
+        friday, monday = date(2026, 1, 2), date(2026, 1, 5)
+        pair = dict(from_currency="USD", to_currency="CNY")
+        self._usd_quote(2, 7.1)
+        repo = self.service.repo
+        repo.save_fx_history(**pair, requested=monday, quotes={friday: 6, monday: 7.5})
+        self.assertEqual(repo.get_latest_fx_rate(**pair, as_of=friday).rate, 7.1)
+        with self.db.get_session() as session:
+            engine = session.get_bind()
+
+        def reject_last_write(conn, cursor, statement, parameters, context, executemany):
+            if statement.startswith("INSERT INTO portfolio_fx_rates") and monday.isoformat() in parameters:
+                raise IntegrityError(statement, parameters, ValueError("Rejected quote"))
+
+        event.listen(engine, "before_cursor_execute", reject_last_write)
+        try:
+            with self.assertRaises(IntegrityError):
+                repo.save_fx_history(**pair, requested=monday, quotes={date(2026, 1, 1): 6, monday: 7.6})
+        finally:
+            event.remove(engine, "before_cursor_execute", reject_last_write)
+        self.assertIsNone(repo.get_latest_fx_rate(**pair, as_of=date(2026, 1, 1)))
+        self.assertEqual(repo.get_latest_fx_rate(**pair, as_of=monday).rate, 7.5)
+
+    def test_fx_overlapping_snapshot_writes_keep_risk_available(self) -> None:
+        from sqlalchemy import event, select
+
+        aid = self._fx_cash_account("CNY")
+        friday, sunday = date(2026, 1, 2), date(2026, 1, 4)
+        self._usd_quote(2, 7.5)
+        with self.db.get_session() as session:
+            engine = session.get_bind()
+        written = False
+
+        def write_before_insert(conn, cursor, statement, parameters, context, executemany):
+            nonlocal written
+            if (not written and statement.startswith("INSERT INTO portfolio_daily_snapshots")
+                    and friday.isoformat() in parameters):
+                written = True
+                self.service.get_portfolio_snapshot(account_id=aid, as_of=friday, include_realtime=False)
+
+        event.listen(engine, "before_cursor_execute", write_before_insert)
+        try:
+            response = self.client.get(
+                "/api/v1/portfolio/risk",
+                params={"account_id": aid, "as_of": sunday.isoformat(), "include_realtime": False},
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", write_before_insert)
+        self.assertTrue(written)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["drawdown"]["series_points"], 3)
+        with self.db.get_session() as session:
+            row = session.execute(select(PortfolioDailySnapshot).where(
+                PortfolioDailySnapshot.account_id == aid, PortfolioDailySnapshot.snapshot_date == friday,
+                PortfolioDailySnapshot.cost_method == "fifo",
+            )).scalar_one()
+            self.assertEqual(row.total_equity, 750)
+
+    def test_fx_weekend_drawdown_distinguishes_valid_carry_from_fallback(self) -> None:
+        for base in ("CNY", "USD"):
+            with self.subTest(base=base):
+                aid = self._fx_cash_account(base)
+                self._usd_quote(2, 7.5, stale=True)
+                params = {"account_id": aid, "as_of": "2026-01-04", "include_realtime": False}
+                for fallback in (True, False):
+                    if not fallback:
+                        self._refresh_usd(aid, 4, 2, 7.5)
+                    response = self.client.get("/api/v1/portfolio/risk", params=params)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    block = response.json()["drawdown"]
+                    self.assertEqual((block["series_points"], block["max_drawdown_pct"], block["fx_stale"]), (3, 0, True))
+                    self.assertEqual(block["fx_fallback"], fallback)
+
+    def test_fx_review_monday_refresh_skips_misdated_legacy_weekend(self) -> None:
+        aid = self._fx_cash_account("CNY")
+        friday, saturday, monday = date(2026, 1, 2), date(2026, 1, 3), date(2026, 1, 5)
+        self.service.repo.save_fx_rate(
+            from_currency="USD", to_currency="CNY", rate_date=saturday, rate=6, source="yfinance",
+        )
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=saturday)
+        self._refresh_usd(aid, 2, 2, 7.5)
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.return_value = pd.DataFrame(
+                {"Close": [7.5, 7.5]}, index=[friday, monday],
+            )
+            self.service.refresh_fx_rates(account_id=aid, as_of=monday)
+        drawdown = self.risk_service.get_risk_report(account_id=aid, as_of=monday)["drawdown"]
+        snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=saturday)
+        self.assertEqual(
+            (snapshot["total_equity"], snapshot["accounts"][0]["fx_stale"],
+             drawdown["max_drawdown_pct"], drawdown["alert"]),
+            (750, True, 0, False),
+        )
+
+    def test_fx_explicit_weekday_refresh_reconciles_legacy_request_date(self) -> None:
+        wed, thu, fri = date(2026, 1, 7), date(2026, 1, 8), date(2026, 1, 9)
+        aid = self.service.create_account(name="Legacy", broker="Demo", market="us", base_currency="CNY")["id"]
+        self.service.record_cash_ledger(account_id=aid, event_date=wed, direction="in", amount=100, currency="USD")
+        pair = dict(from_currency="USD", to_currency="CNY")
+        self.service.repo.save_fx_rate(**pair, rate_date=thu, rate=9, source="yfinance")
+        self.assertEqual(self.service.get_portfolio_snapshot(account_id=aid, as_of=thu)["total_equity"], 900)
+        self._refresh_usd(aid, 8, 7, 7.5)
+        with self.subTest(stage="Thursday"):
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=thu, read_only=True)
+            self.assertEqual((snapshot["total_equity"], snapshot["fx_stale"]), (750, True))
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.return_value = pd.DataFrame(
+                {"Close": [7.5, 7.5]}, index=[wed, fri],
+            )
+            self.service.refresh_fx_rates(account_id=aid, as_of=fri)
+        drawdown = self.risk_service.get_risk_report(account_id=aid, as_of=fri)["drawdown"]
+        rows = self.service.repo.list_daily_snapshots_for_risk(account_id=aid, as_of=fri, cost_method="fifo")
+        self.assertEqual(
+            ([row.total_equity for row in rows], drawdown["max_drawdown_pct"], drawdown["alert"]),
+            ([750, 750, 750], 0, False),
+        )
+
+    def test_fx_same_day_inverse_close_supersedes_direct_intraday_cache(self) -> None:
+        friday, sunday, monday = date(2026, 1, 2), date(2026, 1, 4), date(2026, 1, 5)
+        aid = self._fx_cash_account("CNY")
+        other = self.service.create_account(name="Inverse", broker="Demo", market="us", base_currency="USD")["id"]
+        self.service.record_cash_ledger(account_id=other, event_date=friday, direction="in", amount=750, currency="CNY")
+        self._refresh_usd(aid, 2, 2, 9)
+        self.assertEqual(self.service.get_portfolio_snapshot(account_id=aid, as_of=friday)["total_equity"], 900)
+
+        pair = dict(from_currency="USD", to_currency="CNY")
+        cached = self.service.repo.get_latest_fx_rate(**pair, as_of=friday)
+
+        def ticker(symbol):
+            def history(*, end, **kwargs):
+                if end == "2026-01-03":
+                    if symbol == "USDCNY=X":
+                        raise TimeoutError("Direct quote unavailable")
+                    return pd.DataFrame({"Close": [1 / 7.5]}, index=[friday])
+                if symbol == "CNYUSD=X":
+                    return pd.DataFrame({"Close": [1 / 7.5, 1 / 7.5]}, index=[friday, monday])
+                return pd.DataFrame({"Close": [7.5]}, index=[monday])
+
+            return SimpleNamespace(history=history)
+
+        with patch("src.services.portfolio_service.yf", Ticker=ticker):
+            result = self.service.refresh_fx_rates(as_of=friday)
+            self.assertEqual((result["updated_count"], result["stale_count"]), (1, 1))
+            direct = self.service.repo.get_latest_fx_rate(**pair, as_of=friday)
+            self.assertEqual((direct.rate, direct.is_stale, direct.updated_at), (9, False, cached.updated_at))
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=friday, read_only=True)
+            self.assertEqual((snapshot["total_equity"], snapshot["fx_stale"]), (750, False))
+            self.assertEqual(self.service.refresh_fx_rates(as_of=monday)["updated_count"], 2)
+        weekend = self.service.get_portfolio_snapshot(account_id=aid, as_of=sunday, read_only=True)
+        drawdown = self.risk_service.get_risk_report(account_id=aid, as_of=monday)["drawdown"]
+        self.assertEqual(
+            (weekend["total_equity"], drawdown["max_drawdown_pct"], drawdown["alert"], drawdown["fx_fallback"]),
+            (750, 0, False, False),
+        )
+
+    def test_fx_weekday_reconciliation_preserves_trusted_rates_and_recovers_legacy(self) -> None:
+        aid = self._fx_cash_account("CNY")
+        pair = dict(from_currency="USD", to_currency="CNY")
+        thu = date(2026, 1, 8)
+        for source in ("manual", "yfinance_dated", "yfinance"):
+            with self.subTest(source=source):
+                self.service.repo.save_fx_rate(**pair, rate_date=thu, rate=8, source=source)
+                with patch("src.services.portfolio_service.yf", None):
+                    self.service.refresh_fx_rates(account_id=aid, as_of=thu)
+                self.assertEqual(self.service.convert_amount(**pair, amount=100, as_of_date=thu)[0], 800)
+                self._refresh_usd(aid, 8, 7, 7.5)
+                quote = self.service.convert_amount(**pair, amount=100, as_of_date=thu)
+                self.assertEqual(quote[:2], (750, True) if source == "yfinance" else (800, False))
+        self._refresh_usd(aid, 8, 8, 7.6)
+        self.assertEqual(self.service.convert_amount(**pair, amount=100, as_of_date=thu)[:2], (760, False))
+
+    def test_fx_review_missing_history_preserves_legacy_weekday(self) -> None:
+        aid = self._fx_cash_account("CNY")
+        friday = date(2026, 1, 2)
+        pair = dict(from_currency="USD", to_currency="CNY")
+        self.service.repo.save_fx_rate(**pair, rate_date=friday, rate=7.5, source="yfinance")
+        self._refresh_usd(aid, 4, 1, 6)
+        row = self.service.repo.get_latest_fx_rate(**pair, as_of=friday)
+        snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=friday)
+        self.assertEqual((row.rate, row.is_stale, snapshot["total_equity"]), (7.5, False, 750))
+
+    def test_fx_review_refresh_after_cached_signature_does_not_mix_equity(self) -> None:
+        aid = self._fx_cash_account("CNY")
+        self._usd_quote(2, 8)
+        for day in (2, 3):
+            self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, day))
+        original = self.service.fx_signature
+        refreshed = False
+
+        def refresh_after_read(base, target, day, **kwargs):
+            nonlocal refreshed
+            signature = original(base, target, day, **kwargs)
+            if not refreshed and day == date(2026, 1, 2):
+                refreshed = True
+                self._refresh_usd(aid, 2, 2, 6.4)
+            return signature
+
+        with patch.object(self.service, "fx_signature", side_effect=refresh_after_read):
+            drawdown = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 4))["drawdown"]
+        self.assertTrue(refreshed)
+        self.assertEqual((drawdown["series_points"], drawdown["max_drawdown_pct"], drawdown["alert"]), (3, 0, False))
+
+    def test_fx_review_drawdown_conversions_share_one_read_view(self) -> None:
+        aid = self._fx_cash_account("USD")
+        self._usd_quote(2, 8)
+        original = self.service.convert_amount
+        refreshed = False
+
+        def refresh_after_conversion(**kwargs):
+            nonlocal refreshed
+            result = original(**kwargs)
+            if not refreshed and kwargs["as_of_date"] == date(2026, 1, 2):
+                refreshed = True
+                self._refresh_usd(aid, 2, 2, 6.4)
+            return result
+
+        with patch.object(self.service, "convert_amount", side_effect=refresh_after_conversion):
+            report = self.risk_service.get_risk_report(as_of=date(2026, 1, 4))
+        self.assertTrue(refreshed)
+        self.assertEqual(report["drawdown"]["max_drawdown_pct"], 0)
+        self.assertFalse(report["drawdown"]["alert"])
+        self.assertEqual(self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 2))["total_equity"], 640)
+
+    def test_fx_review_snapshot_api_aggregates_internal_staleness(self) -> None:
+        aid = self._fx_cash_account("CNY")
+        self._refresh_usd(aid, 4, 2, 7.5)
+        for scope in ({"account_id": aid}, {}):
+            with self.subTest(scope=scope):
+                response = self.client.get(
+                    "/api/v1/portfolio/snapshot", params={**scope, "as_of": "2026-01-04", "include_realtime": False},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                snapshot = response.json()
+                self.assertTrue(snapshot["accounts"][0]["fx_stale"])
+                self.assertTrue(snapshot["fx_stale"])
+        self._refresh_usd(aid, 4, 4, 7.5)
+        self.assertFalse(self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 4))["fx_stale"])
+
+    def test_fx_legacy_online_request_date_does_not_hide_actual_quote(self) -> None:
+        aid = self._fx_cash_account("USD")
+        self.service.repo.save_fx_rate(
+            from_currency="USD", to_currency="CNY", rate_date=date(2026, 1, 3),
+            rate=6.8, source="yfinance", is_stale=False,
+        )
+        for requested in (4, 3):
+            self._refresh_usd(aid, requested, 2, 7.1)
+            for day in (3, 4):
+                with self.subTest(requested=requested, day=day):
+                    snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, day))
+                    self.assertEqual((snapshot["total_equity"], snapshot["fx_stale"]), (710, True))
+
+    def test_fx_legacy_repair_respects_verified_and_manual_rates(self) -> None:
+        aid = self._fx_cash_account("USD")
+        self._refresh_usd(aid, 3, 3, 7.3)
+        self._usd_quote(4, 7.4)
+        self._refresh_usd(aid, 4, 2, 7.1)
+        for day, value in [(2, 710), (3, 730), (4, 740)]:
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, day))
+            self.assertEqual((snapshot["total_equity"], snapshot["fx_stale"]), (value, False))
+
+    def test_fx_legacy_copy_does_not_mask_backfill(self) -> None:
+        aid = self._fx_cash_account("USD")
+        self._usd_quote(1, 6.8)
+        self._usd_quote(3, 6.8, stale=True)
+        self._refresh_usd(aid, 4, 2, 7.1)
+        snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 4))
+        self.assertTrue(snapshot["fx_stale"])
+        self.assertEqual(snapshot["total_equity"], 710)
+
+    def test_fx_backfill_revalues_saved_drawdown(self) -> None:
+        aid = self._fx_cash_account("CNY")
+        self._usd_quote(1, 8)
+        saved = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 2))
+        self.assertEqual(saved["total_equity"], 800)
+        self._refresh_usd(aid, 4, 2, 6.4)
+        drawdown = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 4))["drawdown"]
+        self.assertEqual(drawdown["series_points"], 3)
+        self.assertEqual(drawdown["max_drawdown_pct"], 0)
+
+    def test_fx_concurrent_explicit_quote_wins(self) -> None:
+        import sqlite3
+        from sqlalchemy import event
+
+        aid = self._fx_cash_account("USD")
+        self._usd_quote(2, 6.8, stale=True)
+        with self.db.get_session() as session:
+            engine = session.get_bind()
+        committed = False
+
+        def commit_explicit_refresh(conn, cursor, statement, parameters, context, executemany):
+            nonlocal committed
+            if committed or "portfolio_fx_rates" not in statement or not (context.isinsert or context.isupdate):
+                return
+            with sqlite3.connect(self.db_path, timeout=1) as other:
+                other.execute("UPDATE portfolio_fx_rates SET rate=7.2, is_stale=0 WHERE rate_date='2026-01-02'")
+            other.close()
+            committed = True
+
+        event.listen(engine, "before_cursor_execute", commit_explicit_refresh)
+        try:
+            self._refresh_usd(aid, 4, 2, 7.0)
+        finally:
+            event.remove(engine, "before_cursor_execute", commit_explicit_refresh)
+        self.assertTrue(committed)
+        row = self.service.repo.get_latest_fx_rate(from_currency="USD", to_currency="CNY", as_of=date(2026, 1, 2))
+        self.assertEqual(row.rate, 7.2)
+
+    def test_fx_monday_drawdown_after_weekend(self) -> None:
+        aid = self._fx_cash_account("USD")
+        self._usd_quote(2, 8)
+        self._refresh_usd(aid, 5, 5, 6.4)
+        drawdown = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 5))["drawdown"]
+        self.assertEqual(drawdown["series_points"], 4)
+        self.assertEqual(drawdown["max_drawdown_pct"], 20)
+        self.assertTrue(drawdown["alert"])
+        self.assertFalse(drawdown["fx_stale"])
+
+    def test_fx_local_drawdown_distinguishes_carry_from_missing_fx(self) -> None:
+        aid = self._fx_cash_account("CNY")
+        sunday, monday = date(2026, 1, 4), date(2026, 1, 5)
+        self._usd_quote(5, 7)
+        missing = self.risk_service.get_risk_report(account_id=aid, as_of=monday)
+        self.assertTrue(missing["drawdown"]["fx_stale"])
+
+        # Inverse quotes must also invalidate local equity for all cost methods.
+        self.service.repo.save_fx_rate(
+            from_currency="CNY", to_currency="USD", rate_date=date(2026, 1, 2), rate=0.125,
+        )
+        weekend = self.risk_service.get_risk_report(account_id=aid, as_of=sunday)
+        self.assertTrue(weekend["drawdown"]["fx_stale"])
+        recovered = self.risk_service.get_risk_report(account_id=aid, as_of=monday)
+        self.assertFalse(recovered["drawdown"]["fx_stale"])
+        self.assertEqual(recovered["drawdown"]["max_drawdown_pct"], 12.5)
+
+    def test_fx_shared_quote_revalues_both_cost_methods(self) -> None:
+        first = self._fx_cash_account("CNY")
+        second = self._fx_cash_account("CNY")
+        self._usd_quote(1, 8)
+        for method in ("fifo", "avg"):
+            self.service.get_portfolio_snapshot(account_id=second, as_of=date(2026, 1, 2), cost_method=method)
+        self._refresh_usd(first, 4, 2, 6.4)
+        for method in ("fifo", "avg"):
+            risk = self.risk_service.get_risk_report(account_id=second, as_of=date(2026, 1, 4), cost_method=method)
+            self.assertEqual(risk["drawdown"]["max_drawdown_pct"], 0)
+            self.assertFalse(risk["drawdown"]["alert"])
+
+    def test_fx_backfill_keeps_current_position_cache(self) -> None:
+        aid = self._fx_cash_account("CNY")
+        self._usd_quote(1, 8)
+        monday = date(2026, 1, 5)
+        self.service.record_trade(
+            account_id=aid, symbol="AAPL", trade_date=monday, side="buy",
+            quantity=1, price=80, market="us", currency="USD",
+        )
+        self._save_close("AAPL", monday, 80)
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 2))
+        self._refresh_usd(aid, 4, 2, 7)
+        self.risk_service.get_risk_report(account_id=aid, as_of=monday)
+        self.assertEqual(self.service.repo.list_cached_position_identities(account_id=aid), [("us", "AAPL")])
+
+        with self.db.get_session() as session:
+            lot = session.query(PortfolioPositionLot).filter_by(account_id=aid).one()
+            self.assertEqual((lot.symbol, lot.open_date, lot.remaining_quantity), ("AAPL", monday, 1))
+
+    def test_fx_legacy_weekend_snapshot_rebuilt_for_aggregate_risk(self) -> None:
+        aid = self._fx_cash_account("CNY")
+        self._usd_quote(2, 8)
+        self._usd_quote(5, 7)
+        sunday = date(2026, 1, 4)
+        self.service.get_portfolio_snapshot(account_id=aid, as_of=sunday)
+        with self.db.get_session() as session:
+            old = session.query(PortfolioDailySnapshot).filter_by(account_id=aid, snapshot_date=sunday).one()
+            self.assertTrue(old.fx_stale)
+            old.payload = '{"fx_stale": true}'
+            session.commit()
+        risk = self.risk_service.get_risk_report(as_of=date(2026, 1, 5))
+        self.assertFalse(risk["drawdown"]["fx_stale"])
+        self.assertEqual(risk["drawdown"]["max_drawdown_pct"], 12.5)
+
+    def test_fx_historical_fee_does_not_hide_current_exposure(self) -> None:
+        aid = self._fx_cash_account("CNY")
+        self._usd_quote(1, 7)
+        self.service.record_trade(
+            account_id=aid, symbol="AAPL", trade_date=date(2026, 1, 2), side="buy",
+            quantity=1, price=80, fee=1, market="us", currency="USD",
+        )
+        today = date(2026, 1, 12)
+        self._save_close("AAPL", today, 80)
+        self._refresh_usd(aid, 12, 12, 7.2)
+        account = self.service.get_portfolio_snapshot(account_id=aid, as_of=today)["accounts"][0]
+        self.assertEqual(account["total_market_value"], 576)
+        self.assertEqual(account["fee_total"], 7)
+        self.assertFalse(account["fx_stale"])
+
+        self.service.record_trade(
+            account_id=aid, symbol="AAPL", trade_date=date(2026, 1, 3), side="sell",
+            quantity=1, price=90, tax=1, market="us", currency="USD",
+        )
+        sold = self.service.get_portfolio_snapshot(account_id=aid, as_of=today)["accounts"][0]
+        self.assertEqual((sold["tax_total"], sold["realized_pnl"]), (7, 56))
+        self.assertFalse(sold["fx_stale"])
+
+    def test_fx_refresh_weekend_keeps_provider_date_in_primary_db(self) -> None:
+        friday, sunday = date(2026, 1, 2), date(2026, 1, 4)
+        aid = self.service.create_account(name="Weekend", broker="Demo", market="us", base_currency="USD")["id"]
+        self.service.record_cash_ledger(
+            account_id=aid, event_date=friday, direction="in", amount=100, currency="USD",
+        )
+        pair = {"from_currency": "USD", "to_currency": "CNY"}
+        params = {"account_id": aid, "as_of": sunday.isoformat()}
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.return_value = pd.DataFrame(
+                {"Close": [7.1]}, index=pd.DatetimeIndex(["2026-01-02"], tz="Asia/Tokyo"),
+            )
+            for _ in range(2):
+                response = self.client.post("/api/v1/portfolio/fx/refresh", params=params)
+                self.assertEqual(response.status_code, 200, response.text)
+                row = self.service.repo.get_latest_fx_rate(**pair, as_of=sunday)
+                self.assertEqual(row.rate_date, friday)
+                self.assertFalse(row.is_stale)
+                self.assertEqual(row.rate, 7.1)
+                result = response.json()
+                self.assertEqual((result["updated_count"], result["stale_count"], result["error_count"]), (0, 1, 0))
+            provider.Ticker.return_value.history.assert_called_with(
+                start="2025-12-28", end="2026-01-05", interval="1d", auto_adjust=False,
+            )
+            for day, stale in [(friday, False), (sunday, True)]:
+                snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=day)
+                self.assertEqual(snapshot["total_equity"], 710)
+                self.assertEqual(snapshot["fx_stale"], stale)
+                risk = self.risk_service.get_risk_report(account_id=aid, as_of=day)
+                self.assertEqual(risk["drawdown"]["fx_stale"], stale)
+                self.assertEqual(risk["drawdown"]["max_drawdown_pct"], 0)
+            self.assertEqual(provider.Ticker.call_count, 2)
+
+    def test_fx_refresh_preserves_valid_quotes_on_timeout_or_late_history(self) -> None:
+        friday, sunday = date(2026, 1, 2), date(2026, 1, 4)
+        aid = self.service.create_account(name="Cached", broker="Demo", market="us", base_currency="USD")["id"]
+        pair = {"from_currency": "USD", "to_currency": "CNY"}
+        for day, rate in [(friday, 7.0), (sunday, 7.2)]:
+            self.service.repo.save_fx_rate(**pair, rate_date=day, rate=rate, source="manual")
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.side_effect = [
+                TimeoutError("timeout"),
+                pd.DataFrame({"Close": [6.9]}, index=[friday]),
+                pd.DataFrame({"Close": [7.3]}, index=[sunday]),
+            ]
+            for updated, expected in [(0, 7.2), (0, 7.2), (1, 7.3)]:
+                result = self.service.refresh_fx_rates(account_id=aid, as_of=sunday)
+                row = self.service.repo.get_latest_fx_rate(**pair, as_of=sunday)
+                self.assertFalse(row.is_stale)
+                self.assertEqual(row.rate, expected)
+                self.assertEqual(result["updated_count"], updated)
+                self.assertEqual(result["stale_count"], 1 - updated)
+                self.assertEqual(result["error_count"], 0)
+                self.assertEqual(self.service.repo.get_latest_fx_rate(**pair, as_of=friday).rate, 7.0)
+
+    def test_fx_refresh_fallback_marks_conversion_stale_without_copying_quote(self) -> None:
         account = self.service.create_account(name="US", broker="Demo", market="us", base_currency="CNY")
         aid = account["id"]
         self.service.record_cash_ledger(
@@ -836,7 +1592,7 @@ class PortfolioPr2TestCase(unittest.TestCase):
             is_stale=False,
         )
 
-        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", return_value=None):
+        with patch("src.services.portfolio_service.yf", None):
             summary = self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, 2))
 
         self.assertEqual(summary["pair_count"], 1)
@@ -848,7 +1604,12 @@ class PortfolioPr2TestCase(unittest.TestCase):
             as_of=date(2026, 1, 2),
         )
         self.assertIsNotNone(latest)
-        self.assertTrue(bool(latest.is_stale))
+        self.assertEqual(latest.rate_date, date(2026, 1, 1))
+        self.assertFalse(latest.is_stale)
+        _, stale, _ = self.service.convert_amount(
+            amount=1, from_currency="USD", to_currency="CNY", as_of_date=date(2026, 1, 2),
+        )
+        self.assertTrue(stale)
         self.assertAlmostEqual(float(latest.rate), 7.0, places=6)
 
     def test_fx_refresh_disabled_returns_real_pair_count_without_fetching(self) -> None:
@@ -863,12 +1624,13 @@ class PortfolioPr2TestCase(unittest.TestCase):
         )
 
         disabled_config = SimpleNamespace(portfolio_fx_update_enabled=False)
-        with patch("src.services.portfolio_service.get_config", return_value=disabled_config) as get_config_mock, patch.object(
-            PortfolioService,
-            "_fetch_fx_rate_from_yfinance",
-            side_effect=AssertionError("should not call"),
-        ), patch.object(self.service.repo, "save_fx_rate", wraps=self.service.repo.save_fx_rate) as save_fx_rate_mock:
+        with patch(
+            "src.services.portfolio_service.get_config", return_value=disabled_config,
+        ) as get_config_mock, patch("src.services.portfolio_service.yf") as provider, patch.object(
+            self.service.repo, "save_fx_rate", wraps=self.service.repo.save_fx_rate,
+        ) as save_fx_rate_mock:
             summary = self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, 2))
+        provider.Ticker.assert_not_called()
 
         self.assertFalse(summary["refresh_enabled"])
         self.assertEqual(summary["disabled_reason"], "portfolio_fx_update_disabled")
@@ -894,12 +1656,9 @@ class PortfolioPr2TestCase(unittest.TestCase):
             self.service.repo,
             "list_cash_ledger",
             return_value=[],
-        ), patch.object(
-            PortfolioService,
-            "_fetch_fx_rate_from_yfinance",
-            side_effect=AssertionError("should not call"),
-        ):
+        ), patch("src.services.portfolio_service.yf") as provider:
             summary = self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, 2))
+        provider.Ticker.assert_not_called()
 
         self.assertFalse(summary["refresh_enabled"])
         self.assertEqual(summary["pair_count"], 1)
@@ -919,15 +1678,14 @@ class PortfolioPr2TestCase(unittest.TestCase):
         )
 
         disabled_config = SimpleNamespace(portfolio_fx_update_enabled=False)
-        with patch("src.services.portfolio_service.get_config", return_value=disabled_config), patch.object(
-            PortfolioService,
-            "_fetch_fx_rate_from_yfinance",
-            side_effect=AssertionError("should not call"),
-        ):
+        with patch(
+            "src.services.portfolio_service.get_config", return_value=disabled_config,
+        ), patch("src.services.portfolio_service.yf") as provider:
             response = self.client.post(
                 "/api/v1/portfolio/fx/refresh",
                 params={"account_id": account_id, "as_of": "2026-01-02"},
             )
+        provider.Ticker.assert_not_called()
 
         self.assertEqual(response.status_code, 200)
         payload = response.json()
@@ -949,7 +1707,7 @@ class PortfolioPr2TestCase(unittest.TestCase):
             currency="USD",
         )
 
-        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", return_value=None):
+        with patch("src.services.portfolio_service.yf", None):
             response = self.client.post(
                 "/api/v1/portfolio/fx/refresh",
                 params={"account_id": account_id, "as_of": "2026-01-02"},
@@ -1026,19 +1784,13 @@ class PortfolioPr2TestCase(unittest.TestCase):
             base_currency="KRW",
         )
 
-        fetched_pairs: list[tuple[str, str]] = []
-
-        def _fake_fetch(*, from_currency: str, to_currency: str, as_of_date: date):
-            del as_of_date
-            fetched_pairs.append((from_currency, to_currency))
-            if (from_currency, to_currency) == ("KRW", "CNY"):
-                return 0.0052
-            return None
-
-        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", side_effect=_fake_fetch):
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.return_value = pd.DataFrame(
+                {"Close": [0.0052]}, index=[date(2026, 1, 3)],
+            )
             summary = self.service.refresh_fx_rates(as_of=date(2026, 1, 3))
 
-        self.assertEqual(fetched_pairs, [("KRW", "CNY")])
+        provider.Ticker.assert_called_once_with("KRWCNY=X")
         self.assertEqual(summary["pair_count"], 1)
         self.assertEqual(summary["updated_count"], 1)
         self.assertEqual(summary["error_count"], 0)
@@ -1124,15 +1876,12 @@ class PortfolioPr2TestCase(unittest.TestCase):
         )
 
         # Day 2: direct USD->CNY and AUD->CNY fail, while inverse CNY->USD (=1/7.1) and CNY->AUD (=1/4.8) succeed.
-        def _day2_fetch(*, from_currency: str, to_currency: str, as_of_date: date):
-            del as_of_date
-            if (from_currency, to_currency) == ("CNY", "USD"):
-                return 1.0 / 7.1
-            if (from_currency, to_currency) == ("CNY", "AUD"):
-                return 1.0 / 4.8
-            return None
+        def ticker(symbol):
+            rates = {"CNYUSD=X": 1.0 / 7.1, "CNYAUD=X": 1.0 / 4.8}
+            history = pd.DataFrame({"Close": [rates.get(symbol)]}, index=[date(2026, 1, 2)])
+            return SimpleNamespace(history=lambda **kwargs: history)
 
-        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", side_effect=_day2_fetch):
+        with patch("src.services.portfolio_service.yf", Ticker=ticker):
             summary = self.service.refresh_fx_rates(as_of=date(2026, 1, 2))
         self.assertEqual(summary["updated_count"], 2)
         self.assertEqual(summary["stale_count"], 2)
@@ -1168,8 +1917,8 @@ class PortfolioPr2TestCase(unittest.TestCase):
         # Total equity = 1000 USD + 710 CNY (100 USD) = 1100 USD -> 7810 CNY.
         self.assertAlmostEqual(usd_snapshot["total_equity"], 7810.0, places=4)
 
-        # Day 3: if all FX fetches fail, stale fallback carries forward Day 2's fresh 7.1 / 4.8 (not Day 1's 6.8 / 4.5).
-        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", return_value=None):
+        # Day 3: if all FX fetches fail, read-only fallback uses Day 2's fresh 7.1 / 4.8 (not Day 1's 6.8 / 4.5).
+        with patch("src.services.portfolio_service.yf", None):
             self.service.refresh_fx_rates(as_of=date(2026, 1, 3))
         usd_day3, usd_day3_stale, _ = self.service.convert_amount(
             amount=1000.0,
@@ -1371,19 +2120,13 @@ class PortfolioPr2TestCase(unittest.TestCase):
             cash_dividend_per_share=100.0,
         )
 
-        fetched_pairs: list[tuple[str, str]] = []
-
-        def _fake_fetch(*, from_currency: str, to_currency: str, as_of_date: date):
-            del as_of_date
-            fetched_pairs.append((from_currency, to_currency))
-            if (from_currency, to_currency) == ("KRW", "CNY"):
-                return 0.0052
-            return None
-
-        with patch.object(PortfolioService, "_fetch_fx_rate_from_yfinance", side_effect=_fake_fetch):
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.return_value = pd.DataFrame(
+                {"Close": [0.0052]}, index=[date(2026, 1, 3)],
+            )
             summary = self.service.refresh_fx_rates(account_id=aid, as_of=date(2026, 1, 3))
 
-        self.assertEqual(fetched_pairs, [("KRW", "CNY")])
+        provider.Ticker.assert_called_once_with("KRWCNY=X")
         self.assertEqual(summary["pair_count"], 1)
         self.assertEqual(summary["updated_count"], 1)
         converted, stale, method = self.service.convert_amount(
