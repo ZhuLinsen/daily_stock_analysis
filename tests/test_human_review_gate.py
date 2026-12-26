@@ -10,6 +10,9 @@ import yaml
 
 
 GITHUB = Path(__file__).resolve().parents[1] / ".github"
+SIGNAL = yaml.load(
+    (GITHUB / "workflows/human-review-signal.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
+)
 WORKFLOW = yaml.load(
     (GITHUB / "workflows/human-review.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
 )
@@ -21,19 +24,22 @@ CHECKED = BOX.replace("[ ]", "[x]")
 
 
 def run(pulls, event=None, *, before=None, schedule=False, history=(), fresh=None,
-        initial=None, operations=False):
+        initial=None, operations=False, signal=None):
     node = shutil.which("node")
     if not node:
         pytest.skip("GitHub Script requires node")
     targets = WORKFLOW["jobs"]["targets"]["steps"][0]["with"]["script"]
     script = WORKFLOW["jobs"]["declaration"]["steps"][0]["with"]["script"]
     js = """
-    const {pulls, event, before, schedule, history, fresh, initial, operations} =
+    const {pulls, event, before, schedule, history, fresh, initial, operations, signal} =
       JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
     const writes = [];
     const changes = [];
-    const context = {repo:{owner:'owner', repo:'repo'}, eventName: schedule ? 'schedule' : 'pull_request_target',
-      payload:{pull_request:event, before, action:before ? 'synchronize' : 'edited'}};
+    const source = signal || (event && {event:'pull_request', head_sha:event.head.sha,
+      display_title:'Review ' + event.head.sha + ' from ' + (before || 'none'), pull_requests:[]});
+    const context = {repo:{owner:'owner', repo:'repo'},
+      eventName: schedule ? 'schedule' : source ? 'workflow_run' : 'workflow_dispatch',
+      payload:{workflow_run:source}};
     const now = Date.parse('2026-12-25T00:00:00Z');
     Date.now = () => now;
     const issues = {
@@ -75,7 +81,8 @@ def run(pulls, event=None, *, before=None, schedule=False, history=(), fresh=Non
     """
     result = subprocess.run(
         [node, "-e", js], input=json.dumps(dict(pulls=pulls, event=event, before=before, schedule=schedule,
-                                                  history=history, fresh=fresh, initial=initial, operations=operations)),
+                                                  history=history, fresh=fresh, initial=initial, operations=operations,
+                                                  signal=signal)),
         capture_output=True, encoding="utf-8", check=True, timeout=20,
     )
     if operations:
@@ -95,9 +102,19 @@ def test_metadata_only_and_rechecks():
     assert job["concurrency"]["group"] == "human-review-${{ matrix.sha }}"
     assert job["concurrency"]["cancel-in-progress"] == "false"
     assert "schedule" in WORKFLOW["on"]
-    trigger = WORKFLOW["on"]["pull_request_target"]
+    assert WORKFLOW["on"]["workflow_run"] == {"workflows": [SIGNAL["name"]], "types": ["requested"]}
+    assert "pull_request_target" not in WORKFLOW["on"]
+    assert SIGNAL["permissions"] == {}
+    assert set(SIGNAL["on"]) == {"pull_request"}
+    assert SIGNAL["run-name"] == "Review ${{ github.event.pull_request.head.sha }} from ${{ github.event.before || 'none' }}"
+    steps = SIGNAL["jobs"]["signal"]["steps"]
+    assert len(steps) == 1 and set(steps[0]) == {"run"} and steps[0]["run"].startswith("echo ")
+    assert "${{" not in steps[0]["run"]
+    trigger = SIGNAL["on"]["pull_request"]
     assert trigger["branches"] == ["main"]
-    assert {"opened", "synchronize", "reopened", "edited", "ready_for_review"} <= set(trigger["types"])
+    assert set(trigger["types"]) == {
+        "opened", "synchronize", "reopened", "edited", "ready_for_review", "converted_to_draft", "closed",
+    }
     assert "workflow_dispatch" in WORKFLOW["on"]
     for entry in WORKFLOW["jobs"].values():
         steps = entry["steps"]
@@ -158,14 +175,36 @@ def test_latest_body_wins_and_same_sha_cannot_overwrite_failure():
     assert run([unchecked, pr("other", CHECKED)], old) == [pending, failed]
     assert run([old], unchecked) == [pending, ("head", "human-review", "success")]
     assert run([unchecked, old], old) == [pending, failed]
-    assert run([pr("new-head", CHECKED)], old) == [pending]
+    assert run([pr("new-head", CHECKED)], old) == []
+    assert run([pr("new-head", CHECKED)], old, initial=[old]) == []
     assert run([unchecked], initial=[old]) == [failed]
     assert run([old], initial=[unchecked]) == [("head", "human-review", "success")]
-    moved = pr("new", BOX, number=52)
-    assert run([moved, old], moved, before="head") == [
-        ("new", "human-review", "pending"), ("new", "human-review", "failure"),
-        ("head", "human-review", "success"),
+
+
+def test_fork_signal_and_previous_shared_commit_only_recheck_live_prs():
+    current, previous = "a" * 40, "b" * 40
+    moved = pr(current, BOX, number=52)
+    old = pr(previous, CHECKED)
+    rows = [moved, old, pr("c" * 40, BOX, number=53)]
+    assert run(rows, moved, before=previous) == [
+        (current, "human-review", "pending"), (current, "human-review", "failure"),
+        (previous, "human-review", "success"),
     ]
+    assert run(rows, moved, before=previous, operations=True) == [["add", 52, "needs-human-review"]]
+    assert run([old], moved, before=previous) == [(previous, "human-review", "success")]
+    assert run([], moved, before=previous) == []
+
+
+def test_signal_cannot_supply_a_verdict_or_publish_to_an_unrelated_commit():
+    head = "d" * 40
+    row = pr(head, BOX)
+    source = {"event": "pull_request", "head_sha": head, "pull_requests": [],
+              "display_title": "not a valid title", "conclusion": "success", "body": CHECKED}
+    assert run([row], signal=source)[-1] == (head, "human-review", "failure")
+    assert run([row], signal=dict(source, event="push")) == []
+    assert run([row], signal=dict(source, head_sha="e" * 40)) == []
+    assert run([row], signal=dict(source, head_sha="e" * 40,
+                                   display_title=f"Review {head} from none")) == [(head, "human-review", "failure")]
 
 
 def test_seven_day_grace_and_final_live_check():
