@@ -158,6 +158,29 @@ class _TempDbMixin:
 class TestBaseFetcherMissingVolumeCleaning(unittest.TestCase):
     """Verify BaseFetcher keeps valid OHLC rows when volume is missing and propagates provenance."""
 
+    def test_close_gaps_survive_volume_cleaning_and_session_cutoff(self) -> None:
+        from src.services.history_loader import closed_agent_bars
+
+        dates = _trading_dates(5)
+        raw = pd.DataFrame({
+            "date": dates,
+            "close": [10.0, np.nan, 12.0, 13.0, 14.0],
+            "volume": [100.0, 110.0, np.nan, 0.0, 140.0],
+        })
+        raw.attrs["missing_close_dates"] = frozenset({dates[-1] + timedelta(days=1)})
+        cleaned = _StubFetcher(raw)._clean_data(raw)
+        with patch("src.core.trading_calendar.resolve_pattern_closed_through", return_value=dates[3]):
+            closed = closed_agent_bars("600519", cleaned)
+
+        self.assertEqual(closed.attrs["missing_close_dates"], {dates[1]})
+        self.assertEqual(len(cleaned.attrs["missing_close_dates"]), 2)
+        self.assertEqual(closed["close"].tolist(), [10.0, 12.0, 13.0])
+        self.assertEqual(closed.attrs["volume_missing_dates"], {dates[2].isoformat()})
+        self.assertIn(dates[3].isoformat(), closed.attrs["volume_observed_dates"])
+        volumes = effective_volume_series(closed)
+        self.assertTrue(pd.isna(volumes.iloc[1]))
+        self.assertEqual(volumes.iloc[2], 0.0)
+
     def test_clean_data_keeps_valid_ohlc_row_when_only_volume_missing(self) -> None:
         volumes: list[float | None] = [1000.0] * 25
         missing_idx = 25 - 8  # 8 sessions ago

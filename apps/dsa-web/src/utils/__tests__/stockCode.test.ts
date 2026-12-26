@@ -38,17 +38,35 @@ describe('normalizeStockCode', () => {
     expect(normalizeStockCode('920748.BJ')).toBe('920748');
   });
 
-  it('normalizes HK prefix to 5-digit form', () => {
+  it('normalizes HK prefix (including dotted HK.) to 5-digit form', () => {
     expect(normalizeStockCode('HK00700')).toBe('HK00700');
     expect(normalizeStockCode('HK1810')).toBe('HK01810');
     expect(normalizeStockCode('HK700')).toBe('HK00700');
+    expect(normalizeStockCode('HK.01810')).toBe('HK01810');
+    expect(normalizeStockCode('HK.00700')).toBe('HK00700');
+    expect(normalizeStockCode('HK.700')).toBe('HK00700');
+    expect(normalizeStockCode('hk.1810')).toBe('HK01810');
     expect(normalizeStockCode('hk00700')).toBe('HK00700');
     expect(normalizeStockCode('hk1810')).toBe('HK01810');
   });
 
-  it('normalizes pure 5-digit HK codes to canonical prefix form', () => {
+  it('normalizes pure 5-digit HK codes (0xxxx / 2xxxx) while keeping non-HK 5-digit codes isolated', () => {
     expect(normalizeStockCode('00700')).toBe('HK00700');
     expect(normalizeStockCode('01810')).toBe('HK01810');
+    expect(normalizeStockCode('20000')).toBe('HK20000');
+    expect(normalizeStockCode('80700')).toBe('80700');
+    expect(normalizeStockCode('99999')).toBe('99999');
+    expect(areStockCodesEquivalent('80700', 'HK80700')).toBe(false);
+    expect(areStockCodesEquivalent('99999', 'HK99999')).toBe(false);
+    expect(areStockCodesEquivalent('2330', 'HK02330')).toBe(false);
+    expect(areStockCodesEquivalent('02800', 'HK02800')).toBe(true);
+    expect(areStockCodesEquivalent('2800.HK', 'HK02800')).toBe(true);
+    expect(areStockCodesEquivalent('8035', 'HK08035')).toBe(false);
+    expect(areStockCodesEquivalent('7203', 'HK07203')).toBe(false);
+    expect(areStockCodesEquivalent('usO', 'O')).toBe(true);
+    expect(areStockCodesEquivalent('usO', 'USO')).toBe(false);
+    expect(areStockCodesEquivalent('usFD', 'USFD')).toBe(false);
+    expect(areStockCodesEquivalent('usb', 'B')).toBe(false);
   });
 
   it('normalizes HK suffix to canonical prefix form', () => {
@@ -57,11 +75,29 @@ describe('normalizeStockCode', () => {
     expect(normalizeStockCode('700.HK')).toBe('HK00700');
   });
 
-  it('keeps US tickers as-is', () => {
+  it('keeps US tickers canonical and strips .US suffix', () => {
     expect(normalizeStockCode('AAPL')).toBe('AAPL');
+    expect(normalizeStockCode('AAPL.US')).toBe('AAPL');
+    expect(normalizeStockCode('aapl.us')).toBe('AAPL');
+    expect(normalizeStockCode('HKD.US')).toBe('HKD');
+    expect(normalizeStockCode('SHOP.US')).toBe('SHOP');
+    expect(normalizeStockCode('BJRI.US')).toBe('BJRI');
+    expect(normalizeStockCode('SSNC.US')).toBe('SSNC');
     expect(normalizeStockCode('TSLA')).toBe('TSLA');
     expect(normalizeStockCode('GOOGL')).toBe('GOOGL');
     expect(normalizeStockCode('BRK.B')).toBe('BRK.B');
+    expect(normalizeStockCode('BHP.AX')).toBe('BHP.AX');
+    expect(areStockCodesEquivalent('AAPL', 'AAPL.US')).toBe(true);
+    expect(areStockCodesEquivalent('HK01810', 'HK.01810')).toBe(true);
+    expect(areStockCodesEquivalent('DJI', 'DJIA')).toBe(true);
+    expect(areStockCodesEquivalent('DJI', '^DJI')).toBe(true);
+    expect(areStockCodesEquivalent('DJIA', '^DJI')).toBe(true);
+    expect(areStockCodesEquivalent('SPX', 'GSPC')).toBe(true);
+    expect(areStockCodesEquivalent('SPX', '^GSPC')).toBe(true);
+    expect(areStockCodesEquivalent('IXIC', 'NASDAQ')).toBe(true);
+    expect(areStockCodesEquivalent('IXIC', '^IXIC')).toBe(true);
+    expect(areStockCodesEquivalent('DJI', 'DJI.US')).toBe(false);
+    expect(areAssetAwareCodesEquivalent('DJI', 'stock', '^DJI', undefined)).toBe(true);
   });
 
   it('keeps JP/KR Yahoo suffix codes in canonical uppercase suffix form', () => {
@@ -93,10 +129,11 @@ describe('normalizeStockCode', () => {
   });
 
   it('handles HK variants as equivalent', () => {
-    const codes = ['00700', 'HK00700', '00700.HK', 'hk00700'];
+    const codes = ['00700', 'HK00700', '00700.HK', '0700.HK', '700.HK', 'HK0700', 'hk00700'];
     const normalized = codes.map(normalizeStockCode);
     expect(new Set(normalized).size).toBe(1);
     expect(normalized[0]).toBe('HK00700');
+    expect(areStockCodesEquivalent('HK00001', '0001.HK')).toBe(true);
   });
 
   it('compares stock-code variants with both sides normalized', () => {
@@ -157,23 +194,37 @@ describe('asset-aware identity keys (PR #2312)', () => {
 
   it('keeps legacy stock normalization for stock/unknown codes', () => {
     expect(toAssetAwareCodeKey('SH600519', 'stock')).toBe('600519');
+    expect(toAssetAwareCodeKey('SS600519', 'stock')).toBe('600519');
+    expect(toAssetAwareCodeKey('ss600519', undefined)).toBe('600519');
+    expect(toAssetAwareCodeKey('SS.600519', undefined)).toBe('600519');
+    expect(toAssetAwareCodeKey('SSNC', undefined)).toBe('SSNC');
     expect(toAssetAwareCodeKey('600519.SH', undefined)).toBe('600519');
     expect(toAssetAwareCodeKey('00700.HK', undefined)).toBe('HK00700');
     expect(toAssetAwareCodeKey('sh600519', undefined)).toBe('600519');
+    expect(areAssetAwareCodesEquivalent('SS600519', 'stock', '600519', 'stock')).toBe(true);
   });
 
-  it('resolves registered aliases and legacy Shanghai suffixes', () => {
+  it('resolves registered aliases and legacy Shanghai/Shenzhen dotted or .SS forms', () => {
     expect(resolveRegisteredIndexCanonical(indexRows, 'sh000016')).toBe('sh000016');
     expect(resolveRegisteredIndexCanonical(indexRows, 'SH000016')).toBe('sh000016');
+    expect(resolveRegisteredIndexCanonical(indexRows, 'SH.000016')).toBe('sh000016');
+    expect(resolveRegisteredIndexCanonical(indexRows, 'SS.000016')).toBe('sh000016');
     expect(resolveRegisteredIndexCanonical(indexRows, '000016.SH')).toBe('sh000016');
     expect(resolveRegisteredIndexCanonical(indexRows, '000016.ss')).toBe('sh000016');
+    expect(resolveRegisteredIndexCanonical(indexRows, 'SH000016.SH')).toBe('sh000016');
+    expect(resolveRegisteredIndexCanonical(indexRows, 'SS000016.SS')).toBe('sh000016');
     expect(resolveRegisteredIndexCanonical(indexRows, 'sz399300')).toBe('sh000300');
+    expect(resolveRegisteredIndexCanonical(indexRows, 'SZ.399300')).toBe('sh000300');
+    expect(resolveRegisteredIndexCanonical(indexRows, '399300.SZ')).toBe('sh000300');
+    expect(resolveRegisteredIndexCanonical(indexRows, 'SZ399300.SZ')).toBe('sh000300');
     expect(resolveRegisteredIndexCanonical(indexRows, '000300.CSI')).toBe('sh000300');
     expect(resolveRegisteredIndexCanonical(indexRows, '000300.SH')).toBe('sh000300');
     expect(resolveRegisteredIndexCanonical(indexRows, 'csi000300')).toBeNull();
     expect(resolveRegisteredIndexCanonical(indexRows, '000016')).toBeNull();
     expect(resolveRegisteredIndexCanonical(indexRows, '600519')).toBeNull();
     expect(resolveRegisteredIndexCanonical(indexRows, '600519.SS')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(indexRows, 'SS.600519')).toBeNull();
+    expect(resolveRegisteredIndexCanonical(indexRows, 'SH.600519')).toBeNull();
     expect(resolveRegisteredIndexCanonical(indexRows, 'sh600519')).toBeNull();
     expect(resolveRegisteredIndexCanonical([], 'sh000016')).toBeNull();
   });

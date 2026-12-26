@@ -8,38 +8,62 @@
  *   SZ000001    → 000001     000001.SZ   → 000001
  *   BJ920748    → 920748     920748.BJ   → 920748
  *   HK00700     → HK00700    00700       → HK00700
- *   00700.HK    → HK00700
+ *   00700.HK    → HK00700    HK.00700    → HK00700
  *   hk1810      → HK01810    1810.HK     → HK01810
  *   7203.T      → 7203.T     005930.KS   → 005930.KS
- *   AAPL        → AAPL       TSLA        → TSLA
+ *   AAPL        → AAPL       AAPL.US     → AAPL
  */
+const US_INDEX_CANONICAL_MAP: Readonly<Record<string, string>> = {
+  SPX: '^GSPC',
+  '^GSPC': '^GSPC',
+  GSPC: '^GSPC',
+  DJI: '^DJI',
+  '^DJI': '^DJI',
+  DJIA: '^DJI',
+  IXIC: '^IXIC',
+  '^IXIC': '^IXIC',
+  NASDAQ: '^IXIC',
+  NDX: '^NDX',
+  '^NDX': '^NDX',
+  VIX: '^VIX',
+  '^VIX': '^VIX',
+  RUT: '^RUT',
+  '^RUT': '^RUT',
+};
+
 export function normalizeStockCode(stockCode: string): string {
   const code = stockCode.trim();
   const upper = code.toUpperCase();
 
-  // Normalize HK prefix to a canonical 5-digit form (e.g. hk1810 → HK01810)
-  if (upper.startsWith('HK') && !upper.startsWith('HK.')) {
-    const candidate = upper.slice(2);
-    if (/^\d{1,5}$/.test(candidate) && candidate.length >= 1 && candidate.length <= 5) {
+  // Normalize HK and dotted HK. prefix to a canonical 5-digit form (e.g. hk1810 / HK.01810 → HK01810)
+  if (upper.startsWith('HK')) {
+    const candidate = upper.startsWith('HK.') ? upper.slice(3) : upper.slice(2);
+    if (/^\d{1,5}$/.test(candidate)) {
       return `HK${candidate.padStart(5, '0')}`;
     }
   }
 
-  // Pure 5-digit codes are HK stocks by validateStockCode() contract.
-  if (/^\d{5}$/.test(upper)) {
+  // Pure 5-digit HK stock codes start with 0 or 2 (matching backend stock_list_parser
+  // _classify_bare_code so bare 80700 / 99999 never collide with HK80700 / HK99999).
+  if (/^[02]\d{4}$/.test(upper)) {
     return `HK${upper}`;
   }
 
-  // Strip SH/SZ prefix (e.g. SH600519 → 600519)
-  if ((upper.startsWith('SH') || upper.startsWith('SZ')) && !upper.startsWith('SH.') && !upper.startsWith('SZ.')) {
+  // Strip SH/SZ/SS prefix (e.g. SH600519 → 600519, SS600519 → 600519)
+  if (
+    (upper.startsWith('SH') || upper.startsWith('SZ') || upper.startsWith('SS')) &&
+    !upper.startsWith('SH.') &&
+    !upper.startsWith('SZ.') &&
+    !upper.startsWith('SS.')
+  ) {
     const candidate = code.slice(2);
     if (/^\d{5,6}$/.test(candidate)) {
       return candidate;
     }
   }
 
-  // Strip dotted SH/SZ prefix (e.g. SH.600519 → 600519)
-  if (upper.startsWith('SH.') || upper.startsWith('SZ.')) {
+  // Strip dotted SH/SZ/SS prefix (e.g. SH.600519 → 600519, SS.600519 → 600519)
+  if (upper.startsWith('SH.') || upper.startsWith('SZ.') || upper.startsWith('SS.')) {
     const candidate = code.slice(3);
     if (/^\d{5,6}$/.test(candidate)) {
       return candidate;
@@ -85,6 +109,11 @@ export function normalizeStockCode(stockCode: string): string {
       return `HK${base.padStart(5, '0')}`;
     }
 
+    // AAPL.US / aapl.us → AAPL (do not fold US index tickers via .US)
+    if (suffix === 'US' && /^[A-Za-z]{1,5}$/.test(base) && !US_INDEX_CANONICAL_MAP[base.toUpperCase()]) {
+      return base.toUpperCase();
+    }
+
     // 600519.SH → 600519
     if ((suffix === 'SH' || suffix === 'SS' || suffix === 'SZ' || suffix === 'BJ') && /^\d+$/.test(base)) {
       return base;
@@ -95,6 +124,22 @@ export function normalizeStockCode(stockCode: string): string {
 }
 
 function stockCodeMatchKey(stockCode: string): string {
+  const trimmed = stockCode.trim();
+  const trimmedUpper = trimmed.toUpperCase();
+  const usIndexCanonical = US_INDEX_CANONICAL_MAP[trimmedUpper];
+  if (usIndexCanonical) {
+    return usIndexCanonical;
+  }
+  if (
+    trimmed.length > 2 &&
+    trimmed.slice(0, 2).toLowerCase() === 'us' &&
+    trimmed.slice(0, 2) !== 'US' &&
+    /^[A-Z]{1,5}(?:[.-][A-Z])?(?:\.US)?$/.test(trimmed.slice(2))
+  ) {
+    const usRest = trimmed.slice(2);
+    const withoutUs = /^[A-Z]{1,5}\.US$/.test(usRest) ? usRest.slice(0, -3) : usRest;
+    return /^[A-Z]{1,5}-[A-Z]$/.test(withoutUs) ? withoutUs.replace('-', '.') : withoutUs;
+  }
   const key = normalizeStockCode(stockCode).toUpperCase();
   return /^[A-Z]{1,5}-[A-Z]$/.test(key) ? key.replace('-', '.') : key;
 }
@@ -267,7 +312,12 @@ function foldIndexKey(code: string): string {
   // Locale-independent: `toLocaleLowerCase()` under the Turkish locale maps
   // `I` to dotless `ı`, which would break `CSI930955` -> `csi930955`. The
   // canonical namespace is plain ASCII, so `toLowerCase()` is always correct.
-  return code.trim().toLowerCase();
+  const trimmed = code.trim();
+  const usIndexCanonical = US_INDEX_CANONICAL_MAP[trimmed.toUpperCase()];
+  if (usIndexCanonical) {
+    return usIndexCanonical.toLowerCase();
+  }
+  return trimmed.toLowerCase();
 }
 
 /**

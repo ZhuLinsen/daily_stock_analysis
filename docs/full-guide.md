@@ -403,6 +403,10 @@ daily_stock_analysis/
 
 > 行为说明：搜索服务与社交舆情服务为可选增强链路。任一服务初始化失败时，系统会记录 warning 并降级为跳过该服务，仅影响对应环节，不会阻塞技术面主链路和主任务流。
 
+### 确定性估值指标
+
+个股分析提示词与 Agent 工具 `get_stock_info` 会基于现有 `fundamental_context` 和当前价，用纯代码计算参考估值指标：PEG、格雷厄姆数、DDM 参考价值/空间、PE 估值带（低/中/高）。固定假设为：DDM 要求回报率 8%；DDM 以净利润同比作为长期股息增长假设代理并限制在 0%~6%，净利润同比缺失时按 0% 零增长情景计算并明确标注（`ddm_growth_basis=zero_growth_assumption`），不代表真实长期增速；PE 估值带中心倍数以净利润同比锚定并限制在 8~40 倍（`center_clamped` 标记是否触发限制，`raw_center_pe` 保留原始锚定值），上下沿为该中心倍数的 0.8x/1.2x 实际区间，不是额外限制。实时行情被会话校验判定为失效或未核实时，不使用其价格、PE、PB 与价格派生股息率参与估值，相关字段输出 N/A。LLM 只负责解读，不得自行编造；这些数值是条件参考，不是目标价或投资建议。
+
 ### 新闻检索可解释排序（Issue #1356）
 
 `search_stock_news` 对每条候选新闻会计算「可解释相关度」并落地为 3 类标签：
@@ -1930,7 +1934,7 @@ FastAPI 提供 RESTful API 服务，支持配置管理和触发分析。
 > 说明：该端点若返回 `task_id`，WebUI 会轮询 `GET /api/v1/analysis/status/{task_id}` 展示状态。运行中响应会随数据采集、资讯检索、等待大模型生成、报告落库与推送等阶段单调推进 `progress` 百分比，并在 `TaskStatus.message` 中返回当前阶段说明（Web/桌面端会按当前界面语言本地化已知阶段文案，不随 `REPORT_LANGUAGE` 混语）。状态为 `completed` 时给出完成提示（报告已生成并按配置推送），状态为 `failed` 时在前端错误区域显示 `error` 原因。
 > 说明：`GET /api/v1/history/{record_id}/diagnostics` 支持历史记录主键 ID 或 `query_id`，返回 `normal/degraded/failed/unknown` 摘要、关键链路组件和可复制的脱敏 `copy_text`；旧报告缺少诊断快照时返回 `unknown`，不影响报告读取。
 > 说明：`GET /api/v1/history` 的列表摘要可按 `stock_code` 分页查询同一股票历史，并返回趋势判断、分析摘要、模型名与分析时价格/涨跌幅等可选字段；旧记录缺少快照字段时返回空值。`created_at` 与 `/api/v1/history/stocks` 的 `last_analysis_time` 使用带服务器时区偏移的 ISO 8601 时间戳；日期筛选仍按服务器本地日期解释。Web 报告页的“历史趋势”抽屉复用该接口加载同股历史。
-> Web 首页和历史趋势的近 30 天、近 90 天筛选，均从上海当天的日期向前推算日历天数。
+> Web 首页和历史趋势的近 30 天、近 90 天筛选，均从上海当天的日期向前推算日历天数；抽屉按同一标的代码等价变体（如港股 `HK`/`HK.`/`.HK`、美股 `.US`、注册指数与美股指数常见别名）汇聚历史，并基于首页原子快照展示“最新较上次”的分差、结构化动作对比与间隔天数变化条（大盘复盘、首页同标的记录不足 2 条或无可比分差/结构化动作时自动隐藏）。
 > 说明：`GET /api/v1/usage/dashboard` 复用 `llm_usage` 审计表，不新增配置项或数据库迁移。接口仅返回已落库的调用次数、Prompt/Completion/Total Token 聚合、模型维度用量和最近调用记录，不推导模型上下文窗口或 provider 元数据。
 > 说明（Issue #1520）：列表中的模型名展示字段仅来源于历史快照中的 `model_used`，仅用于历史回溯展示，不影响运行时模型模型路由（`litellm_model`、`llm_model_list`）、Provider、Base URL 与配置迁移/清理语义。回退方式为回退本次提交，现网历史查询/抽屉/接口链路兼容性保持不变。
 > 说明：历史详情、同步分析响应和 completed 任务状态会在 `report.details.analysis_context_pack_overview` 返回低敏输入数据块 overview；其中同步分析响应依赖本次已持久化的 `analysis_history.context_snapshot`，`SAVE_CONTEXT_SNAPSHOT=false` 时新记录不保证返回 overview。`details.context_snapshot` 会剥离该顶层字段，不返回完整 `AnalysisContextPack` 或 Prompt summary。
@@ -2069,7 +2073,9 @@ A: 检查是否启用了 Actions，以及 cron 表达式是否正确（注意是
 - `get_daily_history` 会先尝试复用本地 `stock_daily` 日线缓存；缓存新鲜且至少覆盖首页默认的 30 条记录时，不再重复请求外部数据源。
 - 日线缓存区分真实零成交和缺失成交量。缺失日仍保留价格，依赖该日成交量的完整窗口指标显示为不可用。SQLite 启动时为 `stock_daily` 补充可空的 `volume_provenance` 和 `ohlc_provenance` 列，旧数据不回填。历史占位零值无法自动还原，需重新获取对应日线。回退到旧版时可保留这两列。
 - `get_daily_history` 的 `volume_ratio` 在前期均量非正、无法计算时为 `null`（首根日线有有效成交量时为 `1.0`，成交量缺失或为负时为 `null`）。趋势分析的五日量比缺少有效分母时也返回空值，避免误判为缩量；前期均量为正且当日成交量为零时，量比仍为零。美股常规交易时段盘中（未完成日线）不再用当日累计成交量直接除以过去 5 个完整交易日均量，而是按 XNYS 交易日历将当日已完成 5 分钟 K 线与前 5 个符合条件的常规交易日同一开盘后时间窗口对齐计算盘中同期量比（RVOL at Time，当对齐截止时刻晚于提前收盘日收盘时刻时自动跳过该日）；开盘不足 5 分钟或分钟数据缺失时显式标记「盘中量能无法判断」并跳过 15 分技术量能评分，盘后与非交易时段保持完整日线口径。旧缓存中已有的有限量比保留原值。首次读取与命中缓存时，缺失的日涨跌幅（例如长桥首根日线的 `pct_chg`）均返回 `null`。价格或成交量恒定时，`get_volume_analysis` 的量价相关系数返回 `null`，其余指标照常返回。
-- 当历史数据不足以计算任何一条所请求的均线时，`calculate_ma` 的 `ma_alignment` 返回“数据不足”，`total_ma_count` 为 0。
+- `calculate_ma` 默认请求 250 个交易日。自定义均线周期且省略 `days` 时，按最长周期取数，至少请求 120 个交易日。显式指定 `days` 可限制窗口。缓存或首个数据源历史不足时，会尝试其他可用来源。均线从最近一根日线向前计算连续有效收盘价的条数，量化因子统计窗口内有效收盘价的总数。优先使用满足要求的单一来源，均不足时选有效条数更多的序列，同等覆盖时取较新结果。请查看 `data_date` 和 `is_stale` 确认数据日期。
+- 日线缓存通过 `stock_daily_close_gap` 单独保存行情源明确返回但缺少收盘价的日期。补齐行情后相应标记会清除。升级前缓存中已被过滤的日期需要重新取数才可识别，周末和停牌日不会自动算作缺值。
+- 历史不足或窗口内缺少收盘价时，对应均线返回 `null`，不参与排列判断。没有可计算的均线时，`ma_alignment` 返回“数据不足”，`total_ma_count` 为 0。
 - `get_volume_analysis` 计算上涨日和下跌日均量时排除平盘日和缺少前收盘价的首日。只有窗口内同时出现上涨日和下跌日，才会比较两组均量。
 - 当 Agent 请求的天数多于本地缓存记录数时，工具会返回实际可用记录，并通过 `partial_cache=true`、`requested_days`、`actual_records` 标明这是部分缓存命中。
 - 缓存缺失或过期时，工具仍会按原逻辑从数据源获取日线数据；获取成功后会 best-effort 写回 `stock_daily`，保存失败不会阻断 Agent 回复。

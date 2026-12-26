@@ -169,27 +169,14 @@ def _history_share_image_branding(config: object) -> ShareImageBranding:
 def _stock_bar_group_key(record_code: str, display_code: str) -> str:
     """Build the stock-bar grouping key from the *persisted* code.
 
-    PR #2312: registered indices are typed by the persisted ``record.code``
-    (never guessed from the display code) and group by the parser canonical
-    (lowercase ``sh000016`` / ``csi930955``), so every explicit index form
-    (uppercase legacy / dotted alias) converges to one row and never folds
-    with the bare same-code stock. Stocks keep the legacy display-based
-    normalization (``SH600519``/``600519.SH`` -> ``600519``, JP/KR legacy bare
-    ``005930`` merging with ``005930.KS`` etc.), preserving existing semantics.
+    Shares the exact same asset-aware grouping contract as
+    ``HistoryService._daily_group_key`` so registered indices never fold with
+    same-code bare stocks while HK (``00700`` / ``HK00700`` / ``HK.00700``),
+    US ``.US`` / class-share spellings (``AAPL`` / ``AAPL.US``, ``BRK-B`` /
+    ``BRK.B``), and CN/JP/KR display aliases converge consistently with
+    ``_history_code_filter_candidates`` counts.
     """
-    from data_provider.base import normalize_stock_code
-    from src.services.stock_list_parser import ParseStatus, parse_analysis_target
-
-    code = str(record_code or "").strip()
-    if not code:
-        return normalize_stock_code(display_code or "")
-    try:
-        target = parse_analysis_target(code)
-    except Exception:
-        return normalize_stock_code(display_code or "")
-    if target.asset_type == ParseStatus.INDEX:
-        return target.canonical_id
-    return normalize_stock_code(display_code or "")
+    return HistoryService._daily_group_key(record_code, display_code)
 
 
 def _raw_result_value(raw_result: Any, key: str) -> Any:
