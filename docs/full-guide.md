@@ -1791,6 +1791,8 @@ P5 在 Web `/decision-signals` 页面筛选区下方展示当前 outcome engine 
 | 持有/持有观察/震荡观望/洗盘观察/hold/hold and watch/range-bound watch/shakeout watch | long | not_down | 未显著下跌 |
 | 观望/等待/wait | cash | flat | 价格在中性带内 |
 
+韩文 `operation_advice` 的常见动作标签（如 `매수`、`보유`、`매도`/`비중축소`、`관망`）也按上表归类。已保存的回测结果不会因识别规则更新自动重算；需要重算时，使用回测 API 的 `force=true`。韩文动作识别使用有限的关键词/条件启发式，不保证解析任意韩文句子。
+
 ### 配置
 
 在 `.env` 中设置以下变量（均有默认值，可选）：

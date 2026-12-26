@@ -1606,6 +1606,8 @@ The backtesting module automatically validates historical AI analysis records ag
 | Hold / Hold and Watch / Range-bound Watch / Shakeout Watch / Hold and watch | long | not_down | No significant decline |
 | Wait / Observe | cash | flat | Price within neutral band |
 
+Korean `operation_advice` labels (such as `매수`, `보유`, `매도`/`비중축소`, and `관망`) map to the same categories. Previously saved backtest results are not recalculated automatically when recognition rules change; rerun with the backtest API's `force=true` to reevaluate them. Korean action recognition uses a bounded keyword/condition heuristic and does not guarantee parsing arbitrary Korean sentences.
+
 ### Configuration
 
 Set the following variables in `.env` (all optional, have defaults):

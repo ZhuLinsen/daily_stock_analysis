@@ -63,7 +63,7 @@ class BacktestEngine:
             return True
         return normalized not in _LEGACY_PRE_V1_2_VERSIONS
 
-    # Operation advice keywords (Chinese + English)
+    # Operation advice keywords (Chinese + English + Korean)
     _BULLISH_KEYWORDS = (
         "买入",
         "加仓",
@@ -73,6 +73,7 @@ class BacktestEngine:
         "strong buy",
         "buy",
         "add",
+        "매수",
     )
     _BEARISH_KEYWORDS = (
         "卖出",
@@ -82,6 +83,9 @@ class BacktestEngine:
         "strong sell",
         "sell",
         "reduce",
+        "비중축소",
+        "비중 축소",
+        "매도",
     )
     _HOLD_KEYWORDS = (
         "持有",
@@ -92,11 +96,113 @@ class BacktestEngine:
         "range-bound watch",
         "shakeout watch",
         "hold and watch",
+        "보유",
+        "박스권 관망",
+        "흔들기 관찰",
     )
     _WAIT_KEYWORDS = (
         "观望",
         "等待",
         "wait",
+        "관망",
+    )
+
+    # Korean market-state terms that contain an action keyword but are not recommendations.
+    _KOREAN_NON_ACTION_TERMS = (
+        "과매수",
+        "과매도",
+        "매수세",
+        "매도세",
+        "순매수",
+        "순매도",
+        "공매도",
+    )
+
+    # Cash-like objects of a Korean hold phrase; holding them is not a stock position.
+    _KOREAN_CASH_OBJECTS = (
+        "현금",
+        "예수금",
+    )
+
+    # Korean action modifiers and explicit conditional endings before an action.
+    _KOREAN_ACTION_MODIFIERS = (
+        "적극",
+        "추가",
+        "분할",
+        "전량",
+        "손절",
+        "무조건",
+        "즉시",
+        "반드시",
+        "일부",
+        "절반",
+        "전부",
+        "대부분",
+    )
+    # Lexical words ending in 시/면/때/경우 that are not conditional markers.
+    _KOREAN_NON_CONDITIONAL_WORDS = (
+        "수시",
+        "일시",
+        "동시",
+        "상시",
+        "잠시",
+        "다시",
+        "역시",
+        "실시",
+        "예시",
+        "명시",
+        "지시",
+        "제시",
+        "반면",
+        "화면",
+        "장면",
+        "표면",
+        "평면",
+        "측면",
+        "전면",
+        "후면",
+        "내면",
+        "외면",
+        "안면",
+        "단면",
+        "이면",
+        "당시",
+        "무시",
+        "공시",
+        "평상시",
+        "평시",
+        "전시",
+        "임시",
+        "정시",
+        "원시",
+        "도시",
+        "그당시",
+        "어쩌면",
+        "그러면",
+        "그렇다면",
+        "아니면",
+        "저러면",
+        "이러면",
+        "맞면",
+        "뒷면",
+        "윗면",
+        "아랫면",
+        "옆면",
+        "겉면",
+        "속면",
+    )
+    _KOREAN_CONDITIONAL_END = re.compile(
+        r"(?:(?:^|\s)(?:시|때|경우)|[가-힣]+(?:면|시|때|경우))"
+        r"(?:에는|에도|에만|엔|에|는|도|만)?$"
+    )
+
+    # Light verbs/nouns whose negation directly applies to the preceding action.
+    _KOREAN_NEGATION_CARRIERS = (
+        "추천",
+        "권장",
+        "고려",
+        "검토",
+        "주문",
     )
 
     # Negation prefixes (trailing spaces stripped for suffix-matching against prefix text).
@@ -549,15 +655,27 @@ class BacktestEngine:
                             break
                     continue
 
-            # For non-ASCII terms (Chinese), use substring matching to keep
-            # natural language phrasings like "建议买入" effective.
-            if re.search(r"[\u4e00-\u9fff]", keyword):
+            # For non-ASCII terms (Chinese/Korean), use substring matching to keep
+            # natural language phrases like "建议买入"/"분할 매수" effective.
+            if re.search(r"[\u4e00-\u9fff\uac00-\ud7a3]", keyword):
                 start = 0
                 while True:
                     match_idx = text.find(keyword, start)
                     if match_idx < 0:
                         break
-                    if not cls._is_negated(text[:match_idx], keyword):
+                    if cls._is_korean_non_action_term(text, match_idx, keyword):
+                        start = match_idx + len(keyword)
+                        continue
+                    if cls._is_korean_cash_holding(text, match_idx, keyword) or cls._is_korean_price_noun(
+                        text, match_idx, keyword
+                    ):
+                        start = match_idx + len(keyword)
+                        continue
+                    if (
+                        not cls._is_korean_conditional_action(text, match_idx, keyword)
+                        and not cls._is_negated(text[:match_idx], keyword)
+                        and not cls._is_negated_after(text, match_idx, keyword)
+                    ):
                         if best_pos is None or match_idx < best_pos:
                             best_pos = match_idx
                         break
@@ -565,6 +683,47 @@ class BacktestEngine:
                 continue
 
         return best_pos
+
+    @classmethod
+    def _is_korean_non_action_term(cls, text: str, match_idx: int, keyword: str) -> bool:
+        """Return whether a keyword occurrence is part of a Korean market-state term."""
+        for term in cls._KOREAN_NON_ACTION_TERMS:
+            offset = term.find(keyword)
+            if offset >= 0 and match_idx >= offset and text.startswith(term, match_idx - offset):
+                return True
+        return False
+
+    @classmethod
+    def _is_korean_cash_holding(cls, text: str, match_idx: int, keyword: str) -> bool:
+        """Holding cash is not the same stance as holding a stock position."""
+        if keyword not in cls._HOLD_KEYWORDS:
+            return False
+        prefix = text[:match_idx]
+        return any(
+            re.search(
+                rf"(?:^|[^\uac00-\ud7a3]){re.escape(term)}(?:은|는|을|를|이|가|도|만)?\s*$",
+                prefix,
+            )
+            for term in cls._KOREAN_CASH_OBJECTS
+        )
+
+    @classmethod
+    def _is_korean_price_noun(cls, text: str, match_idx: int, keyword: str) -> bool:
+        """Treat price labels such as 매수가 95원 as nouns, not immediate actions."""
+        if keyword not in ("매수", "매도"):
+            return False
+        suffix = text[match_idx + len(keyword):]
+        match = re.match(r"\s*가(?:격)?", suffix)
+        if match is None:
+            return False
+        if match.group(0).strip().endswith("격"):
+            return True
+        rest = suffix[match.end():].lstrip()
+        if not rest:
+            return True
+        if rest[0].isdigit():
+            return True
+        return rest.startswith(("원", "달러", "엔", "이하", "이상", "미만", "초과", "이내"))
 
     @classmethod
     def _is_negated(cls, prefix: str, keyword: str) -> bool:
@@ -575,6 +734,10 @@ class BacktestEngine:
             return False
 
         if any(stripped.endswith(neg) for neg in cls._NEGATION_PATTERNS):
+            return True
+
+        if re.search(r"[\uac00-\ud7a3]", target) and re.search(r"(?:^|[^\uac00-\ud7a3])미$", stripped):
+            # Korean prefix negation: 미보유 / 미매수.
             return True
 
         # 限定“否定 + 动作动词”匹配，避免将“条件位否定”误伤核心建议意图。
@@ -606,6 +769,223 @@ class BacktestEngine:
                 return True
 
         return False
+
+    @classmethod
+    def _is_korean_conditional_action(cls, text: str, match_idx: int, keyword: str) -> bool:
+        """Return whether the action (or its slash action group) is conditional."""
+        if not re.search(r"[\uac00-\ud7a3]", keyword):
+            return False
+        group_start = cls._korean_slash_group_start(text, match_idx, keyword)
+        prefix = re.sub(r"[\s,，:：;；]+$", "", text[:group_start])
+        while prefix:
+            modifier = next(
+                (item for item in cls._KOREAN_ACTION_MODIFIERS if prefix.endswith(item)),
+                None,
+            )
+            if modifier is None:
+                break
+            boundary = prefix[-len(modifier) - 1] if len(prefix) > len(modifier) else ""
+            if boundary and not (boundary.isspace() or boundary in ",，:：;；"):
+                break
+            prefix = prefix[:-len(modifier)].rstrip()
+        prefix = re.sub(r"[\s,，:：;；]+$", "", prefix)
+        if not prefix:
+            return False
+        last_word = prefix.rsplit(None, 1)[-1]
+        if any(
+            re.fullmatch(
+                rf"{re.escape(word)}(?:에는|에도|에만|엔|에|는|도|만)?",
+                last_word,
+            )
+            for word in cls._KOREAN_NON_CONDITIONAL_WORDS
+        ):
+            return False
+        return bool(cls._KOREAN_CONDITIONAL_END.search(prefix))
+
+    @classmethod
+    def _korean_action_terms(cls) -> tuple[str, ...]:
+        terms: list[str] = []
+        for group in (
+            cls._BULLISH_KEYWORDS,
+            cls._BEARISH_KEYWORDS,
+            cls._HOLD_KEYWORDS,
+            cls._WAIT_KEYWORDS,
+        ):
+            for term in group:
+                normalized = str(term).lower().strip()
+                if normalized and re.search(r"[\uac00-\ud7a3]", normalized) and normalized not in terms:
+                    terms.append(normalized)
+        return tuple(terms)
+
+    @classmethod
+    def _is_korean_action_modifier_segment(cls, segment: str) -> bool:
+        remaining = segment
+        while remaining:
+            remaining = remaining.lstrip()
+            if not remaining:
+                return True
+            modifier = next(
+                (item for item in cls._KOREAN_ACTION_MODIFIERS if remaining.startswith(item)),
+                None,
+            )
+            if modifier is None:
+                return False
+            remaining = remaining[len(modifier):]
+        return True
+
+    @classmethod
+    def _korean_slash_group_start(cls, text: str, match_idx: int, keyword: str) -> int:
+        """Move a slash-linked action back to the first action in its group."""
+        position = match_idx
+        while True:
+            slash = text.rfind("/", 0, position)
+            if slash < 0:
+                return position
+            if not cls._is_korean_action_modifier_segment(text[slash + 1:position]):
+                return position
+            before = text[:slash].rstrip()
+            previous = None
+            for term in sorted(cls._korean_action_terms(), key=len, reverse=True):
+                if not before.endswith(term):
+                    continue
+                candidate = len(before) - len(term)
+                if not cls._is_korean_non_action_term(before, candidate, term):
+                    previous = candidate
+                    break
+            if previous is None:
+                return position
+            position = previous
+
+    @classmethod
+    def _is_korean_replacement_excluded(cls, suffix: str) -> bool:
+        """A ``대신`` construction excludes the action before it."""
+        return bool(
+            re.match(
+                r"^\s*(?:은|는|을|를|이|가|도|만)?\s*(?:하는|하기|한|할)?\s*대신"
+                r"(?:에|으로|한|하여|해서)?(?=\s|$|[,.;:!?])",
+                suffix,
+            )
+        )
+
+    @classmethod
+    def _is_korean_shared_slash_negation(
+        cls,
+        text: str,
+        keyword_start: int,
+        keyword: str,
+    ) -> bool:
+        """Apply a trailing negation to a slash-separated Korean action group."""
+        suffix_start = keyword_start + len(keyword)
+        suffix = text[suffix_start:]
+        boundary = re.search(r"[()\[\]{}.,，。;；:：!?！？\n\r]", suffix)
+        if boundary is not None:
+            suffix = suffix[:boundary.start()]
+        if not re.match(r"\s*/", suffix):
+            return False
+
+        action_terms = list(cls._korean_action_terms())
+        remaining = suffix
+        offset = 0
+        last: Optional[tuple[int, str]] = None
+        while True:
+            slash = re.match(r"\s*/", remaining)
+            if slash is None:
+                break
+            cursor = slash.end()
+            while True:
+                whitespace = re.match(r"\s+", remaining[cursor:])
+                if whitespace is not None:
+                    cursor += whitespace.end()
+                modifier = None
+                for item in cls._KOREAN_ACTION_MODIFIERS:
+                    if not remaining.startswith(item, cursor):
+                        continue
+                    next_idx = cursor + len(item)
+                    if next_idx >= len(remaining):
+                        continue
+                    if remaining[next_idx].isspace() or any(
+                        remaining.startswith(term, next_idx) for term in action_terms
+                    ):
+                        modifier = item
+                        break
+                if modifier is None:
+                    break
+                cursor += len(modifier)
+            matches = [
+                term
+                for term in action_terms
+                if remaining.startswith(term, cursor)
+            ]
+            if not matches:
+                break
+            term = max(matches, key=len)
+            last = (offset + cursor, term)
+            consumed = cursor + len(term)
+            offset += consumed
+            remaining = remaining[consumed:]
+
+        if last is None:
+            return False
+        return cls._is_negated_after(text, suffix_start + last[0], last[1])
+
+    @classmethod
+    def _is_negated_after(cls, text: str, keyword_start: int, keyword: str) -> bool:
+        """Guard direct Korean postfix negation (e.g. ``매수하지 마세요``).
+
+        Only negation attached to the keyword applies, optionally after an
+        object/topic particle, a light verb such as ``추천``, or ``할 수 없``.
+        A marker in a later phrase, e.g. the ``금지`` in
+        ``매수 추천 추격 금지``, must not cancel the earlier action.
+        """
+        if not re.search(r"[\uac00-\ud7a3]", keyword):
+            return False
+        if cls._is_korean_shared_slash_negation(text, keyword_start, keyword):
+            return True
+        suffix = text[keyword_start + len(keyword): keyword_start + len(keyword) + 16]
+        boundary = re.search(r"[()\[\]{}.,，。;；:：!?！？\n\r]", suffix)
+        if boundary is not None:
+            suffix = suffix[:boundary.start()]
+        if cls._is_korean_replacement_excluded(suffix):
+            return True
+        compact = re.sub(r"\s+", "", suffix)
+        particles = {"을", "를", "은", "는", "가", "이", "도"}
+        if compact[:1] in particles:
+            compact = compact[1:]
+        for carrier in cls._KOREAN_NEGATION_CARRIERS:
+            if compact.startswith(carrier):
+                compact = compact[len(carrier):]
+                if compact[:1] in particles:
+                    compact = compact[1:]
+                break
+        if re.match(r"피(?:하|해|한|할|했|함)", compact):
+            return True
+        return compact.startswith(
+            (
+                "말고",
+                "하지마",
+                "하지말",
+                "하지않",
+                "안해",
+                "안하",
+                "안함",
+                "안됨",
+                "안돼",
+                "못해",
+                "못하",
+                "못함",
+                "못됨",
+                "할수없",
+                "불가",
+                "불필요",
+                "금지",
+                "자제",
+                "보류",
+                "중단",
+                "중지",
+                "지양",
+                "철회",
+            )
+        )
 
     @classmethod
     def _contains_keyword(cls, text: str, keyword: str) -> bool:
