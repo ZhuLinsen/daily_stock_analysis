@@ -135,6 +135,21 @@ def test_manual_backfill_checks_only_explicit_declarations():
     ]
 
 
+def test_existing_english_ownership_declaration_requires_the_full_checked_statement():
+    line = ("- [x] I read and understood the full diff, verified the key behavior, "
+            "and take responsibility for the contribution.")
+    bodies = [
+        line,
+        line.replace("[x]", "[ ]"),
+        line.split(", and take")[0],
+        line + " Review still pending.",
+        line + "\n" + CHECKED,
+        "```md\n" + line + "\n```",
+    ]
+    rows = [pr(str(i), body) for i, body in enumerate(bodies)]
+    assert [state for _, _, state in run(rows)] == ["success"] + ["failure"] * 5
+
+
 def test_latest_body_wins_and_same_sha_cannot_overwrite_failure():
     old = pr("head", CHECKED)
     unchecked = pr("head", BOX)
