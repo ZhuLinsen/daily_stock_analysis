@@ -123,9 +123,9 @@ def _disclosure_for_state(
         return None
     if agent_status == "no_opinion_in_prompt" and news_result_count:
         return {
-            "zh": "⚠️ 已检索到新闻，但决策提示词未包含检索阶段的分析意见。",
-            "en": "⚠️ News was retrieved, but the decision prompt did not include the search stage’s assessment.",
-            "ko": "⚠️ 뉴스를 검색했지만 검색 단계의 분석 의견이 최종 판단 프롬프트에 포함되지 않았습니다.",
+            "zh": "⚠️ 找到了新闻，但生成最终结论的 AI 没有收到相关分析结果。",
+            "en": "⚠️ The search found news, but the AI that wrote the conclusion did not receive the related analysis.",
+            "ko": "⚠️ 뉴스를 찾았지만 최종 결론을 작성한 AI가 관련 분석 결과를 받지 못했습니다.",
         }[language]
     if news_result_count is None:
         return not_configured

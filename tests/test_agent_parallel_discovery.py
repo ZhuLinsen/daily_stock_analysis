@@ -220,7 +220,11 @@ def test_news_stage_is_traced_to_the_actual_decision_message(monkeypatch):
             raw = {"news_result_count": 3, "agent_news_status": state, "news_evidence_present": retain}
             news = build_run_diagnostic_summary(raw_result=raw)["components"]["news"]
             assert news["status"] == ("ok" if retain else "degraded")
-            assert ("已写入决策提示词" in news["message"]) == retain
+            expected = (
+                "找到 3 条新闻，相关分析结果已提供给生成结论的 AI"
+                if retain else "找到 3 条新闻，但生成最终结论的 AI 没有收到相关分析结果"
+            )
+            assert news["message"] == expected
             assert bool(empty_news_disclosure_from_stored(raw, {})) == (not retain)
         finally:
             reset_news_evidence_scope(token)

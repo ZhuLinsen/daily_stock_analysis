@@ -1246,12 +1246,12 @@ def _reconcile_news_history(
     details = {"record_count": count}
     stage = raw.get("agent_news_status")
     if count and stage == "opinion_in_prompt":
-        return _component("news", label, "ok", f"检索到 {count} 条新闻，检索阶段的分析意见已写入决策提示词", details)
+        return _component("news", label, "ok", f"找到 {count} 条新闻，相关分析结果已提供给生成结论的 AI", details)
     if count and stage == "tool_results":
-        return _component("news", label, "ok", f"检索到 {count} 条新闻，搜索工具已将结果返回给 Agent", details)
+        return _component("news", label, "ok", f"找到 {count} 条新闻，搜索结果已返回给发起搜索的 AI", details)
     if count and stage == "no_opinion_in_prompt":
         suffix = "，另有其他资讯" if evidence is True else ""
-        return _component("news", label, "degraded", f"检索到 {count} 条新闻，决策提示词未包含检索阶段的分析意见{suffix}", details)
+        return _component("news", label, "degraded", f"找到 {count} 条新闻，但生成最终结论的 AI 没有收到相关分析结果{suffix}", details)
     if not count and isinstance(stage, str):
         reason = {
             "skipped": "本次 Agent 未执行新闻检索", "timeout": "新闻检索超时",

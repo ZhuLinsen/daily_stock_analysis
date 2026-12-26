@@ -3594,7 +3594,7 @@ class AnalysisHistoryTestCase(unittest.TestCase):
         zero_hit = "⚠️ 本次未获取到可用的新闻面数据，以下结论未纳入新闻维度证据。"
         service = HistoryService(self.db)
 
-        missing_opinion = "⚠️ 已检索到新闻，但决策提示词未包含检索阶段的分析意见。"
+        missing_opinion = "⚠️ 找到了新闻，但生成最终结论的 AI 没有收到相关分析结果。"
         for suffix, count, expected, stage in (
             ("none", None, no_channel, None),
             ("zero", 0, zero_hit, None),
