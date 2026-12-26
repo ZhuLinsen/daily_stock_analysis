@@ -29,7 +29,7 @@
 ### 1.2 贡献质量底线与 Review 反馈收敛
 
 - 贡献质量以解决明确问题、最小化影响面、保持契约一致、覆盖真实风险路径为准，不接受堆叠补丁、broad fallback/静默降级、或 mock 掉真实风险层的测试。
-- **真人核验底线（轻量化不折腾贡献者）**：欢迎 AI 辅助开发，但所有 PR 须由真人逐行读懂 diff 并核验关键行为（详见 `docs/CONTRIBUTING.md`、`docs/CONTRIBUTING_EN.md` 与 `.github/PULL_REQUEST_TEMPLATE.md`）；未经真人审查的纯 AI 自动 PR、无人值守批量扫 Issue PR、第三方商业推广 PR 或缺少真实样本的外部格式大 PR 可直接关闭，且不新增机械化 PR 正文格式阻断检查折腾正常贡献者。
+- **真人核验底线**：欢迎 AI 辅助开发。所有 PR 须由真人逐行读懂 diff 并核验关键行为。ZhuLinsen 本人创建的 PR 免勾选、免打标、免超时关闭。其他作者须在正文勾选真人核验项，未勾选不得合入，AI 不得代为声明。详见 `docs/CONTRIBUTING.md`、`docs/CONTRIBUTING_EN.md` 与 `.github/PULL_REQUEST_TEMPLATE.md`。未经真人审查的纯 AI 自动 PR、无人值守批量扫 Issue PR、第三方商业推广 PR 或缺少真实样本的外部格式大 PR 可直接关闭。
 - 收到 review 反馈后，禁止只在评论行打局部 patch：须逐条列出原问题与根因，排查同一业务语义涉及的全部入口（runtime、API/Web、CLI、docs、workflow、tests），修复完整契约并补回归测试，同时保持 PR 描述与实际 diff 一致。CI 通过不能替代人工语义收敛。
 
 ## 2. AI 协作资产治理
@@ -82,6 +82,7 @@ python scripts/check_ai_assets.py
 | `site-gate` | `.github/workflows/ci.yml` | `apps/dsa-site` 文档站构建与契约测试 | 是（触发时） |
 | `desktop-futu-package-windows` / `desktop-futu-package-macos` | `.github/workflows/ci.yml` | 桌面端 Futu 打包验证 | 是（触发时） |
 | `ci-gate` | `.github/workflows/ci.yml` | 统一汇聚 PR / `merge_group` / `main` 全链路门禁结果 | 是 |
+| `human-review` | `.github/workflows/human-review.yml` | 检查除 ZhuLinsen 本人创建以外的 PR 正文核验声明，缺失标记满 7 天后由每日任务复查并关闭 | 是 |
 | `release` | `.github/workflows/release.yml` | 统一原子发布编排（前置 Gate -> 原生 amd64/arm64 Docker 合并 manifest 与溯源 -> Windows/macOS 打包 -> Release） | tag/手动 |
 | `network-smoke` | `.github/workflows/network-smoke.yml` | `pytest -m network` + `scripts/test.sh quick` | 否 |
 | `pr-review` | `.github/workflows/pr-review.yml` | 手动触发的只读静态检查 + AI 审查 | 否 |
@@ -108,6 +109,7 @@ python scripts/check_ai_assets.py
 - 除上述安全 fast-forward 同步外，不得未经确认执行 `git pull`、`git push`、`git tag`、`gh pr create/merge/close`。
 - PR 审查遵循 `.agents/skills/analyze-pr/SKILL.md`（文件覆盖账本 + 14 维影响面清单 + 因果链 + 描述与 diff 核对）。
 - **合入阻断条件**（仅限以下情形；§0 的产品减法/必要性评估属于维护者取舍建议，不单独作为硬阻断）：
+  - PR 未勾选真人核验声明
   - 正确性或安全性问题
   - 阻断型 CI 未通过
   - PR 描述与实际 diff 存在实质性矛盾
