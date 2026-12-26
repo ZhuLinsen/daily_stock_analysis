@@ -134,10 +134,63 @@ def test_estimate_keeps_provenance_in_prompt_context_and_report():
     with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
         prompt = GeminiAnalyzer()._format_prompt(context, "贵州茅台", news_context=None)
     assert "BaoStock" in prompt and chip.date in prompt
+    assert "80" in prompt and "70-90%" not in prompt
+    assert "10.0" in prompt and "100.0%" in prompt
     for lang, label in [("zh", "本地估算"), ("en", "Local estimate"), ("ko", "로컬 추정치")]:
         dp = {"chip_structure": {"avg_cost": 999, "chip_health": "unverified"}}
         result = SimpleNamespace(report_language=lang, dashboard={"data_perspective": dp})
         normalize_chip_structure_availability(result, chip)
         data = dp["chip_structure"]
         assert data["avg_cost"] == 10
+        assert "80" in data["chip_health"] and "100.0%" in data["chip_health"]
         assert all(part in data["chip_health"] for part in [label, "BaoStock", chip.date])
+
+
+def test_exact_daily_cdf_respects_observed_vwap_and_no_sample_step():
+    rows = bars()
+    rows[-1].update(high="12", low="8", close="9", amount="10000", turn="100")
+    chip = estimate(rows)
+    # Symmetric triangular law, CDF(9) = (9 - 8)^2 / ((12 - 8) * (10 - 8)).
+    assert chip.profit_ratio == 0.125
+    assert chip.median_cost == chip.avg_cost == 10
+    assert chip.cost_90_low == pytest.approx(8 + (8 * .05) ** .5, abs=.0001)
+    for amount in (8000, 8200, 9700, 11000, 11800, 12000):
+        rows[-1].update(amount=str(amount))
+        chip = estimate(rows)
+        assert chip.avg_cost == amount / 1000
+        assert 8 <= chip.cost_90_low <= chip.median_cost <= chip.cost_90_high <= 12
+        assert 0 <= chip.profit_ratio <= 1
+
+
+def test_recent_window_reports_retained_mass_and_preserves_long_history():
+    dates = pd.bdate_range("2024-01-02", periods=212)
+    source = bars()[0]
+    rows = [dict(source, date=d.date().isoformat(), turn="0.5") for d in dates]
+    rows[0].update(high="15", low="15", close="15", amount="15000", turn="100")
+    rows[1].update(preclose="15", high="12", low="12", close="12", amount="12000")
+    rows[2].update(preclose="12")
+    rows[3].update(tradestatus="0", volume="0", amount="0", turn="")
+    chip = estimate_chips("600519", dates[-1].date(), rows, dates.date)
+    assert chip.estimate_sessions == 210
+    assert chip.recent_weight == pytest.approx(1 - .995 ** 210, abs=1e-6)
+    assert chip.history_profit_ratio == pytest.approx(1 - .995 ** 209, abs=1e-6)
+    assert chip.history_avg_cost > chip.avg_cost > chip.median_cost == 10
+    assert chip.profit_ratio > chip.history_profit_ratio
+    # Long-window eligibility must not be inferred from the normalized recent weights.
+    rows[0]["turn"] = "0.5"
+    assert estimate_chips("600519", dates[-1].date(), rows, dates.date) is None
+
+
+def test_agent_exposes_the_same_window_metadata_only_for_estimates():
+    from src.agent.tools.data_tools import _handle_get_chip_distribution, agent_chip_scope
+
+    token = set_frozen_target_date(TARGET)
+    try:
+        chip = estimate(bars())
+        with agent_chip_scope(chip):
+            result = _handle_get_chip_distribution(chip.code)
+        for key in ("recent_weight", "estimate_sessions", "history_profit_ratio", "median_cost"):
+            assert result[key] == chip.to_dict()[key]
+        assert "estimated" not in ChipDistribution(code=chip.code).to_dict()
+    finally:
+        reset_frozen_target_date(token)

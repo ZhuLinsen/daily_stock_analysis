@@ -1571,7 +1571,9 @@ def build_run_diagnostic_summary(
                 estimated = payload.get("source") == "local_estimate_baostock"
                 if estimated:
                     chip.details["analysis_input_status"] = "estimated"
-                    chip.message = chip.message.replace(source, f"本地估算（BaoStock 日线，{session.isoformat()}）")
+                    days = payload.get("estimate_sessions")
+                    window = f"，近 {days} 个交易日" if type(days) is int and 0 < days <= 1460 else ""
+                    chip.message = chip.message.replace(source, f"本地估算（BaoStock 日线，{session.isoformat()}{window}）")
                 else:
                     chip.message = chip.message.replace(f"{source} 获取成功", f"{source} 获取成功（交易日 {session.isoformat()}）")
         components["chip"] = chip

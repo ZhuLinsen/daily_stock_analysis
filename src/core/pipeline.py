@@ -1717,6 +1717,7 @@ class StockAnalysisPipeline:
             enhanced['chip'] = {
                 'date': chip_data.date,
                 'source': chip_data.source,
+                **(chip_data.estimate_metadata() if chip_data.source == "local_estimate_baostock" else {}),
                 'profit_ratio': chip_data.profit_ratio,
                 'avg_cost': chip_data.avg_cost,
                 'concentration_90': chip_data.concentration_90,

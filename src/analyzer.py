@@ -1115,7 +1115,16 @@ def _chip_estimate_label(chip, language):
     if data.get("source") != "local_estimate_baostock":
         return ""
     label = {"en": "Local estimate", "ko": "로컬 추정치"}.get(language, "本地估算")
-    return f"{label} (BaoStock, {data.get('date')})"
+    label = f"{label} (BaoStock, {data.get('date')})"
+    sessions = data.get("estimate_sessions")
+    weight = _coerce_chip_metric(data.get("recent_weight"))
+    history = _coerce_chip_metric(data.get("history_profit_ratio"))
+    if not isinstance(sessions, int) or weight is None or history is None:
+        return label
+    return label + {
+        "en": f" · {sessions} trading days, {weight:.1%} of modeled mass · Full-window profit ratio {history:.1%}",
+        "ko": f" · 최근 {sessions}거래일, 추정 비중 {weight:.1%} · 전체 기간 수익 비율 {history:.1%}",
+    }.get(language, f" · 近 {sessions} 个交易日，估算权重 {weight:.1%} · 全周期获利比例 {history:.1%}")
 
 
 def _build_chip_structure_from_data(chip_data: Any, language: str = "zh") -> Dict[str, Any]:
@@ -1204,7 +1213,7 @@ def fill_chip_structure_if_needed(result: "AnalysisResult", chip_data: Any) -> N
         label = _chip_estimate_label(chip_data, getattr(result, "report_language", "zh"))
         if label:
             # Do not let generated prose turn an estimate into reported holdings.
-            filled["chip_health"] = f"{label} · {filled['chip_health']}"
+            filled["chip_health"] = label
             dp["chip_structure"] = filled
             return
         # Start from a copy of cs to preserve any extra keys the LLM may have added
@@ -5663,7 +5672,24 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 """
 
         # 添加筹码分布数据
-        if 'chip' in context and english:
+        estimate = _chip_estimate_label(context.get("chip"), report_language)
+        if estimate:
+            chip = context["chip"]
+            if report_language in ("en", "ko"):
+                prompt += (
+                    f"\n### Estimated recent chip distribution\n"
+                    f"Profit ratio {chip['profit_ratio']:.1%}, mean cost {chip['avg_cost']}, "
+                    f"median cost {chip.get('median_cost', 'N/A')}, "
+                    f"90% / 70% concentration {chip['concentration_90']:.2%} / {chip['concentration_70']:.2%}.\n"
+                )
+            else:
+                prompt += (
+                    f"\n### 近期筹码分布（估算）\n"
+                    f"获利比例 {chip['profit_ratio']:.1%}，平均成本 {chip['avg_cost']} 元，"
+                    f"成本中位数 {chip.get('median_cost', '未知')} 元，"
+                    f"90% / 70% 集中度 {chip['concentration_90']:.2%} / {chip['concentration_70']:.2%}。\n"
+                )
+        elif 'chip' in context and english:
             chip = context['chip']
             profit_ratio = chip.get('profit_ratio', 0)
             prompt += f"""
@@ -5706,11 +5732,13 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 > {chip_instruction}
 """
         
-        estimate = _chip_estimate_label(context.get("chip"), report_language)
         if estimate:
             instruction = (
-                "Label these metrics as estimates based on daily bars and turnover. Actual holdings are unknown."
-                if report_language in ("en", "ko") else "以上根据日线和换手率推算。引用时保留估算标识，实际持仓未知。"
+                "These metrics cover recent trades only. Disclose the estimate and its weight. "
+                "Do not apply fixed thresholds or infer actual holdings. Flag differences across windows."
+                if report_language in ("en", "ko") else
+                "以上仅含近期成交，按日线和换手率估算。保留估算标识和权重，勿按固定阈值判断真实持仓。"
+                "近期和全周期结果分歧时请明确说明。"
             )
             prompt += f"> {estimate} · {instruction}\n"
 
