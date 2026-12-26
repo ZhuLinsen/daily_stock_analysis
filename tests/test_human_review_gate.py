@@ -20,51 +20,94 @@ BOX = next(
 CHECKED = BOX.replace("[ ]", "[x]")
 
 
-def run(pulls, event=None):
+def run(pulls, event=None, *, before=None, schedule=False, history=(), fresh=None,
+        initial=None, operations=False):
     node = shutil.which("node")
     if not node:
         pytest.skip("GitHub Script requires node")
+    targets = WORKFLOW["jobs"]["targets"]["steps"][0]["with"]["script"]
     script = WORKFLOW["jobs"]["declaration"]["steps"][0]["with"]["script"]
     js = """
-    const {pulls, event} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+    const {pulls, event, before, schedule, history, fresh, initial, operations} =
+      JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
     const writes = [];
-    const context = {repo:{owner:'owner', repo:'repo'}, payload:{pull_request:event}};
+    const changes = [];
+    const context = {repo:{owner:'owner', repo:'repo'}, eventName: schedule ? 'schedule' : 'pull_request_target',
+      payload:{pull_request:event, before, action:before ? 'synchronize' : 'edited'}};
+    const now = Date.parse('2026-12-25T00:00:00Z');
+    Date.now = () => now;
+    const issues = {
+      listEvents() {},
+      addLabels: async p => changes.push(['add',p.issue_number,p.labels[0]]),
+      removeLabel: async p => changes.push(['remove',p.issue_number,p.name]),
+    };
+    let planning = true;
     const github = {
-      rest:{pulls:{list() {}}, repos:{createCommitStatus: async s => writes.push(s)}},
+      rest:{issues, pulls:{
+        list() {},
+        get:async p => ({data:fresh || pulls.find(pr => pr.number === p.pull_number)}),
+        update:async p => changes.push([p.state,p.pull_number]),
+      }, repos:{createCommitStatus: async s => writes.push(s)}},
       paginate: async (fn, opts) => {
+        if (fn === issues.listEvents) return history;
         if (opts.state !== 'open' || opts.base !== 'main') throw Error('Wrong pull request scope');
-        return pulls;
+        return (planning && initial) || pulls;
       }
     };
-    (async () => {
+    const plan = async () => {
+    """ + targets + """
+    };
+    const execute = async () => {
     """ + script + """
-    })().then(() => console.log(JSON.stringify(writes)));
+    };
+    (async () => {
+      const heads = await plan();
+      planning = false;
+      for (const head of heads) {
+        process.env.REVIEW_SHA = head;
+        await execute();
+      }
+      console.log(JSON.stringify(operations ? changes : writes));
+    })();
     """
     result = subprocess.run(
-        [node, "-e", js], input=json.dumps({"pulls": pulls, "event": event}),
+        [node, "-e", js], input=json.dumps(dict(pulls=pulls, event=event, before=before, schedule=schedule,
+                                                  history=history, fresh=fresh, initial=initial, operations=operations)),
         capture_output=True, encoding="utf-8", check=True, timeout=20,
     )
+    if operations:
+        return json.loads(result.stdout)
     return [(s["sha"], s["context"], s["state"]) for s in json.loads(result.stdout)]
 
 
-def pr(sha, body):
-    return {"head": {"sha": sha}, "body": body}
+def pr(sha, body, number=42, labeled=False):
+    return {"head": {"sha": sha}, "body": body, "number": number, "base": {"ref": "main"},
+            "labels": [{"name": "needs-human-review"}] if labeled else [], "state": "open"}
 
 
 def test_metadata_only_and_rechecks():
-    assert WORKFLOW["permissions"] == {"pull-requests": "read", "statuses": "write"}
+    assert WORKFLOW["permissions"] == {"pull-requests": "read"}
+    job = WORKFLOW["jobs"]["declaration"]
+    assert job["permissions"] == {"pull-requests": "write", "statuses": "write"}
+    assert job["concurrency"]["group"] == "human-review-${{ matrix.sha }}"
+    assert job["concurrency"]["cancel-in-progress"] == "false"
+    assert "schedule" in WORKFLOW["on"]
     trigger = WORKFLOW["on"]["pull_request_target"]
     assert trigger["branches"] == ["main"]
     assert {"opened", "synchronize", "reopened", "edited", "ready_for_review"} <= set(trigger["types"])
     assert "workflow_dispatch" in WORKFLOW["on"]
-    steps = WORKFLOW["jobs"]["declaration"]["steps"]
-    assert len(steps) == 1 and steps[0]["uses"].startswith("actions/github-script@")
-    assert "${{" not in steps[0]["with"]["script"]
+    for entry in WORKFLOW["jobs"].values():
+        steps = entry["steps"]
+        assert len(steps) == 1 and steps[0]["uses"].startswith("actions/github-script@")
+        assert "${{" not in steps[0]["with"]["script"]
 
 
 def test_manual_backfill_checks_only_explicit_declarations():
     valid = [
         CHECKED,
+        "```html\n<!--\n```\n" + CHECKED,
+        "<pre class='demo'>\n" + BOX + "\n</pre>\n" + CHECKED,
+        "<!--\n```\n-->\n" + CHECKED,
         "intro\r\n" + CHECKED.replace("[x]", "[X]"),
         CHECKED.replace("必填 / Required", "必填"),
         "- [x] 真人已逐行阅读并理解全部 diff，能独立解释改动并承担维护责任。",
@@ -75,6 +118,7 @@ def test_manual_backfill_checks_only_explicit_declarations():
     ]
     invalid = [
         None, "", BOX, BOX.replace("必填 / Required", "必填"),
+        "<PRE>\n" + CHECKED + "\n</PRE>",
         "- [ ] 真人已逐行阅读并理解全部 diff，能独立解释改动并承担维护责任。",
         "- [x] AI assistance used", "- [x] Human review: pending",
         "- [x] Tests passed\n" + BOX, CHECKED + "\n" + BOX, "> " + CHECKED,
@@ -97,3 +141,35 @@ def test_latest_body_wins_and_same_sha_cannot_overwrite_failure():
     assert run([old], unchecked) == [pending, ("head", "human-review", "success")]
     assert run([unchecked, old], old) == [pending, failed]
     assert run([pr("new-head", CHECKED)], old) == [pending]
+    assert run([unchecked], initial=[old]) == [failed]
+    assert run([old], initial=[unchecked]) == [("head", "human-review", "success")]
+    moved = pr("new", BOX, number=52)
+    assert run([moved, old], moved, before="head") == [
+        ("new", "human-review", "pending"), ("new", "human-review", "failure"),
+        ("head", "human-review", "success"),
+    ]
+
+
+def test_seven_day_grace_and_final_live_check():
+    label = "needs-human-review"
+    waiting = pr("head", BOX, labeled=True)
+    ready = pr("head", CHECKED, number=43, labeled=True)
+    stamp = {"event": "labeled", "label": {"name": label}, "actor": {"login": "github-actions[bot]"},
+             "created_at": "2026-12-18T00:00:00Z"}
+
+    def sweep(*, history=(stamp,), fresh=None, schedule=True):
+        return run([waiting], schedule=schedule, history=history, fresh=fresh, operations=True)
+
+    assert run([pr("head", BOX)], schedule=True, operations=True) == [["add", 42, label]]
+    assert run([ready], operations=True) == [["remove", 43, label]]
+    assert sweep(schedule=False) == []
+    assert sweep(history=[dict(stamp, created_at="2026-12-18T00:00:01Z")]) == []
+    assert sweep() == [["closed", 42]]
+    assert sweep(history=[stamp, {"event": "reopened"}]) == [["remove", 42, label], ["add", 42, label]]
+    assert sweep(history=[dict(stamp, actor={"login": "other"})]) == [["remove", 42, label], ["add", 42, label]]
+    assert run([waiting, ready], schedule=True, history=[stamp], operations=True) == [
+        ["closed", 42], ["remove", 43, label],
+    ]
+    for changed in ({"body": CHECKED}, {"head": {"sha": "moved"}}, {"base": {"ref": "dev"}},
+                    {"labels": []}, {"state": "closed"}, {"updated_at": "new"}):
+        assert sweep(fresh={**waiting, **changed}) == []

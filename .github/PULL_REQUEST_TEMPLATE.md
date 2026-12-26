@@ -72,7 +72,8 @@ For English contributors: please fill in English.
 
 ## AI Usage & Human Review
 
-请在真人核验后勾选下方必填项，未勾选将阻止合入。Check the required box after personally reviewing the diff. An unchecked declaration blocks merging.
+请在真人核验后勾选下方必填项。未勾选不能合入，标记 `needs-human-review` 满 7 天仍未补齐会自动关闭，草稿同样适用。
+Check the required box after personally reviewing the diff. Missing declarations block merging. PRs, including drafts, close automatically after 7 days with the `needs-human-review` label.
 
 <!-- 参考 docs/CONTRIBUTING.md / docs/CONTRIBUTING_EN.md：欢迎 AI 辅助，但须由真人逐行核验，不接受未经人工审查的纯 AI 自动提交或商业推广 PR。 -->
 
