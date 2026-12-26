@@ -5314,15 +5314,25 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 """
         
         # 添加实时行情数据（量比、换手率等）
+        realtime_section = (
+            context.get("realtime")
+            if isinstance(context, dict) and isinstance(context.get("realtime"), dict)
+            else {}
+        )
+        realtime_ineligible = bool(
+            realtime_section.get("is_stale_for_session")
+            or realtime_section.get("is_unverified_for_session")
+        )
+        rt = {} if realtime_ineligible else realtime_section
+        rt_quote_date = realtime_section.get("quote_date") or realtime_section.get("resolved_quote_date")
+        rt_stale = bool(realtime_section.get("is_stale_for_session"))
+        rt_date_row = ""
         if 'realtime' in context and english:
-            rt = context['realtime']
-            rt_quote_date = rt.get('quote_date') or rt.get('resolved_quote_date')
-            rt_stale = bool(rt.get('is_stale_for_session'))
-            rt_date_row = ""
-            if rt_quote_date or rt_stale:
+            if rt_quote_date or realtime_ineligible:
                 rt_date_note = (
                     "Stale prior-session quote; do not mix with current intraday price/volume"
                     if rt_stale
+                    else "Quote session unverified" if realtime_ineligible
                     else "Provider quote session date"
                 )
                 rt_date_row = f"| Quote Date | {rt_quote_date or 'Unverified'} | {rt_date_note} |\n"
@@ -5330,8 +5340,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 ### Realtime Quote Details
 | Indicator | Value | Interpretation |
 |------|------|------|
-{rt_date_row}| Quote Currency | {rt.get('currency', 'N/A')} | Provider metadata |
-| Instrument Type | {rt.get('quote_type', 'N/A')} | Provider metadata; do not infer from symbol |
+{rt_date_row}| Quote Currency | {realtime_section.get('currency', 'N/A')} | Provider metadata |
+| Instrument Type | {realtime_section.get('quote_type', 'N/A')} | Provider metadata; do not infer from symbol |
 | Current Price | {rt.get('price', 'N/A')}{price_unit} | |
 | **Volume Ratio** | **{rt.get('volume_ratio', 'N/A')}** | {rt.get('volume_ratio_desc', '')} |
 | **Turnover Rate** | **{rt.get('turnover_rate', 'N/A')}%** | |
@@ -5342,14 +5352,11 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | 60-Day Change | {rt.get('change_60d', 'N/A')}% | Medium-term performance |
 """
         elif 'realtime' in context:
-            rt = context['realtime']
-            rt_quote_date = rt.get('quote_date') or rt.get('resolved_quote_date')
-            rt_stale = bool(rt.get('is_stale_for_session'))
-            rt_date_row = ""
-            if rt_quote_date or rt_stale:
+            if rt_quote_date or realtime_ineligible:
                 rt_date_note = (
                     "上一交易日历史回退报价，请勿与今日盘中价量混用"
                     if rt_stale
+                    else "报价交易日未核实" if realtime_ineligible
                     else "数据源行情交易日"
                 )
                 rt_date_row = f"| 报价日期 | {rt_quote_date or '未核实'} | {rt_date_note} |\n"
@@ -5357,8 +5364,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 ### 实时行情增强数据
 | 指标 | 数值 | 解读 |
 |------|------|------|
-{rt_date_row}| 报价币种 | {rt.get('currency', 'N/A')} | 数据源元数据 |
-| 证券类型 | {rt.get('quote_type', 'N/A')} | 数据源元数据，不按代码猜测 |
+{rt_date_row}| 报价币种 | {realtime_section.get('currency', 'N/A')} | 数据源元数据 |
+| 证券类型 | {realtime_section.get('quote_type', 'N/A')} | 数据源元数据，不按代码猜测 |
 | 当前价格 | {rt.get('price', 'N/A')}{price_unit} | |
 | **量比** | **{rt.get('volume_ratio', 'N/A')}** | {rt.get('volume_ratio_desc', '')} |
 | **换手率** | **{rt.get('turnover_rate', 'N/A')}%** | |
@@ -5394,7 +5401,9 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         if isinstance(financial_report, dict) or isinstance(dividend_metrics, dict):
             financial_report = financial_report if isinstance(financial_report, dict) else {}
             dividend_metrics = dividend_metrics if isinstance(dividend_metrics, dict) else {}
-            ttm_yield = dividend_metrics.get("ttm_dividend_yield_pct", "N/A")
+            ttm_yield = dividend_metrics.get("ttm_dividend_yield_pct")
+            if realtime_ineligible or ttm_yield is None:
+                ttm_yield = "N/A"
             ttm_cash = dividend_metrics.get("ttm_cash_dividend_per_share", "N/A")
             ttm_count = dividend_metrics.get("ttm_event_count", "N/A")
             report_date = financial_report.get("report_date", "N/A")
@@ -5435,28 +5444,19 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 > 若上述字段为 N/A 或缺失，请明确写“数据缺失，无法判断”，禁止编造。
 """
 
-        realtime_section = (
-            context.get("realtime")
-            if isinstance(context, dict) and isinstance(context.get("realtime"), dict)
-            else {}
-        )
         today_section = (
             context.get("today")
             if isinstance(context, dict) and isinstance(context.get("today"), dict)
             else {}
         )
-        realtime_ineligible = bool(
-            realtime_section.get("is_stale_for_session")
-            or realtime_section.get("is_unverified_for_session")
-        )
-        valuation_price = None if realtime_ineligible else realtime_section.get("price")
+        valuation_price = rt.get("price")
         if valuation_price is None and not realtime_ineligible:
             valuation_price = today_section.get("close")
         valuation_metrics = compute_valuation_metrics(
             fundamental_context,
             price=valuation_price,
-            pe_ratio=None if realtime_ineligible else realtime_section.get("pe_ratio"),
-            pb_ratio=None if realtime_ineligible else realtime_section.get("pb_ratio"),
+            pe_ratio=rt.get("pe_ratio"),
+            pb_ratio=rt.get("pb_ratio"),
             quote_ineligible=realtime_ineligible,
         )
         if valuation_metrics.get("status") != "insufficient_data":

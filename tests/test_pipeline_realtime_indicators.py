@@ -2693,9 +2693,13 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
                 volume_ratio_session_date="2026-12-16",
             ),
             stock_name="Micron Technology",
-            fundamental_context={"status": "not_supported"},
+            fundamental_context={
+                "market": "us",
+                "valuation": {"status": "ok", "data": {"pe_ratio": 24.75, "pb_ratio": 3.6}},
+            },
             market_phase_context=phase,
         )
+        self.assertIsNone(stale_enh["fundamental_context"]["valuation"]["data"]["pe_ratio"])
         analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
         stale_prompt_en = analyzer._format_prompt(stale_enh, "Micron Technology", report_language="en")
         stale_prompt_zh = analyzer._format_prompt(stale_enh, "Micron Technology", report_language="zh")
@@ -3724,6 +3728,33 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
         finally:
             DatabaseManager.reset_instance()
 
+    def test_current_price_does_not_inherit_cached_ratios_in_prompt_or_history(self) -> None:
+        from src.enums import ReportType
+        from tests.test_pipeline_market_phase_context import _make_pipeline
+
+        pipeline = _make_pipeline()
+        pipeline.config.enable_realtime_quote = True
+        pipeline.fetcher_manager.get_realtime_quote.return_value = UnifiedRealtimeQuote(
+            code="600519", name="Example", price=130.0, source=RealtimeSource.FALLBACK, pb_ratio=4.5,
+        )
+        cached = {
+            "market": "cn", "status": "ok",
+            "valuation": {"status": "ok", "data": {"pe_ratio": 24.75, "pb_ratio": 3.6}},
+            "earnings": {"data": {"dividend": {"ttm_cash_dividend_per_share": 2, "ttm_dividend_yield_pct": 2}}},
+        }
+        pipeline.fetcher_manager.get_fundamental_context.return_value = cached
+        result = pipeline.analyze_stock(
+            "600519", ReportType.SIMPLE, "q-reprice", current_time=datetime(2026, 3, 27, 10, 0),
+        )
+        enhanced = pipeline.analyzer.analyze.call_args.args[0]
+        pipeline.db.save_fundamental_snapshot.assert_called_once()
+        saved = pipeline.db.save_fundamental_snapshot.call_args.kwargs["payload"]
+        for context in (saved, enhanced["fundamental_context"], result.fundamental_context):
+            self.assertIsNone(context["valuation"]["data"]["pe_ratio"])
+            self.assertEqual(context["valuation"]["data"]["pb_ratio"], 4.5)
+            self.assertEqual(context["earnings"]["data"]["dividend"]["ttm_dividend_yield_pct"], 1.5385)
+        self.assertEqual(cached["valuation"]["data"]["pe_ratio"], 24.75)
+
     def test_standalone_agent_realtime_quote_isolates_prior_session_and_unverified_us_quotes(self) -> None:
         """Regression for OR-COR-e793a632 across standalone get_realtime_quote, runner summary, semantics, and Agent prompt."""
         import json
@@ -3931,6 +3962,11 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
                 report_type=ReportType.SIMPLE,
                 query_id="q-agent-stale-prefetch",
                 realtime_quote=prior_day_quote,
+                fundamental_context={
+                    "market": "us",
+                    "valuation": {"status": "ok", "data": {"pe_ratio": 24.75, "pb_ratio": 3.6}},
+                    "earnings": {"data": {"dividend": {"ttm_cash_dividend_per_share": 2, "ttm_dividend_yield_pct": 2}}},
+                },
                 chip_data=None,
                 market_phase_context=phase_intraday,
                 trend_result=TrendAnalysisResult(
@@ -3945,6 +3981,12 @@ class TestUSIntradayVolumeRatioIssue2845(unittest.TestCase):
             )
         self.assertEqual(len(captured_contexts), 1)
         prefetched_rt = captured_contexts[0]["realtime_quote"]
+        fundamentals = captured_contexts[0]["fundamental_context"]
+        agent_pipe.db.save_fundamental_snapshot.assert_called_once()
+        self.assertEqual(agent_pipe.db.save_fundamental_snapshot.call_args.kwargs["payload"], fundamentals)
+        self.assertIsNone(fundamentals["valuation"]["data"]["pe_ratio"])
+        self.assertIsNone(fundamentals["earnings"]["data"]["dividend"]["ttm_dividend_yield_pct"])
+        self.assertEqual(fundamentals["earnings"]["data"]["dividend"]["ttm_cash_dividend_per_share"], 2)
         self.assertTrue(prefetched_rt["is_stale_for_session"])
         self.assertNotIn("price", prefetched_rt)
         self.assertNotIn("volume_ratio", prefetched_rt)

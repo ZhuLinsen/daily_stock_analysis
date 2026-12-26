@@ -55,6 +55,53 @@ def _block_data(context: Any, block_name: str) -> Dict[str, Any]:
     return dict(block)
 
 
+def align_fundamental_valuation(
+    context: Dict[str, Any], quote: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Bind quote-derived fields to this request without changing cached fundamentals.
+
+    The fundamental cache is shared across quotes. A missing field in the current
+    snapshot must also replace its cached value, or we could combine two sessions.
+    """
+    if quote.get("is_stale_for_session") or quote.get("is_unverified_for_session"):
+        quote = {}
+    result = dict(context)
+    block = context.get("valuation")
+    data = block.get("data") if isinstance(block, dict) else None
+    keys = ("pe_ratio", "pb_ratio", "total_mv", "circ_mv")
+    if isinstance(data, dict) and any(key in data for key in keys):
+        fields = {key: quote.get(key) for key in keys}
+        status = "ok" if any(value is not None for value in fields.values()) else "partial"
+        result["valuation"] = {
+            **block, "data": {**data, **fields}, "status": status,
+            "coverage": {"status": status},
+        }
+        result["coverage"] = {**(context.get("coverage") or {}), "valuation": status}
+        if status == "partial" and context.get("status") in ("ok", "not_supported"):
+            result["status"] = "partial"
+        # Offshore contexts also expose a summary of unavailable blocks.
+        if isinstance(context.get("missing_fields"), list):
+            missing = [key for key in context["missing_fields"] if key != "valuation"]
+            result["missing_fields"] = missing if status == "ok" else ["valuation", *missing]
+            if status == "ok" and not {"partial", "failed"}.intersection(result["coverage"].values()):
+                result["status"] = "ok"
+            result["data_quality"] = result.get("status")
+
+    # Cash per share is historical. Only its yield depends on today's quote.
+    earnings = context.get("earnings")
+    data = earnings.get("data") if isinstance(earnings, dict) else None
+    dividend = data.get("dividend") if isinstance(data, dict) else None
+    if isinstance(dividend, dict):
+        cash = _finite(dividend.get("ttm_cash_dividend_per_share"))
+        price = _positive(quote.get("price"))
+        yield_pct = _round(cash / price * 100, 4) if cash is not None and price else None
+        result["earnings"] = {
+            **earnings,
+            "data": {**data, "dividend": {**dividend, "ttm_dividend_yield_pct": yield_pct}},
+        }
+    return result
+
+
 def compute_valuation_metrics(
     fundamental_context: Any,
     *,

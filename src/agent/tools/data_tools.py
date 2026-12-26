@@ -18,7 +18,7 @@ from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.agent.tools.execution import check_tool_execution, get_tool_stock_identity, get_tool_analysis_target
-from src.core.valuation_metrics import compute_valuation_metrics
+from src.core.valuation_metrics import align_fundamental_valuation, compute_valuation_metrics
 from src.agent.tools.registry import ToolParameter, ToolDefinition, ToolPolicy
 
 logger = logging.getLogger(__name__)
@@ -719,22 +719,13 @@ def _handle_get_stock_info(stock_code: str) -> dict:
     """Get stock fundamental information through unified fundamental context."""
     manager = _get_fetcher_manager()
     target = get_tool_analysis_target(stock_code)
-    try:
-        fundamental_context = manager.get_fundamental_context(stock_code, **({"analysis_target": target} if target is not None else {}))
-    except Exception as e:
-        logger.warning(f"get_stock_info via fundamental pipeline failed for {stock_code}: {e}")
-        fundamental_context = manager.build_failed_fundamental_context(stock_code, str(e))
-
-    compact_context = _compact_fundamental_context(fundamental_context)
-    valuation = compact_context.get("valuation", {}).get("data", {})
-    sector_rankings = compact_context.get("boards", {}).get("data", {})
-    belong_boards = manager.get_belong_boards(stock_code)
-
+    target_kwargs = {"analysis_target": target} if target is not None else {}
     quote = None
     quote_getter = getattr(manager, "get_realtime_quote", None)
-    if callable(quote_getter):
+    has_quote_provider = callable(quote_getter)
+    if has_quote_provider:
         try:
-            quote = quote_getter(stock_code, **({"analysis_target": target} if target is not None else {}))
+            quote = quote_getter(stock_code, **target_kwargs)
         except Exception as exc:
             logger.warning("get_stock_info realtime quote failed for %s: %s", stock_code, exc)
     quote_payload: Dict[str, Any] = {}
@@ -743,10 +734,27 @@ def _handle_get_stock_info(stock_code: str) -> dict:
             quote_payload = _evaluate_realtime_quote(stock_code, quote, target)
         except Exception as exc:
             logger.warning("get_stock_info quote session check failed for %s: %s", stock_code, exc)
-    quote_ineligible = bool(
-        quote_payload.get("is_stale_for_session")
+    quote_ineligible = has_quote_provider and bool(
+        not quote_payload
+        or quote_payload.get("is_stale_for_session")
         or quote_payload.get("is_unverified_for_session")
     )
+    fundamental_kwargs = dict(target_kwargs)
+    if has_quote_provider:
+        # Explicit None prevents a second, unvalidated fetch on a cache miss.
+        fundamental_kwargs["realtime_quote"] = None if quote_ineligible else quote
+    try:
+        fundamental_context = manager.get_fundamental_context(stock_code, **fundamental_kwargs)
+    except Exception as e:
+        logger.warning(f"get_stock_info via fundamental pipeline failed for {stock_code}: {e}")
+        fundamental_context = manager.build_failed_fundamental_context(stock_code, str(e))
+
+    if has_quote_provider and isinstance(fundamental_context, dict):
+        fundamental_context = align_fundamental_valuation(fundamental_context, quote_payload)
+    compact_context = _compact_fundamental_context(fundamental_context)
+    valuation = compact_context.get("valuation", {}).get("data", {})
+    sector_rankings = compact_context.get("boards", {}).get("data", {})
+    belong_boards = manager.get_belong_boards(stock_code)
     valuation_metrics = compute_valuation_metrics(
         compact_context,
         price=quote_payload.get("price"),
@@ -755,9 +763,10 @@ def _handle_get_stock_info(stock_code: str) -> dict:
         quote_ineligible=quote_ineligible,
     )
 
-    stock_name = stock_code.upper()
+    stock_name = quote_payload.get("name") or stock_code.upper()
+    name_kwargs = {**target_kwargs, "allow_realtime": False} if has_quote_provider else target_kwargs
     try:
-        stock_name = manager.get_stock_name(stock_code, **({"analysis_target": target} if target is not None else {})) or stock_name
+        stock_name = manager.get_stock_name(stock_code, **name_kwargs) or stock_name
     except Exception:
         pass
 
