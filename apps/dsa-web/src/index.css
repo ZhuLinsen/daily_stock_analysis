@@ -134,6 +134,8 @@
 
   /* Shell Sidebar Custom */
   --shell-sidebar-border: hsl(193 100% 43% / 0.35);
+  /* Sticky utility bar clearance (+0.5rem focus-ring buffer across breakpoints) */
+  --shell-utility-bar-offset: 4.75rem;
 
   /* Home page related (using HSL format) */
   --home-loading-ring-track: hsl(var(--primary) / 0.2);
@@ -299,6 +301,18 @@
   --login-input-toggle-active-text: hsl(205 88% 28%);
   --login-grid-line: hsl(214 20% 55% / 0.08);
   --login-grid-mask: radial-gradient(ellipse 80% 50% at 50% 50%, #000 70%, transparent 100%);
+}
+
+@media (min-width: 40rem) {
+  :root {
+    --shell-utility-bar-offset: 5rem;
+  }
+}
+
+@media (min-width: 64rem) {
+  :root {
+    --shell-utility-bar-offset: 4rem;
+  }
 }
 
 .dark {
@@ -572,6 +586,10 @@
 
 /* ============ Base Styles ============ */
 @layer base {
+  html {
+    scroll-padding-top: var(--shell-utility-bar-offset);
+  }
+
   body {
     margin: 0;
     min-width: 320px;
