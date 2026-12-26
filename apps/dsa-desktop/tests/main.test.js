@@ -49,8 +49,10 @@ function loadMainModule(t, options = {}) {
   const originalLoad = Module._load;
   const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
   const ipcMainHandlers = new Map();
+  let applicationMenu;
   const fakeApp = {
     isPackaged: false,
+    getLocale: () => 'en-US',
     getVersion: () => '3.12.0',
     getPath: () => '/tmp/dsa-user-data',
     whenReady: () => ({ then: () => undefined }),
@@ -104,6 +106,10 @@ function loadMainModule(t, options = {}) {
       return {
         app: fakeApp,
         BrowserWindow: fakeBrowserWindow,
+        Menu: {
+          buildFromTemplate: (template) => template,
+          setApplicationMenu: (menu) => { applicationMenu = menu; },
+        },
         clipboard: fakeClipboard,
         dialog: fakeDialog,
         ipcMain: fakeIpcMain,
@@ -145,8 +151,136 @@ function loadMainModule(t, options = {}) {
 
   const mainModule = require('../main.js');
   mainModule.__getIpcMainHandler = (channel) => ipcMainHandlers.get(channel);
+  mainModule.__getApplicationMenu = () => applicationMenu;
   return mainModule;
 }
+
+test('packaged Windows menu keeps native shortcuts and opens DSA help in Chinese', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-menu-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const urls = [];
+  const errors = [];
+  const dialogs = [];
+  let logsFolder;
+  const main = loadMainModule(t, {
+    platform: 'win32',
+    app: { isPackaged: true, getLocale: () => 'zh-CN', getPath: () => path.join(dir, 'DSA.exe') },
+    shell: {
+      openExternal: async (url) => urls.push(url),
+      openPath: async (folder) => {
+        logsFolder = folder;
+        return 'Access denied';
+      },
+    },
+    dialog: {
+      showMessageBox: async (options) => dialogs.push(options),
+      showErrorBox: (title, message) => errors.push({ title, message }),
+    },
+  });
+  main.installApplicationMenu();
+  const menu = main.__getApplicationMenu();
+  assert.deepEqual(menu.map(item => item.label), ['编辑(&E)', '视图(&V)', '帮助(&H)']);
+  const roles = menu.flatMap(item => item.submenu.map(entry => entry.role));
+  for (const role of ['copy', 'paste', 'reload', 'resetZoom', 'zoomIn', 'zoomOut', 'togglefullscreen', 'close']) {
+    assert.ok(roles.includes(role), role);
+  }
+  assert.ok(!roles.includes('toggleDevTools'));
+  for (const item of menu[2].submenu) await item.click?.();
+  assert.equal(dialogs[0].title, '关于 DSA');
+  assert.equal(dialogs[0].detail, 'v3.12.0');
+  assert.match(dialogs[1].message, /成功启动/);
+  assert.deepEqual(urls, [
+    'https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/full-guide.md',
+    'https://github.com/ZhuLinsen/daily_stock_analysis/issues/new/choose',
+  ]);
+  assert.equal(errors.length, 1);
+  assert.equal(logsFolder, path.join(dir, 'logs'));
+  assert.equal(errors[0].title, '打开日志目录');
+  assert.ok(errors[0].message.includes(path.join(dir, 'logs')));
+});
+
+test('macOS keeps system menus and links to the English guide for non-Chinese locales', async (t) => {
+  let opened;
+  const main = loadMainModule(t, {
+    platform: 'darwin',
+    shell: { openExternal: async (url) => { opened = url; } },
+  });
+  main.installApplicationMenu();
+  const menu = main.__getApplicationMenu();
+  assert.deepEqual(menu.slice(0, 3).map(item => item.role), ['appMenu', 'fileMenu', 'editMenu']);
+  assert.equal(menu.at(-2).role, 'windowMenu');
+  const guide = menu.at(-1).submenu.find(item => item.label === 'User Guide');
+  await guide.click();
+  assert.ok(opened.endsWith('/docs/full-guide_EN.md'));
+});
+
+function readyUpdateMenu(main) {
+  main.__setMainWindowForTest({ isDestroyed: () => false, webContents: { send() {} } });
+  main.__setDesktopStartupStateForTest({ stage: main.STARTUP_STAGE.READY });
+  main.installApplicationMenu();
+  return main.__getApplicationMenu().at(-1).submenu.find(item => item.label === 'Check for Updates…');
+}
+
+test('manual menu check reports current version and errors, and can reopen a deferred release', async (t) => {
+  const dialogs = [];
+  const urls = [];
+  const main = loadMainModule(t, {
+    platform: 'darwin',
+    dialog: { showMessageBox: async (_win, options) => {
+      dialogs.push(options);
+      return { response: dialogs.length === 4 ? 1 : 0 };
+    } },
+    shell: { openExternal: async url => urls.push(url) },
+  });
+  const check = readyUpdateMenu(main);
+  main.__setDesktopUpdateCheckerForTest(() => ({ status: main.UPDATE_STATUS.UP_TO_DATE }));
+  await check.click();
+  assert.match(dialogs[0].message, /up to date/);
+  main.__setDesktopUpdateCheckerForTest(() => { throw new Error('offline'); });
+  await check.click();
+  assert.equal(dialogs[1].type, 'warning');
+  main.__setDesktopUpdateCheckerForTest(() => ({
+    status: main.UPDATE_STATUS.UPDATE_AVAILABLE, latestVersion: '3.14.0', releaseUrl: 'https://example.com',
+  }));
+  await check.click();
+  assert.deepEqual(urls, []);
+  await check.click();
+  assert.deepEqual(urls, [main.RELEASES_PAGE_URL]);
+});
+
+test('NSIS menu preserves downloads and offers confirmation again after Later without rechecking', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-menu-nsis-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'Uninstall Daily Stock Analysis.exe'), '');
+  const updater = new EventEmitter();
+  let checks = 0;
+  updater.checkForUpdates = async () => {
+    checks++;
+    updater.emit('update-available', { version: '3.14.0' });
+  };
+  const prompts = [];
+  const main = loadMainModule(t, {
+    platform: 'win32',
+    app: { isPackaged: true, getPath: () => path.join(dir, 'DSA.exe') },
+    electronUpdater: updater,
+    dialog: { showMessageBox: async (_win, options) => {
+      prompts.push(options);
+      return { response: 0 };
+    } },
+  });
+  const check = readyUpdateMenu(main);
+  await check.click();
+  updater.emit('download-progress', { percent: 32 });
+  await check.click();
+  assert.match(prompts.at(-1).message, /Downloading/);
+  assert.equal(prompts.at(-1).detail, 'DSA v3.12.0 → v3.14.0 (32%)');
+  updater.emit('update-downloaded', { version: '3.14.0' });
+  await main.__getIpcMainHandler('desktop:check-for-updates')();
+  await check.click();
+  assert.equal(checks, 1);
+  assert.equal(prompts.filter(item => item.title === 'Update Downloaded').length, 2);
+  assert.equal((await main.__getIpcMainHandler('desktop:get-update-state')()).status, 'update-downloaded');
+});
 
 test('parseSemver accepts stable and prerelease tags', (t) => {
   const mainModule = loadMainModule(t);
@@ -2147,7 +2281,9 @@ test('createWindow startup path does not throw ReferenceError after restore resu
   const backupRoot = path.join(userDataDir, '.dsa-desktop-update-backup');
   const manifestPath = path.join(backupRoot, 'runtime-state.json');
 
-  function fakeBrowserWindow() {
+  let windowOptions;
+  function fakeBrowserWindow(options) {
+    windowOptions = options;
     return {
       isDestroyed: () => false,
       setBackgroundColor: () => undefined,
@@ -2269,6 +2405,8 @@ test('createWindow startup path does not throw ReferenceError after restore resu
   });
 
   assert.equal(loadedFiles.length >= 1, true);
+  assert.equal(windowOptions.autoHideMenuBar, true);
+  assert.deepEqual(mainModule.__getApplicationMenu().map(item => item.label), ['&Edit', '&View', '&Help']);
   assert.equal(loadedUrls.length >= 1, true);
   assert.match(
     loadedUrls[0],
