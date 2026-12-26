@@ -6,6 +6,7 @@ import { cn } from '../../utils/cn';
 interface TooltipProps {
   content: React.ReactNode;
   children: React.ReactNode;
+  disabled?: boolean;
   side?: 'top' | 'bottom';
   focusable?: boolean;
   className?: string;
@@ -20,6 +21,7 @@ type TooltipStyle = {
 export const Tooltip: React.FC<TooltipProps> = ({
   content,
   children,
+  disabled = false,
   side = 'top',
   focusable = false,
   className = '',
@@ -31,6 +33,7 @@ export const Tooltip: React.FC<TooltipProps> = ({
   const [open, setOpen] = useState(false);
   const [resolvedSide, setResolvedSide] = useState<'top' | 'bottom'>(side);
   const [style, setStyle] = useState<TooltipStyle>({ top: 0, left: 0 });
+  const isVisible = open && !disabled;
 
   const updatePosition = useCallback(() => {
     const trigger = triggerRef.current;
@@ -69,7 +72,7 @@ export const Tooltip: React.FC<TooltipProps> = ({
   }, [side]);
 
   useLayoutEffect(() => {
-    if (!open) {
+    if (!isVisible) {
       return;
     }
 
@@ -80,10 +83,10 @@ export const Tooltip: React.FC<TooltipProps> = ({
     return () => {
       window.cancelAnimationFrame(frameId);
     };
-  }, [open, content, updatePosition]);
+  }, [isVisible, content, updatePosition]);
 
   useEffect(() => {
-    if (!open) {
+    if (!isVisible) {
       return;
     }
 
@@ -95,7 +98,7 @@ export const Tooltip: React.FC<TooltipProps> = ({
       window.removeEventListener('resize', handleViewportChange);
       window.removeEventListener('scroll', handleViewportChange, true);
     };
-  }, [open, updatePosition]);
+  }, [isVisible, updatePosition]);
 
   if (!content) {
     return <>{children}</>;
@@ -116,12 +119,12 @@ export const Tooltip: React.FC<TooltipProps> = ({
           }
         }}
         tabIndex={focusable ? 0 : undefined}
-        aria-describedby={open ? tooltipId : undefined}
+        aria-describedby={isVisible ? tooltipId : undefined}
       >
         {children}
       </span>
 
-      {typeof document !== 'undefined' && open
+      {typeof document !== 'undefined' && isVisible
         ? createPortal(
             <span
               ref={tooltipRef}

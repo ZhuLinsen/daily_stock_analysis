@@ -422,4 +422,54 @@ describe('NotificationTestPanel', () => {
     expect(timeoutInput).toBeEnabled();
     expect(bodyTextarea).toBeEnabled();
   });
+
+  it('supports wecom_aibot channel with bilingual labels and preserves masked draft submission', async () => {
+    localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+
+    const SwitchHarness = ({ children }: { children: ReactNode }) => {
+      const { setLanguage } = useUiLanguage();
+      return (
+        <div>
+          <button type="button" onClick={() => setLanguage('en')}>
+            switch-en
+          </button>
+          {children}
+        </div>
+      );
+    };
+
+    const draftItems = [
+      { key: 'WECOM_AIBOT_BOT_ID', value: 'aibot-123' },
+      { key: 'WECOM_AIBOT_SECRET', value: '******' },
+      { key: 'WECOM_AIBOT_PUSH_CHAT_ID', value: 'chat-456' },
+    ];
+
+    render(
+      <UiLanguageProvider>
+        <SwitchHarness>
+          <NotificationTestPanel items={draftItems} maskToken="******" />
+        </SwitchHarness>
+      </UiLanguageProvider>,
+    );
+
+    expect(screen.getByRole('option', { name: '企微智能机器人' })).toHaveValue('wecom_aibot');
+    expect(screen.queryByText('长连接与目标会话要求')).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('渠道'), { target: { value: 'wecom_aibot' } });
+    expect(screen.getByText('长连接与目标会话要求')).toBeInTheDocument();
+    expect(screen.getByText(/WECOM_AIBOT_PUSH_CHAT_ID/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /发送测试/ }));
+
+    await waitFor(() => expect(testNotificationChannel).toHaveBeenCalledWith(expect.objectContaining({
+      channel: 'wecom_aibot',
+      items: draftItems,
+      maskToken: '******',
+    })));
+
+    fireEvent.click(screen.getByRole('button', { name: 'switch-en' }));
+    expect(await screen.findByRole('option', { name: 'WeCom AI Bot' })).toHaveValue('wecom_aibot');
+    expect(screen.getByText('Active long connection & target chat required')).toBeInTheDocument();
+    expect(screen.getByText(/sends to the current draft WECOM_AIBOT_PUSH_CHAT_ID/)).toBeInTheDocument();
+  });
 });

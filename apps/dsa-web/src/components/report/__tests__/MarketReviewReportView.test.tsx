@@ -6,6 +6,7 @@ import { MarketReviewReportView } from '../MarketReviewReportView';
 vi.mock('../../../api/history', () => ({
   historyApi: {
     getMarkdown: vi.fn(),
+    getShareImage: vi.fn(),
   },
 }));
 
@@ -569,5 +570,43 @@ describe('MarketReviewReportView enhanced structured fields (issue #1584)', () =
     expect(withIntro.getByText('Review Overview')).toBeInTheDocument();
     expect(withIntro.getByText('Sector Rotation')).toBeInTheDocument();
     expect(withIntro.queryByText('复盘概览')).not.toBeInTheDocument();
+  });
+
+  it('stacks and wraps header actions on narrow screens even in native-share ready state', async () => {
+    const { historyApi } = await import('../../../api/history');
+    vi.mocked(historyApi.getShareImage).mockResolvedValueOnce(new Blob(['png'], { type: 'image/png' }));
+    const originalShare = navigator.share;
+    const originalCanShare = navigator.canShare;
+    Object.defineProperty(navigator, 'share', { configurable: true, value: vi.fn().mockResolvedValue(undefined) });
+    Object.defineProperty(navigator, 'canShare', { configurable: true, value: () => true });
+
+    try {
+      render(
+        <MarketReviewReportView
+          content={'# A股市场复盘\n\n两市成交放量。'}
+          recordId={42}
+          reportLanguage="zh"
+        />,
+      );
+
+      const heading = screen.getByRole('heading', { level: 2 });
+      expect(heading).toBeInTheDocument();
+      const shareButton = screen.getByRole('button', { name: '分享' });
+      fireEvent.click(shareButton);
+
+      const readyButton = await screen.findByRole('button', { name: '再次点击分享' });
+      const titleContainer = heading.parentElement;
+      const headerRow = titleContainer?.parentElement;
+      const actionRow = readyButton.closest('div.flex');
+
+      expect(headerRow?.className).toContain('flex-col');
+      expect(headerRow?.className).toContain('sm:flex-row');
+      expect(headerRow?.className).toContain('sm:flex-wrap');
+      expect(titleContainer?.className).toContain('min-w-0');
+      expect(actionRow?.className).toContain('flex-wrap');
+    } finally {
+      Object.defineProperty(navigator, 'share', { configurable: true, value: originalShare });
+      Object.defineProperty(navigator, 'canShare', { configurable: true, value: originalCanShare });
+    }
   });
 });

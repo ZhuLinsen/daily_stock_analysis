@@ -133,9 +133,10 @@ Read-only diagnostic command: sends no messages, writes no files to `.env`, and 
 
 ## Web One-Click Channel Testing
 
-Under **Settings -> Notification Channels**, testing uses current page draft values to send a live test notification without saving `.env` or mutating runtime config:
+Under **Settings -> Notification Channels**, testing merges current page draft values to send a live test notification without saving `.env` or mutating runtime config (for WeCom AI Bot, delivery reuses the active in-process connection rather than opening a temporary client):
 
-- Covers all 14 static channels (excludes `UNKNOWN` and session-bound channels).
+- Covers 15 channels (all 14 static channels plus WeCom AI Bot `wecom_aibot`; excludes `UNKNOWN` and session-bound channels).
+- **WeCom AI Bot (`wecom_aibot`) connection & draft recipient**: Requires `WECOM_AIBOT_BOT_ID`, `WECOM_AIBOT_SECRET`, and `WECOM_AIBOT_PUSH_CHAT_ID` (missing any returns `config_missing`). Unsaved draft edits to `WECOM_AIBOT_PUSH_CHAT_ID` take effect immediately as the test recipient, whereas the WebSocket connection itself reuses only the running in-process client (`WECOM_AIBOT_ENABLED=true` must already be running with matching Bot ID and Secret, otherwise testing returns `client_not_running` or `credential_mismatch` without opening a competing connection).
 - Reports single attempt latency/status/error codes, or per-URL `attempts` summary counts for Custom Webhooks.
 - Redacts tokens, secrets, passwords, Bearer values, webhook query strings, and probable path tokens.
 - Returns `success=false` cleanly on missing configuration or delivery failure without disturbing scheduled workflows.

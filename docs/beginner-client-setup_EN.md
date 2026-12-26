@@ -35,7 +35,7 @@ If you are unsure which Mac chip you have, click the Apple menu in the top-left 
 
 - **Windows Installer**: Double-click `.exe`, follow the wizard, and keep the default installation folder.
 - **Windows Portable**: Extract the `.zip` archive and double-click `Daily Stock Analysis.exe`.
-- **macOS**: Double-click `.dmg` and drag the app into `Applications`. Current DMGs are not signed or notarized with an Apple Developer ID, so macOS Gatekeeper may block launch initially. Only allow opening via **Privacy & Security** for official GitHub Releases downloads; see `docs/desktop-package.md` for full details and troubleshooting.
+- **macOS**: Double-click `.dmg` and drag the app into `Applications`. Current DMGs are not signed or notarized with an Apple Developer ID, so macOS Gatekeeper may block launch initially. Only allow opening via **Privacy & Security** for official GitHub Releases downloads; see [desktop-package.md](./desktop-package.md) for full details and troubleshooting.
 
 macOS users should export a configuration backup inside Settings before upgrading versions.
 
