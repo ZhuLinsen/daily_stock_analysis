@@ -1118,6 +1118,7 @@ class StockAnalysisPipeline:
                 market=market or "cn",
             )
             news_result_count: Optional[int] = None
+            news_search_status: Optional[str] = None
             self._emit_progress(46, f"{stock_name}：正在检索新闻与舆情")
             if self.search_service is not None and self.search_service.is_available:
                 logger.info(f"{log_stock_name}({code}) starting multi-dimensional intelligence search...")
@@ -1148,6 +1149,12 @@ class StockAnalysisPipeline:
                         len(r.results) for r in intel_results.values() if r.success
                     )
                     news_result_count = total_results
+                    if total_results == 0:
+                        failures = [r for r in intel_results.values() if not r.success]
+                        if any(getattr(r, "timed_out", False) is True for r in failures):
+                            news_search_status = "timeout"
+                        else:
+                            news_search_status = "fetch_failed" if failures else "empty"
                     logger.info(f"{log_stock_name}({code}) intelligence search completed: {total_results} total results")
                     logger.debug(f"{log_stock_name}({code}) intelligence search results:\n{news_context}")
 
@@ -1334,6 +1341,7 @@ class StockAnalysisPipeline:
                     # 交给展示层区分「未配置渠道」「检索零命中」和「正常命中」。
                     # 该值此前只进了诊断快照，报告层拿不到。
                     result.news_result_count = news_result_count
+                    result.news_search_status = news_search_status
                     # 三路来源逐个登记，不看拼好的 news_context 整段：
                     # format_intel_report() 零命中时仍输出占位文本，整段永远非空，
                     # 拿它判定会把「搜了但一条没拿到」误判成有证据。
@@ -2883,18 +2891,20 @@ class StockAnalysisPipeline:
                         and self.search_service.is_available
                     ),
                 )
-                # 与普通路径同样按来源逐个登记：Agent 运行期自己搜到的条数、注入的
-                # 社交情绪、注入的本地资讯池。这条路径不经过 format_intel_report()，
-                # 但仍不传拼好的整段，避免以后有人往里加会造占位文本的来源。
+                # 失败阶段的检索仍有命中数，但没有传递给决策 Agent 的观点，不能算作分析输入。
                 result.news_evidence_present = news_evidence_present(
-                    result.news_result_count,
+                    news_evidence.delivered if result.news_result_count is not None else None,
                     social_evidence_context,
                     persisted_intelligence_context,
                 )
-                if result.news_result_count == 0 and not result.news_evidence_present:
-                    news_search_limitation = news_evidence.empty_search_limitation(
+                if result.news_result_count == 0:
+                    # 局部检索失败与已有本地/社交证据可同时成立。仅在没有证据时提示报告限制。
+                    limitation = news_evidence.empty_search_limitation(
                         getattr(agent_result, "tool_calls_log", None) or []
                     )
+                    result.news_search_status = limitation.removeprefix("news: ") if limitation else "skipped"
+                    if not result.news_evidence_present:
+                        news_search_limitation = limitation
             record_llm_run(
                 success=bool(result and getattr(result, "success", True)),
                 model=getattr(result, "model_used", None) if result else getattr(agent_result, "model", None),
@@ -3203,6 +3213,7 @@ class StockAnalysisPipeline:
                             "stock_name": resolved_stock_name,
                         },
                         news_content=initial_context.get("news_context"),
+                        news_result_count=result.news_result_count,
                         realtime_quote=realtime_quote,
                         chip_data=chip_data,
                         analysis_context_pack_overview=analysis_context_pack_overview,

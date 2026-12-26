@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from src.services.empty_news import persisted_news_result_state
+
 logger = logging.getLogger(__name__)
 
 _CURRENT_CONTEXT: ContextVar[Optional["RunDiagnosticContext"]] = ContextVar(
@@ -1305,16 +1307,42 @@ def _chip_component(runs: List[Dict[str, Any]], skipped: Dict[str, Any]) -> Opti
     return _component("chip", "筹码分布", status, "；".join(messages))
 
 
-def _news_component(context_snapshot: Dict[str, Any], raw_result: Dict[str, Any]) -> RunDiagnosticComponent:
+def _zero_news_outcome(raw_result: Dict[str, Any], *, agent_run: bool) -> Optional[str]:
+    outcome = raw_result.get("news_search_status")
+    if outcome is not None or not agent_run or raw_result.get("news_evidence_present") is True:
+        return outcome
+    # Older Agent reports persisted observed failures as phase guardrail codes.
+    # Ignore free text and ambiguous records instead of guessing from the count.
+    phase = _as_dict(_as_dict(raw_result.get("dashboard")).get("phase_decision"))
+    limits = _as_list(phase.get("data_limitations"))
+    matches = [code for code in ("timeout", "fetch_failed", "empty") if f"news: {code}" in limits]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _news_component(
+    context_snapshot: Dict[str, Any], raw_result: Dict[str, Any], llm_runs: List[Dict[str, Any]],
+) -> RunDiagnosticComponent:
     label = "新闻搜索"
     input_block = _analysis_input_block(context_snapshot, "news")
     input_message = _analysis_input_status_message(input_block)
     has_retrieval_news = "news_retrieval_content" in context_snapshot
     has_snapshot_news = has_retrieval_news or "news_content" in context_snapshot
-    news_result_count = context_snapshot.get("news_result_count")
-    if isinstance(news_result_count, int):
+    news_result_count, known = persisted_news_result_state(raw_result, context_snapshot)
+    evidence = raw_result.get("news_evidence_present")
+    suffix = "；本次分析已有其他新闻证据" if evidence is True else ""
+    if known and news_result_count is None:
+        return _component("news", label, "not_configured", "未配置新闻搜索渠道" + suffix)
+    if isinstance(news_result_count, int) and not isinstance(news_result_count, bool) and news_result_count >= 0:
+        agent_run = any(run.get("call_type") == "agent_analysis" for run in llm_runs) or str(
+            raw_result.get("data_sources") or ""
+        ).startswith("agent:")
         if news_result_count > 0:
-            if input_message:
+            # Only Agent tools can supply articles after the initial input overview.
+            # In standard runs the flag also counts hits before input assembly.
+            received = (agent_run and evidence is not False) or (not llm_runs and evidence is True)
+            if evidence is False:
+                input_message = "未进入本次分析输入"
+            if input_message and not received:
                 return _component(
                     "news",
                     label,
@@ -1330,14 +1358,30 @@ def _news_component(context_snapshot: Dict[str, Any], raw_result: Dict[str, Any]
                         "evidence_scope": "retrieval_vs_analysis_input",
                     },
                 )
-            return _component(
-                "news",
-                label,
-                "ok",
-                f"新闻检索返回 {news_result_count} 条结果",
-                {"record_count": news_result_count},
-            )
-        return _component("news", label, "degraded", "新闻搜索无结果", {"record_count": 0})
+            message = f"新闻检索返回 {news_result_count} 条结果"
+            if evidence is True:
+                message += "，本次分析已收到新闻证据"
+            return _component("news", label, "ok", message, {"record_count": news_result_count})
+        # A zero count alone does not prove the Agent called a search tool.
+        outcome = _zero_news_outcome(raw_result, agent_run=agent_run)
+        details = {"record_count": 0}
+        if outcome == "skipped":
+            if evidence is False or (evidence is not True and input_message):
+                return _component("news", label, "degraded", "本次未执行新闻检索，新闻未进入本次分析输入", details)
+            return _component("news", label, "skipped", "本次未执行新闻检索" + suffix, details)
+        if outcome == "timeout":
+            message = "新闻检索超时"
+        elif outcome == "fetch_failed":
+            message = "新闻检索失败，未获取到可用的实时新闻"
+        elif outcome == "empty":
+            message = "新闻搜索无结果"
+        else:
+            message = "实时新闻计数为 0，未记录检索状态"
+            if evidence is True:
+                return _component("news", label, "ok", message + suffix, details)
+        return _component("news", label, "degraded", message + suffix, details)
+    if evidence is True:
+        return _component("news", label, "unknown", "未记录新闻检索条数，本次分析已收到新闻证据")
     if input_message:
         return _component(
             "news",
@@ -1529,7 +1573,7 @@ def build_run_diagnostic_summary(
             daily_data_component,
             snapshot,
         ),
-        "news": _news_component(snapshot, raw),
+        "news": _news_component(snapshot, raw, llm_runs),
         "llm": _llm_component(diagnostics, raw),
         "notification": _notification_component(diagnostics),
         "history": _history_component(diagnostics, report_saved),

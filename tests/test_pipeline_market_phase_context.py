@@ -16,7 +16,12 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from src.analyzer import AnalysisResult
 from src.core.pipeline import StockAnalysisPipeline
 from src.enums import ReportType
-from src.services.run_diagnostics import activate_run_diagnostic_context, current_diagnostic_snapshot, reset_run_diagnostic_context
+from src.services.run_diagnostics import (
+    activate_run_diagnostic_context,
+    build_run_diagnostic_summary,
+    current_diagnostic_snapshot,
+    reset_run_diagnostic_context,
+)
 
 
 def _analysis_result() -> AnalysisResult:
@@ -815,6 +820,117 @@ class PipelineMarketPhaseContextTestCase(unittest.TestCase):
         self.assertIsInstance(result.dashboard["phase_decision"]["watch_conditions"], list)
         self.assertIn("daily_bars: missing", result.dashboard["phase_decision"]["data_limitations"])
 
+    def test_provider_timeout_survives_standard_and_agent_search(self):
+        from requests.exceptions import ConnectionError, Timeout
+        from src.agent.executor import AgentResult
+        from src.agent.llm_adapter import ToolCall
+        from src.agent.runner import _execute_tools
+        from src.agent.tools import search_tools
+        from src.agent.tools.registry import ToolRegistry
+        from src.search_service import SearchService
+
+        registry = ToolRegistry()
+        registry.register(search_tools.search_stock_news_tool)
+        registry.register(search_tools.search_comprehensive_intel_tool)
+
+        def run(*args, **kwargs):
+            trace = []
+            call = ToolCall("fixture", tool, {"stock_code": "600519", "stock_name": "贵州茅台"})
+            _execute_tools([call], registry, 1, None, trace, tool_call_timeout_seconds=60)
+            return AgentResult(
+                success=True, content="{}", tool_calls_log=trace, provider="fixture",
+                dashboard={"sentiment_score": 66, "operation_advice": "持有", "decision_type": "hold"},
+            )
+
+        for error, status, message in [(Timeout, "timeout", "检索超时"), (ConnectionError, "fetch_failed", "检索失败")]:
+            for tool in (None, "search_stock_news", "search_comprehensive_intel"):
+                pipeline = _make_pipeline(agent_mode=bool(tool))
+                pipeline._ensure_agent_history = MagicMock()
+                pipeline.search_service = SearchService(brave_keys=["fixture"])
+                with (
+                    self.subTest(tool=tool, error=error),
+                    patch("src.search_service.requests.get", side_effect=error("private provider detail")) as http,
+                    patch("src.search_service.time.sleep"),
+                    patch.object(search_tools, "_get_search_service", return_value=pipeline.search_service),
+                    patch("src.agent.factory.build_agent_executor") as build,
+                ):
+                    build.return_value.run.side_effect = run
+                    result = pipeline.analyze_stock("600519", ReportType.SIMPLE, "q-provider")
+                    self.assertTrue(http.called)
+                    self.assertEqual(result.to_dict()["news_search_status"], status)
+                    for snapshot in (result.diagnostic_context_snapshot, None):
+                        summary = build_run_diagnostic_summary(context_snapshot=snapshot, raw_result=result.to_dict())
+                        self.assertIn(message, summary["components"]["news"]["message"])
+                        self.assertNotIn("private provider detail", summary["copy_text"])
+
+    def test_multi_agent_news_requires_a_delivered_intel_opinion(self):
+        from src.agent.llm_adapter import LLMResponse, ToolCall
+        from src.agent.orchestrator import AgentOrchestrator
+        from src.agent.tools import search_tools
+        from src.agent.tools.registry import ToolRegistry
+        from src.search_service import SearchResponse, SearchResult
+
+        for truncated in (True, False):
+            pipeline = _make_pipeline(agent_mode=True)
+            pipeline._ensure_agent_history = MagicMock()
+            pipeline.search_service.is_available = True
+            articles = [SearchResult(f"fixture-headline-{i}", "snippet", "https://example.org", "test") for i in range(3)]
+            pipeline.search_service.search_stock_news.return_value = SearchResponse("fixture", articles, "test")
+            registry = ToolRegistry()
+            registry.register(search_tools.search_stock_news_tool)
+            adapter = MagicMock()
+            call = ToolCall("fixture", "search_stock_news", {"stock_code": "600519", "stock_name": "贵州茅台"})
+            adapter.call_with_tools.side_effect = [
+                LLMResponse(content='{"signal":"hold","reasoning":"technical view"}', provider="fixture"),
+                LLMResponse(tool_calls=[call], provider="fixture"),
+                LLMResponse(content='{"signal":"hold","reasoning":"fixture-intel-view"}', provider="fixture",
+                            finish_reason="length" if truncated else "stop"),
+                LLMResponse(content='{"sentiment_score":66,"operation_advice":"持有","decision_type":"hold",'
+                                    '"analysis_summary":"fixture summary"}', provider="fixture"),
+            ]
+            executor = AgentOrchestrator(registry, adapter, config=SimpleNamespace(agent_parallel_discovery=False))
+            with (
+                self.subTest(truncated=truncated),
+                patch.object(search_tools, "_get_search_service", return_value=pipeline.search_service),
+                patch.object(search_tools, "_get_db", return_value=pipeline.db),
+                patch("src.agent.factory.build_agent_executor", return_value=executor),
+            ):
+                result = pipeline._analyze_with_agent(
+                    code="600519", stock_name="贵州茅台", report_type=ReportType.SIMPLE,
+                    query_id="q-stage", realtime_quote=None, chip_data=None,
+                )
+                self.assertTrue(result.success)
+                calls = adapter.call_with_tools.call_args_list
+                self.assertEqual(len(calls), 4)
+                self.assertIn("fixture-headline-0", str(calls[2].args[0]))
+                self.assertEqual("fixture-intel-view" in str(calls[3].args[0]), not truncated)
+                self.assertEqual(result.news_result_count, 3)
+                self.assertEqual(result.news_evidence_present, not truncated)
+                for snapshot in (result.diagnostic_context_snapshot, None):
+                    summary = build_run_diagnostic_summary(context_snapshot=snapshot, raw_result=result.to_dict())
+                    news = summary["components"]["news"]
+                    self.assertEqual(news["status"], "degraded" if truncated else "ok")
+                    self.assertIn("3 条", news["message"])
+                    self.assertEqual("未进入本次分析输入" in summary["copy_text"], truncated)
+
+    def test_standard_search_distinguishes_zero_hits_from_provider_failure(self):
+        from src.search_service import SearchResponse
+
+        for success, message in [(True, "搜索无结果"), (False, "检索失败")]:
+            pipeline = _make_pipeline()
+            pipeline.search_service.is_available = True
+            pipeline.search_service.search_comprehensive_intel.return_value = {
+                "latest_news": SearchResponse("test", [], "fixture", success=success),
+            }
+            pipeline.search_service.format_intel_report.return_value = "未找到相关信息"
+            result = pipeline.analyze_stock("600519", ReportType.SIMPLE, "q-empty")
+            summary = build_run_diagnostic_summary(
+                context_snapshot=result.diagnostic_context_snapshot, raw_result=result.to_dict(),
+            )
+            news = summary["components"]["news"]
+            self.assertEqual(news["status"], "degraded")
+            self.assertIn(message, news["message"])
+
     def test_pipeline_passes_configured_analysis_phase_to_market_context(self):
         pipeline = _make_pipeline(agent_mode=False, save_context_snapshot=True)
         pipeline.analysis_phase = "postmarket"
@@ -939,6 +1055,7 @@ class PipelineMarketPhaseContextTestCase(unittest.TestCase):
     def test_agent_pack_summary_uses_prefetched_news_context_when_present(self):
         pipeline = _make_pipeline(agent_mode=True, save_context_snapshot=True)
         pipeline._ensure_agent_history = MagicMock()
+        pipeline.search_service.is_available = True
         pipeline.social_sentiment_service = MagicMock()
         pipeline.social_sentiment_service.is_available = True
         pipeline.social_sentiment_service.get_social_context.return_value = (
@@ -983,6 +1100,12 @@ class PipelineMarketPhaseContextTestCase(unittest.TestCase):
         self.assertNotIn("Social sentiment raw payload", summary)
 
         save_kwargs = pipeline.db.save_analysis_history.call_args.kwargs
+        diagnostics = build_run_diagnostic_summary(
+            context_snapshot=save_kwargs["context_snapshot"], raw_result=result.to_dict(),
+        )
+        news = diagnostics["components"]["news"]
+        self.assertEqual(news["status"], "skipped")
+        self.assertIn("已有其他新闻证据", news["message"])
         self.assertNotIn("analysis_context_pack_summary", save_kwargs["context_snapshot"])
         self.assertIn("analysis_context_pack_overview", save_kwargs["context_snapshot"])
         self.assertNotIn(
@@ -1166,10 +1289,16 @@ class PipelineMarketPhaseContextTestCase(unittest.TestCase):
     def test_agent_history_snapshot_includes_diagnostic_summary(self):
         pipeline = _make_pipeline(agent_mode=True, save_context_snapshot=True)
         pipeline._ensure_agent_history = MagicMock()
+        pipeline.search_service.is_available = True
 
         from src.agent.executor import AgentResult
+        from src.agent.tools import search_tools
+        from src.search_service import SearchResponse, SearchResult
+
+        articles = [SearchResult(str(i), "snippet", "https://example.org", "test") for i in range(3)]
+        pipeline.search_service.search_stock_news.return_value = SearchResponse("fixture", articles, "test")
         executor = MagicMock()
-        executor.run.return_value = AgentResult(
+        agent_result = AgentResult(
             success=True,
             content="{}",
             dashboard={
@@ -1182,6 +1311,15 @@ class PipelineMarketPhaseContextTestCase(unittest.TestCase):
             provider="test",
         )
 
+        def run(*args, **kwargs):
+            with (
+                patch.object(search_tools, "_get_search_service", return_value=pipeline.search_service),
+                patch.object(search_tools, "_get_db", return_value=pipeline.db),
+            ):
+                search_tools._handle_search_stock_news("600519", "贵州茅台")
+            return agent_result
+
+        executor.run.side_effect = run
         token = activate_run_diagnostic_context(
             trace_id="trace-agent",
             query_id="q-agent",
@@ -1206,6 +1344,13 @@ class PipelineMarketPhaseContextTestCase(unittest.TestCase):
             self.assertIsNotNone(diagnostics)
             self.assertEqual(diagnostics["trace_id"], "trace-agent")
             self.assertTrue(any(run.get("call_type") == "agent_analysis" for run in diagnostics["llm_runs"]))
+            self.assertEqual(context_snapshot["news_result_count"], 3)
+            blocks = context_snapshot["analysis_context_pack_overview"]["blocks"]
+            news_block = next(b for b in blocks if b["key"] == "news")
+            self.assertEqual(news_block["status"], "missing")
+            summary = build_run_diagnostic_summary(context_snapshot=context_snapshot, raw_result=result.to_dict())
+            self.assertEqual(summary["components"]["news"]["status"], "ok")
+            self.assertIn("3 条", summary["components"]["news"]["message"])
         finally:
             reset_run_diagnostic_context(token)
 

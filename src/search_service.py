@@ -269,6 +269,7 @@ class SearchResponse:
     success: bool = True
     error_message: Optional[str] = None
     search_time: float = 0.0  # 搜索耗时（秒）
+    timed_out: bool = False  # Preserve the cause without propagating provider error text.
     
     def mark_retrieved(self) -> None:
         """Record actual acquisition once; preserve timestamps on cached/copied results."""
@@ -406,6 +407,7 @@ class BaseSearchProvider(ABC):
                 results=[],
                 provider=self._name,
                 success=False,
+                timed_out=isinstance(e, (TimeoutError, requests.exceptions.Timeout)),
                 error_message=str(e),
                 search_time=elapsed
             )
@@ -512,6 +514,7 @@ class TavilySearchProvider(BaseSearchProvider):
                 results=[],
                 provider=self.name,
                 success=False,
+                timed_out=isinstance(e, (TimeoutError, requests.exceptions.Timeout)),
                 error_message=error_msg
             )
 
@@ -562,6 +565,7 @@ class TavilySearchProvider(BaseSearchProvider):
                 results=[],
                 provider=self._name,
                 success=False,
+                timed_out=isinstance(e, (TimeoutError, requests.exceptions.Timeout)),
                 error_message=str(e),
                 search_time=elapsed
             )
@@ -825,6 +829,7 @@ class SerpAPISearchProvider(BaseSearchProvider):
                 results=[],
                 provider=self.name,
                 success=False,
+                timed_out=isinstance(e, (TimeoutError, requests.exceptions.Timeout)),
                 error_message=error_msg
             )
     
@@ -1197,6 +1202,7 @@ class BochaSearchProvider(BaseSearchProvider):
                 results=[],
                 provider=self.name,
                 success=False,
+                timed_out=True,
                 error_message=error_msg
             )
         except requests.exceptions.RequestException as e:
@@ -1391,6 +1397,7 @@ class AnspireSearchProvider(BaseSearchProvider):
                 results=[],
                 provider=self.name,
                 success=False,
+                timed_out=True,
                 error_message=error_msg
             )
         except requests.exceptions.RequestException as e:
@@ -1615,7 +1622,7 @@ class MiniMaxSearchProvider(BaseSearchProvider):
             logger.error(f"[MiniMax] {error_msg}")
             return SearchResponse(
                 query=query, results=[], provider=self.name,
-                success=False, error_message=error_msg,
+                success=False, timed_out=True, error_message=error_msg,
             )
         except requests.exceptions.RequestException as e:
             error_msg = f"Network error: {e}"
@@ -1794,6 +1801,7 @@ class BraveSearchProvider(BaseSearchProvider):
                 results=[],
                 provider=self.name,
                 success=False,
+                timed_out=True,
                 error_message=error_msg
             )
         except requests.exceptions.RequestException as e:
@@ -2181,6 +2189,7 @@ class SearXNGSearchProvider(BaseSearchProvider):
                 results=[],
                 provider=self.name,
                 success=False,
+                timed_out=True,
                 error_message="请求超时",
             )
         except requests.exceptions.RequestException as e:
@@ -2249,6 +2258,7 @@ class SearXNGSearchProvider(BaseSearchProvider):
             )
 
         errors: List[str] = []
+        had_timeout = False
         for base_url in candidates:
             response = self._do_search(
                 query,
@@ -2271,6 +2281,7 @@ class SearXNGSearchProvider(BaseSearchProvider):
                 )
                 return response
 
+            had_timeout |= response.timed_out
             errors.append(f"{base_url}: {response.error_message or '未知错误'}")
             logger.warning("[%s] Instance %s search failed: %s", self.name, base_url, response.error_message)
 
@@ -2280,6 +2291,7 @@ class SearXNGSearchProvider(BaseSearchProvider):
             results=[],
             provider=self.name,
             success=False,
+            timed_out=had_timeout,
             error_message="；".join(errors[:3]) if errors else empty_error,
             search_time=elapsed,
         )
@@ -4378,6 +4390,7 @@ class SearchService:
         try:
             # 依次尝试各个搜索引擎（若过滤后为空，继续尝试下一引擎）
             had_provider_success = False
+            had_timeout = False
             best_ranked_response: Optional[SearchResponse] = None
             best_ranked_stats: Optional[Dict[str, int]] = None
             for provider in self._providers:
@@ -4423,6 +4436,7 @@ class SearchService:
                     deduplicate=False,
                 )
                 had_provider_success = had_provider_success or bool(response.success)
+                had_timeout |= getattr(response, "timed_out", False) is True
 
                 if filtered_response.success and filtered_response.results:
                     language_response, _preferred_count = self._prioritize_news_language(
@@ -4567,6 +4581,7 @@ class SearchService:
                 results=[],
                 provider="None",
                 success=False,
+                timed_out=had_timeout,
                 error_message="所有搜索引擎都不可用或搜索失败"
             )
         finally:

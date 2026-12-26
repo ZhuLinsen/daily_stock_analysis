@@ -149,7 +149,7 @@ def _handle_search_stock_news(stock_code: str, stock_name: str) -> dict:
         raise
     except Exception as exc:
         logger.warning("News search failed (%s)", type(exc).__name__)
-        record_news_evidence(0, failed=True)
+        record_news_evidence(0, failed=True, timed_out=isinstance(exc, TimeoutError))
         return {"success": False, "error": "News search failed"}
 
     if _stock_run_cancelled():
@@ -159,7 +159,7 @@ def _handle_search_stock_news(stock_code: str, stock_name: str) -> dict:
     if not response.success:
         # 检索已发起但失败：Agent 这一轮没有拿到新闻证据，必须记 0 而不是不记，
         # 否则报告会把「搜过但失败」误报成「未配置搜索渠道」。
-        record_news_evidence(0, failed=True)
+        record_news_evidence(0, failed=True, timed_out=getattr(response, "timed_out", False) is True)
         return {
             "query": response.query,
             "success": False,
@@ -253,7 +253,7 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
         raise
     except Exception as exc:
         logger.warning("Intelligence search failed (%s)", type(exc).__name__)
-        record_news_evidence(0, failed=True)
+        record_news_evidence(0, failed=True, timed_out=isinstance(exc, TimeoutError))
         return {"error": "Intelligence search failed"}
 
     if _stock_run_cancelled():
@@ -307,7 +307,11 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
         record_news_evidence(0, failed=True)
         return {"error": "Stock analysis timed out while searching intelligence"}
 
-    record_news_evidence(evidence_count, failed=len(dimensions) < len(intel_results))
+    record_news_evidence(
+        evidence_count,
+        failed=len(dimensions) < len(intel_results),
+        timed_out=any(getattr(r, "timed_out", False) is True for r in intel_results.values()),
+    )
     if not dimensions:
         return {"error": "All intelligence searches failed", "report": report, "dimensions": {}}
     for dim_name, response in captured_for_commit:

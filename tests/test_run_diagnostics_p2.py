@@ -199,6 +199,83 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
         self.assertEqual(summary["components"]["news"]["status"], "unknown")
         self.assertEqual(summary["status"], "normal")
 
+    def test_agent_news_counts_agree_across_raw_and_snapshot_storage(self) -> None:
+        diagnostics = _diagnostic_snapshot()
+        diagnostics["provider_runs"].pop(0)  # no unrelated quote fallback
+        diagnostics["llm_runs"][0]["call_type"] = "agent_analysis"
+        snapshot = {
+            "diagnostics": diagnostics,
+            "analysis_context_pack_overview": _analysis_context_overview(
+                blocks=[{"key": "news", "status": "missing", "missing_reasons": ["news_context_missing"]}]
+            ),
+        }
+        for count, status, overall in [(0, "degraded", "degraded"), (3, "ok", "normal")]:
+            raw = {"news_result_count": count}
+            for context, result in [(snapshot, raw), ({**snapshot, **raw}, raw), ({**snapshot, **raw}, {})]:
+                with self.subTest(count=count, snapshot_count=context.get("news_result_count"), raw=result):
+                    summary = build_run_diagnostic_summary(context_snapshot=context, raw_result=result)
+                    news = summary["components"]["news"]
+                    self.assertEqual(news["details"]["record_count"], count)
+                    self.assertEqual((news["status"], summary["status"]), (status, overall))
+                    self.assertNotIn("未进入本次分析输入", news["message"])
+                    self.assertNotIn("搜索无结果", news["message"])
+
+    def test_skipped_search_distinguishes_missing_input_from_other_evidence(self) -> None:
+        diagnostics = _diagnostic_snapshot()
+        diagnostics["provider_runs"].pop(0)
+        diagnostics["llm_runs"][0]["call_type"] = "agent_analysis"
+        for received, status, overall in [(False, "degraded", "degraded"), (True, "skipped", "normal")]:
+            summary = build_run_diagnostic_summary(
+                context_snapshot={"diagnostics": diagnostics},
+                raw_result={"news_result_count": 0, "news_search_status": "skipped", "news_evidence_present": received},
+            )
+            news = summary["components"]["news"]
+            self.assertEqual((news["status"], summary["status"]), (status, overall))
+            for text in (news["message"], summary["copy_text"]):
+                self.assertIn("未执行新闻检索", text)
+                self.assertEqual("新闻未进入本次分析输入" in text, not received)
+                self.assertEqual("已有其他新闻证据" in text, received)
+
+    def test_final_news_evidence_survives_missing_agent_trace(self) -> None:
+        snapshot = {"analysis_context_pack_overview": {"blocks": {"news": {"status": "missing"}}}}
+        for received, status in [(True, "ok"), (False, "degraded")]:
+            summary = build_run_diagnostic_summary(
+                context_snapshot=snapshot,
+                raw_result={"news_result_count": 3, "news_evidence_present": received},
+            )
+            news = summary["components"]["news"]
+            self.assertEqual(news["status"], status)
+            self.assertEqual("未进入本次分析输入" in news["message"], not received)
+
+    def test_agent_news_history_uses_observed_phase_limits_only(self) -> None:
+        raw = {
+            "data_sources": "agent:test",
+            "news_result_count": 0,
+            "news_evidence_present": False,
+            "dashboard": {"phase_decision": {"data_limitations": ["news: timeout", "unrelated"]}},
+        }
+        for updates, message in [
+            ({}, "检索超时"),
+            ({"news_search_status": "skipped"}, "未执行"),
+            ({"data_sources": "other"}, "未记录检索状态"),
+        ]:
+            summary = build_run_diagnostic_summary(raw_result={**raw, **updates})
+            self.assertIn(message, summary["components"]["news"]["message"])
+
+    def test_news_unknown_count_and_unconfigured_channel_are_distinct(self) -> None:
+        for raw, status in [
+            ({"news_result_count_known": False, "news_result_count": None}, "unknown"),
+            ({"news_result_count": None}, "not_configured"),
+            ({"news_result_count": 0}, "degraded"),
+        ]:
+            with self.subTest(raw=raw):
+                summary = build_run_diagnostic_summary(
+                    context_snapshot={"news_result_count": 3}, raw_result=raw,
+                )
+                news = summary["components"]["news"]
+                self.assertEqual(news["status"], status)
+                self.assertEqual(news.get("details", {}).get("record_count"), raw["news_result_count"])
+
     def test_news_summary_string_is_not_treated_as_retrieval_evidence(self) -> None:
         diagnostics = _diagnostic_snapshot()
 
@@ -338,7 +415,7 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
                     ]
                 ),
             },
-            raw_result={"success": True, "model_used": "deepseek-chat"},
+            raw_result={"success": True, "model_used": "deepseek-chat", "news_evidence_present": True},
             report_saved=True,
         )
 
@@ -508,6 +585,21 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
         self.assertEqual(service_summary["trace_id"], "trace-p2")
         self.assertEqual(endpoint_summary.trace_id, "trace-p2")
         self.assertIn("realtime_quote", endpoint_summary.components)
+
+    def test_agent_history_preserves_local_news_without_search_trace(self) -> None:
+        for snapshot in (None, {"news_result_count": 0}):
+            record = _history_record(context_snapshot=snapshot)
+            record.raw_result = json.dumps({
+                "data_sources": "agent:test,trend:fallback",
+                "news_result_count": 0,
+                "news_evidence_present": True,
+            })
+            response = get_history_diagnostics("1", db_manager=_FakeHistoryDb(record))
+            news = response.components["news"]
+            self.assertEqual(news.details["record_count"], 0)
+            self.assertNotEqual(news.status, "degraded")
+            self.assertIn("已有其他新闻证据", news.message)
+            self.assertNotIn("搜索无结果", news.message)
 
     def test_history_service_returns_unknown_for_legacy_record(self) -> None:
         db = _FakeHistoryDb(_history_record(context_snapshot=None))

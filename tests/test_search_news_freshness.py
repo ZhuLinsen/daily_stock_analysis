@@ -196,6 +196,19 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
         p1.search.assert_called_once()
         p2.search.assert_called_once()
 
+    def test_stock_news_timeout_does_not_override_a_successful_fallback(self) -> None:
+        timed_out = SearchResponse("test", [], "Brave", success=False, timed_out=True)
+        for success in (False, True):
+            service = SearchService()
+            fallback = SearchResponse("test", [], "Tavily", success=success)
+            service._providers = [
+                SimpleNamespace(is_available=True, name=r.provider, search=MagicMock(return_value=r))
+                for r in (timed_out, fallback)
+            ]
+            response = service.search_stock_news("600519", "贵州茅台")
+            self.assertEqual(response.success, success)
+            self.assertEqual(response.timed_out, not success)
+
     def test_search_stock_news_records_provider_diagnostics_for_fallback(self) -> None:
         """News search provider attempts should appear in run-flow diagnostics."""
         today = datetime.now().date()
