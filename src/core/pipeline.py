@@ -127,6 +127,7 @@ from src.core.trading_calendar import (
     get_market_now,
     is_market_open,
 )
+from src.core.valuation_metrics import align_fundamental_valuation
 from data_provider.us_index_mapping import is_us_stock_code
 from bot.models import BotMessage
 
@@ -955,20 +956,8 @@ class StockAnalysisPipeline:
                 market_phase_summary=market_phase_summary,
             )
 
-            # P0: write-only snapshot, fail-open, no read dependency on this table.
             if _is_current_stock_cancelled():
                 return None
-            if not is_index:
-                try:
-                    self.db.save_fundamental_snapshot(
-                        query_id=query_id,
-                        code=code,
-                        payload=fundamental_context,
-                        source_chain=fundamental_context.get("source_chain", []),
-                        coverage=fundamental_context.get("coverage", {}),
-                    )
-                except Exception as e:
-                    logger.debug(f"{log_stock_name}({code}) failed to write fundamental snapshot: {e}")
 
             # Step 3: 趋势分析（基于交易理念）— 在 Agent 分支之前执行，供两条路径共用
             trend_result: Optional[TrendAnalysisResult] = None
@@ -1241,6 +1230,9 @@ class StockAnalysisPipeline:
                 market_phase_context=market_phase_context_dict,
                 portfolio_context=portfolio_context,
             )
+            fundamental_context = enhanced_context.get("fundamental_context", fundamental_context)
+            if not is_index:
+                self._save_fundamental_snapshot(query_id, code, fundamental_context)
             enhanced_context["market_phase_context"] = market_phase_context_dict
             self._attach_daily_market_context(
                 enhanced_context,
@@ -2090,7 +2082,7 @@ class StockAnalysisPipeline:
 
         # P0: append unified fundamental block; keep as additional context only
         enhanced["fundamental_context"] = (
-            fundamental_context
+            align_fundamental_valuation(fundamental_context, enhanced.get("realtime") or {})
             if isinstance(fundamental_context, dict)
             else self.fetcher_manager.build_failed_fundamental_context(
                 context.get("code", ""),
@@ -2099,6 +2091,23 @@ class StockAnalysisPipeline:
         )
 
         return enhanced
+
+    def _save_fundamental_snapshot(
+        self, query_id: str, code: str, context: Optional[Dict[str, Any]],
+    ) -> None:
+        """History and stock profiles must see the same session-checked values as the model."""
+        if not isinstance(context, dict) or _is_current_stock_cancelled():
+            return
+        try:
+            self.db.save_fundamental_snapshot(
+                query_id=query_id,
+                code=code,
+                payload=context,
+                source_chain=context.get("source_chain", []),
+                coverage=context.get("coverage", {}),
+            )
+        except Exception as exc:
+            logger.debug("[%s] failed to write fundamental snapshot: %s", code, exc)
 
     def _attach_belong_boards_to_fundamental_context(
         self,
@@ -2464,7 +2473,6 @@ class StockAnalysisPipeline:
                 "stock_name": stock_name,
                 "report_type": report_type.value,
                 "report_language": report_language,
-                "fundamental_context": fundamental_context,
             }
             sanitized_portfolio_context = sanitize_portfolio_context_for_llm(portfolio_context)
             if sanitized_portfolio_context is not None:
@@ -2763,6 +2771,14 @@ class StockAnalysisPipeline:
                             is_unverified_for_session=False,
                         )
                 initial_context["realtime_quote"] = rt_dict
+
+            if isinstance(fundamental_context, dict):
+                fundamental_context = align_fundamental_valuation(
+                    fundamental_context, initial_context.get("realtime_quote") or {},
+                )
+            initial_context["fundamental_context"] = fundamental_context
+            if not is_index:
+                self._save_fundamental_snapshot(query_id, code, fundamental_context)
 
             analysis_context = self._load_agent_analysis_context(
                 code, stock_name, analysis_target=analysis_target

@@ -3,10 +3,13 @@
 Contract tests for get_stock_info tool output semantics.
 """
 
+import json
 import os
 import sys
 import unittest
+from datetime import datetime
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -51,7 +54,7 @@ class _DummyManager:
         }
         self._belong_boards = [{"name": "白酒"}, {"name": "消费"}]
 
-    def get_fundamental_context(self, _stock_code: str):
+    def get_fundamental_context(self, _stock_code: str, *, realtime_quote=None):
         return self._context
 
     def build_failed_fundamental_context(self, _stock_code: str, _reason: str):
@@ -65,6 +68,100 @@ class _DummyManager:
 
 
 class TestGetStockInfoContract(unittest.TestCase):
+    def test_failed_quote_validation_does_not_trigger_another_fetch(self):
+        from data_provider.base import DataFetcherManager
+        from src.config import Config
+
+        manager = DataFetcherManager(fetchers=[])
+        cfg = Config(stock_list=["MU"], enable_fundamental_pipeline=True, fundamental_cache_ttl_seconds=0)
+        with (
+            patch("src.config.get_config", return_value=cfg),
+            patch("src.agent.tools.data_tools._get_fetcher_manager", return_value=manager),
+            patch("src.agent.tools.data_tools._evaluate_realtime_quote", side_effect=ValueError("unverified")),
+            patch.object(manager, "_fetch_offshore_fundamental_bundle", return_value=({}, None, 0, "fixture")),
+            patch.object(manager, "get_realtime_quote") as get_quote,
+            patch.object(manager, "get_belong_boards", return_value=[]),
+            patch.object(manager, "get_stock_name", return_value="Example") as get_name,
+        ):
+            get_quote.return_value.pe_ratio = 24.75
+            info = _handle_get_stock_info("MU")
+            get_quote.assert_called_once_with("MU")
+            get_name.assert_called_once_with("MU", allow_realtime=False)
+            self.assertIsNone(info["pe_ratio"])
+            self.assertIsNone(info["valuation_metrics"]["pe_ratio"])
+
+    def test_session_validation_survives_fundamental_cache_hits_and_mcp(self):
+        from data_provider.base import DataFetcherManager
+        from data_provider.realtime_types import RealtimeSource, UnifiedRealtimeQuote
+        from src.config import Config
+        from src.mcp_server import McpReadOnlySurface
+
+        now = datetime(2026, 12, 16, 11, 15, tzinfo=ZoneInfo("America/New_York"))
+        cfg = Config(stock_list=["MU"], enable_fundamental_pipeline=True, fundamental_cache_ttl_seconds=120)
+        bundle = {
+            "status": "ok",
+            "growth": {"net_profit_yoy": 10.0, "roe": 12.0},
+            "earnings": {"dividend": {"ttm_cash_dividend_per_share": 2.0, "ttm_dividend_yield_pct": 2.0}},
+        }
+        manager = DataFetcherManager(fetchers=[])
+
+        def quote(day, price, pe=None, pb=None):
+            return UnifiedRealtimeQuote(
+                code="MU", name="Example", source=RealtimeSource.FALLBACK, price=price,
+                pe_ratio=pe, pb_ratio=pb, quote_date=day, total_mv=1e9 if pe else None,
+            )
+
+        with (
+            patch("src.config.get_config", return_value=cfg),
+            patch("src.core.trading_calendar.get_market_now", return_value=now),
+            patch("src.agent.tools.data_tools._get_fetcher_manager", return_value=manager),
+            patch.object(manager, "_fetch_offshore_fundamental_bundle", return_value=(bundle, None, 0, "fixture")) as fetch,
+            patch.object(manager, "get_realtime_quote") as get_quote,
+            patch.object(manager, "get_belong_boards", return_value=[]),
+            patch.object(manager, "get_stock_name", return_value=""),
+        ):
+            get_quote.return_value = quote("2026-12-15", 100, 24.75, 3.6)
+            # A previous caller may have cached a complete quote before the session changed.
+            cached = manager.get_fundamental_context("MU", realtime_quote=get_quote.return_value)
+            rejected = _handle_get_stock_info("MU")
+            self.assertEqual(rejected["name"], "Example")
+            self.assertIsNone(rejected["pe_ratio"])
+            self.assertIsNone(rejected["fundamental_context"]["valuation"]["data"]["total_mv"])
+            self.assertEqual(rejected["fundamental_context"]["coverage"]["valuation"], "partial")
+            dividend = rejected["fundamental_context"]["earnings"]["data"]["dividend"]
+            self.assertIsNone(dividend["ttm_dividend_yield_pct"])
+            self.assertEqual(rejected["valuation_metrics"]["ttm_cash_dividend_per_share"], 2.0)
+            self.assertEqual(get_quote.call_count, 1)
+
+            get_quote.return_value = quote("2026-12-16", 130, 42.0, 7.1)
+            valid = _handle_get_stock_info("MU")
+            self.assertEqual(valid["pe_ratio"], 42.0)
+            self.assertEqual(valid["valuation_metrics"]["pe_ratio"], 42.0)
+            self.assertEqual(valid["valuation_metrics"]["dividend_yield_pct"], 1.54)
+            self.assertEqual(valid["fundamental_context"]["coverage"]["valuation"], "ok")
+
+            get_quote.return_value = quote("2026-12-16", 130)
+            response = McpReadOnlySurface(config=cfg).call_tool("get_stock_info", {"stock_code": "MU"})
+            self.assertTrue(response["ok"])
+            for info in (response["result"], json.loads(response["result_text"])):
+                self.assertIsNone(info["pe_ratio"])
+                self.assertIsNone(info["fundamental_context"]["valuation"]["data"]["pb_ratio"])
+                metrics = info["valuation_metrics"]
+                self.assertEqual((metrics["price"], metrics["status"]), (130.0, "partial"))
+                for key in ("pe_ratio", "pb_ratio", "eps", "book_value_per_share", "peg_ratio", "graham_number", "pe_band"):
+                    self.assertIsNone(metrics[key])
+
+            get_quote.return_value = quote(None, 100, 24.75, 3.6)
+            self.assertIsNone(_handle_get_stock_info("MU")["pb_ratio"])
+            get_quote.return_value = None
+            self.assertIsNone(_handle_get_stock_info("MU")["pe_ratio"])
+            self.assertEqual(get_quote.call_count, 5)
+            fetch.assert_called_once()
+            self.assertEqual(valid["fundamental_context"]["valuation"]["data"]["pe_ratio"], 42.0)
+            self.assertEqual(cached["valuation"]["data"]["pe_ratio"], 24.75)
+            self.assertEqual(cached["earnings"]["data"]["dividend"]["ttm_dividend_yield_pct"], 2.0)
+            self.assertEqual(bundle["earnings"]["dividend"]["ttm_dividend_yield_pct"], 2.0)
+
     def test_get_stock_info_preserves_board_semantics(self) -> None:
         manager = _DummyManager()
         with patch("src.agent.tools.data_tools._get_fetcher_manager", return_value=manager):
@@ -136,6 +233,8 @@ class TestGetStockInfoContract(unittest.TestCase):
 
         metrics = result["valuation_metrics"]
         self.assertEqual(metrics["status"], "ok")
+        self.assertEqual(result["pe_ratio"], 10.0)
+        self.assertEqual(result["fundamental_context"]["valuation"]["data"]["pb_ratio"], 2.0)
         self.assertEqual(metrics["pe_ratio"], 10.0)
         self.assertEqual(metrics["peg_ratio"], 0.5)
         self.assertEqual(metrics["ddm_fair_value"], 30.0)
@@ -162,6 +261,8 @@ class TestGetStockInfoContract(unittest.TestCase):
                 result = _handle_get_stock_info("600519")
 
         metrics = result["valuation_metrics"]
+        self.assertIsNone(result["pe_ratio"])
+        self.assertIsNone(result["fundamental_context"]["valuation"]["data"]["pb_ratio"])
         self.assertIsNone(metrics["price"])
         self.assertIsNone(metrics["pe_ratio"])
         self.assertIsNone(metrics["pb_ratio"])

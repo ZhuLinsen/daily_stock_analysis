@@ -138,6 +138,24 @@ def test_analyzer_prompt_ignores_stale_or_unverified_realtime_quote():
     assert "| DDM 参考价值（空间） | 30.00（N/A） |" in prompt
 
 
+def test_rejected_quote_is_suppressed_in_every_prompt_section():
+    analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+    for flag in ("is_stale_for_session", "is_unverified_for_session"):
+        context = {
+            "code": "MU", "date": "2026-12-16", "today": {"close": 130.0},
+            "realtime": {"price": 107.89, "pe_ratio": 24.75, "pb_ratio": 3.61, flag: True},
+            "fundamental_context": _context(yield_pct=2.78),
+        }
+        for lang in ("en", "ko", "zh"):
+            prompt = analyzer._format_prompt(context, "Example", report_language=lang)
+            for stale_value in ("107.89", "24.75", "3.61", "2.78"):
+                assert stale_value not in prompt
+            assert "130.0" in prompt
+            assert "30.00" in prompt  # DDM still uses cash and growth, independent of quote price.
+            assert ("报价日期" if lang == "zh" else "Quote Date") in prompt
+        assert context["realtime"]["price"] == 107.89
+
+
 def test_missing_growth_marks_zero_growth_scenario_and_clamped_pe_band():
     context = _context(growth=None)
     context["growth"]["data"].pop("net_profit_yoy")
