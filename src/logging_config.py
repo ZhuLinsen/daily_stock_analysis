@@ -16,7 +16,7 @@ import sys
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 
 LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(name)s | %(pathname)s:%(lineno)d | %(message)s"
@@ -52,9 +52,12 @@ class RelativePathFormatter(logging.Formatter):
 # 默认需要降低日志级别的第三方库
 DEFAULT_QUIET_LOGGERS = [
     'urllib3',
+    'requests',
     'sqlalchemy',
     'google',
     'httpx',
+    'yfinance',
+    'peewee',
 ]
 
 LITELLM_LOGGERS = [
@@ -80,12 +83,30 @@ def _resolve_litellm_log_level(raw_level: Optional[str] = None) -> Tuple[int, Op
     return level, None
 
 
+def _configure_third_party_log_levels(
+    extra_quiet_loggers: Optional[List[str]] = None,
+) -> Optional[str]:
+    """Suppress noisy third-party loggers (e.g. urllib3 debug URLs) before handlers open."""
+    quiet_loggers = DEFAULT_QUIET_LOGGERS.copy()
+    if extra_quiet_loggers:
+        quiet_loggers.extend(extra_quiet_loggers)
+
+    for logger_name in quiet_loggers:
+        logging.getLogger(logger_name).setLevel(logging.WARNING)
+
+    litellm_level, invalid_litellm_level = _resolve_litellm_log_level()
+    for logger_name in LITELLM_LOGGERS:
+        logging.getLogger(logger_name).setLevel(litellm_level)
+    return invalid_litellm_level
+
+
 def setup_logging(
     log_prefix: str = "app",
     log_dir: str = "./logs",
     console_level: Optional[int] = None,
     debug: bool = False,
     extra_quiet_loggers: Optional[List[str]] = None,
+    configure_handler: Optional[Callable[[logging.Handler], None]] = None,
 ) -> None:
     """
     统一的日志系统初始化
@@ -101,12 +122,17 @@ def setup_logging(
         console_level: 控制台日志级别（可选，优先于 debug 参数）
         debug: 是否启用调试模式（控制台输出 DEBUG 级别）
         extra_quiet_loggers: 额外需要降低日志级别的第三方库列表
+        configure_handler: 可选，仅针对本次创建的处理器，在写入初始化消息前配置
     """
     # 确定控制台日志级别
     if console_level is not None:
         level = console_level
     else:
         level = logging.DEBUG if debug else logging.INFO
+
+    # 先降低第三方库日志级别，即使后续文件处理器因权限/磁盘错误抛出 OSError，
+    # urllib3 等底层库也不会在 DEBUG 控制台回退路径中打印包含密钥的请求路径。
+    invalid_litellm_level = _configure_third_party_log_levels(extra_quiet_loggers)
 
     # 创建日志目录
     log_path = Path(log_dir)
@@ -156,18 +182,9 @@ def setup_logging(
     debug_handler.setLevel(logging.DEBUG)
     debug_handler.setFormatter(rel_formatter)
     root_logger.addHandler(debug_handler)
-
-    # 降低第三方库的日志级别
-    quiet_loggers = DEFAULT_QUIET_LOGGERS.copy()
-    if extra_quiet_loggers:
-        quiet_loggers.extend(extra_quiet_loggers)
-
-    for logger_name in quiet_loggers:
-        logging.getLogger(logger_name).setLevel(logging.WARNING)
-
-    litellm_level, invalid_litellm_level = _resolve_litellm_log_level()
-    for logger_name in LITELLM_LOGGERS:
-        logging.getLogger(logger_name).setLevel(litellm_level)
+    if configure_handler is not None:
+        for handler in (console_handler, file_handler, debug_handler):
+            configure_handler(handler)
 
     # 输出初始化完成信息（使用相对路径）
     try:

@@ -34,6 +34,45 @@ def _reset_auth_globals() -> None:
     auth._rate_limit = {}
 
 
+class PortfolioStopLossTestCase(unittest.TestCase):
+    def test_stop_loss_precision_at_both_thresholds(self) -> None:
+        thresholds = {"stop_loss_alert_pct": 10.0, "stop_loss_near_ratio": 0.8}
+        for price, near, triggered in [
+            (9.29201, 0, 0),
+            (9.292, 1, 0),
+            (9.09001, 1, 0),
+            (9.0900000001, 1, 0),  # Displays as 10%, but still below the threshold.
+            (9.09, 1, 1),
+            (9.08, 1, 1),
+        ]:
+            with self.subTest(price=price):
+                position = {"avg_cost": 10.10, "last_price": price}
+                snapshot = {"accounts": [{"positions": [position]}]}
+                result = PortfolioRiskService._build_stop_loss(snapshot, thresholds)
+                self.assertEqual(result["near_alert"], bool(near))
+                self.assertEqual(result["near_count"], near)
+                self.assertEqual(result["triggered_count"], triggered)
+
+    def test_stop_loss_precision_counts_all_accounts_before_truncation(self) -> None:
+        snapshot = {"accounts": [
+            {"account_id": 1, "positions": []},
+            {"account_id": 2, "positions": [
+                {"symbol": "ZERO", "avg_cost": 0, "last_price": 0},
+                {"symbol": "FIRST", "avg_cost": 10.10, "last_price": 9.09},
+            ]},
+            {"account_id": 3, "positions": [
+                {"symbol": f"S{i}", "avg_cost": 10.10, "last_price": 9.09} for i in range(20)
+            ]},
+        ]}
+        result = PortfolioRiskService._build_stop_loss(
+            snapshot, {"stop_loss_alert_pct": 10.0, "stop_loss_near_ratio": 0.8}
+        )
+        self.assertEqual(result["near_count"], 21)
+        self.assertEqual(result["triggered_count"], 21)
+        self.assertEqual(len(result["items"]), 20)
+        self.assertEqual({item["account_id"] for item in result["items"]}, {2, 3})
+
+
 class PortfolioPr2TestCase(unittest.TestCase):
     """End-to-end style tests for PR2 import, dedup, risk and fx behavior."""
 
@@ -839,6 +878,33 @@ class PortfolioPr2TestCase(unittest.TestCase):
                 risk = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 4))
                 self.assertEqual(risk["drawdown"]["max_drawdown_pct"], 0)
                 self.assertFalse(risk["drawdown"]["alert"])
+
+    def test_fx_retry_preserves_stop_loss_precision(self) -> None:
+        day = date(2026, 1, 2)
+        aid = self._fx_cash_account("CNY")
+        self.service.record_trade(
+            account_id=aid, symbol="AAPL", trade_date=day, side="buy",
+            quantity=1, price=100, market="us", currency="USD",
+        )
+        self._save_close("AAPL", day, 75.0000000001)
+        self._usd_quote(2, 8, stale=True)
+        write = self.service.repo.replace_positions_lots_and_snapshot
+        attempts = []
+
+        def refresh_before_first_write(**kwargs):
+            if not attempts:
+                self._refresh_usd(aid, 4, 2, 6.4)
+            attempts.append(kwargs["total_equity"])
+            return write(**kwargs)
+
+        with patch.object(self.service.repo, "replace_positions_lots_and_snapshot", refresh_before_first_write):
+            report = self.risk_service.get_risk_report(account_id=aid, as_of=day, include_realtime=False)
+
+        self.assertEqual(len(attempts), 2)
+        self.assertAlmostEqual(attempts[0], 600)
+        self.assertAlmostEqual(attempts[1], 480)
+        self.assertEqual(report["stop_loss"]["near_count"], 1)
+        self.assertEqual(report["stop_loss"]["triggered_count"], 0)
 
     def test_fx_unused_backfill_preserves_realtime_drawdown_peak(self) -> None:
         friday, sunday = date(2026, 1, 2), date(2026, 1, 4)

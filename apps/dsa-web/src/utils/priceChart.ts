@@ -33,6 +33,75 @@ export interface PriceChartDatum {
 export type RsiRegime = 'oversold' | 'overbought' | 'neutral';
 export type MacdSignalState = 'bullish_cross' | 'bearish_cross' | 'bullish' | 'bearish' | 'neutral';
 
+export interface FocusPriceOverlay {
+  values: readonly number[];
+  preserveAll: boolean;
+}
+
+/**
+ * A display-only range for rare, extreme sessions. Keep every date and actual
+ * price in the chart data. Do not suppress sustained trends, ordinary volatility,
+ * the latest close, or any strategy level.
+ */
+export function getFocusedPriceDomain(
+  data: readonly PriceChartDatum[],
+  levels: readonly number[],
+  fullDomain: readonly [number, number],
+  overlays: readonly FocusPriceOverlay[] = [],
+): [number, number] | null {
+  if (data.length < 20) return null;
+  const lows = data.map(d => Math.min(d.low, d.close)).sort((a, b) => a - b);
+  const highs = data.map(d => Math.max(d.high, d.close)).sort((a, b) => a - b);
+  const quantile = (sorted: number[], q: number) => {
+    const index = (sorted.length - 1) * q;
+    const lo = Math.floor(index);
+    return sorted[lo] + (sorted[Math.ceil(index)] - sorted[lo]) * (index - lo);
+  };
+  const q1 = quantile(lows, 0.25);
+  const q3 = quantile(highs, 0.75);
+  const spread = q3 - q1;
+  if (!Number.isFinite(spread) || spread <= 0) return null;
+  const inliers = data.filter(d => Math.min(d.low, d.close) >= q1 - 3 * spread
+    && Math.max(d.high, d.close) <= q3 + 3 * spread);
+  const excluded = data.length - inliers.length;
+  // Only isolate a small minority of sessions; a new trading regime should
+  // not look like a handful of anomalous points.
+  if (excluded === 0 || excluded > Math.floor(data.length * 0.05)) return null;
+  const values = [
+    ...inliers.flatMap(d => [d.low, d.high, d.close]),
+    data[data.length - 1].close,
+    ...levels,
+  ];
+  // Explicitly enabled overlays must remain entirely visible. Default overlays
+  // may clip only a rare minority of observations, as with the price series.
+  // Always include their latest value (when available).
+  for (const overlay of overlays) {
+    if (overlay.preserveAll) values.push(...overlay.values);
+    else if (overlay.values.length) values.push(overlay.values[overlay.values.length - 1]);
+  }
+  const paddedDomain = (points: readonly number[]): [number, number] | null => {
+    const min = Math.min(...points);
+    const max = Math.max(...points);
+    const span = max - min;
+    if (!Number.isFinite(span) || span <= 0) return null;
+    const pad = Math.max(span * 0.08, Math.abs(max) * Number.EPSILON);
+    // A Bollinger lower band can be negative even for positive prices.
+    return [min < 0 ? min - pad : Math.max(0, min - pad), max + pad];
+  };
+  const base = paddedDomain(values);
+  if (!base) return null;
+  for (const overlay of overlays) {
+    if (overlay.preserveAll) continue;
+    const clipped = overlay.values.filter(value => value < base[0] || value > base[1]).length;
+    if (clipped > Math.floor(overlay.values.length * 0.05)) values.push(...overlay.values);
+  }
+  const focused = paddedDomain(values);
+  if (!focused) return null;
+  // Do not alter the presentation without a substantial gain.
+  return focused[1] - focused[0] <= (fullDomain[1] - fullDomain[0]) / 3
+    ? focused : null;
+}
+
 export interface QuantTelemetrySummary {
   riskRewardRatio: number | null;
   upsidePct: number | null;
@@ -256,6 +325,25 @@ export function formatChartAxisPrice(value: number): string {
     return value.toFixed(2);
   }
   return value.toFixed(3);
+}
+
+/**
+ * Detail ticks use a much tighter domain than the overview. Choose decimal
+ * precision from that span (with headroom for the chart's five ticks), so
+ * distinct low-price ticks are not rounded to an identical label.
+ */
+export function formatChartDetailAxisPrice(value: number, domain: [number, number]): string {
+  if (!Number.isFinite(value)) return '';
+  const span = domain[1] - domain[0];
+  if (!Number.isFinite(span) || span <= 0) return formatChartAxisPrice(value);
+  const decimals = Math.max(0, Math.ceil(1 - Math.log10(span)));
+  if (decimals <= 12) return value.toFixed(decimals);
+  // Scientific notation needs enough significant digits for tight *relative*
+  // ranges too; a fixed precision can round several distinct ticks together.
+  if (value === 0) return '0';
+  const exponent = Math.floor(Math.log10(Math.abs(value)));
+  const significantDecimals = Math.min(16, Math.max(7, decimals + exponent));
+  return value.toExponential(significantDecimals);
 }
 
 export function formatChartDisplayPrice(value: number): string {

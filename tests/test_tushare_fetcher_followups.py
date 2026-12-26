@@ -145,6 +145,7 @@ class TestTushareFetcherFollowUps(unittest.TestCase):
         if chip is None:
             self.fail("expected chip distribution data")
         self.assertEqual(chip.date, "2026-03-17")
+        self.assertEqual(chip.source, "tushare")
         self.assertAlmostEqual(chip.profit_ratio, 0.7)
         self.assertAlmostEqual(chip.avg_cost, 10.1)
         self.assertAlmostEqual(chip.concentration_90, 0.1)

@@ -493,29 +493,36 @@ def get_explicit_llm_channel_model_provider(model: str) -> str:
     return ""
 
 
-def apply_litellm_api_surface(model: str, api_surface: Optional[str]) -> str:
-    """Encode an explicit API surface in a normalized wire model.
+def _responses_wire_model(model: str) -> Optional[str]:
+    """Return the Responses route for a normalized model, or None for an incompatible route."""
+    from src.llm.bedrock_wire import split_api_prefix
+    from src.llm.native_resolve import BEDROCK_PROVIDERS
 
-    For ``openai/<model>``, encodes ``openai/responses/<model>`` so legacy and native
-    callers share one wire marker. For ``azure/<deployment>`` and ``azure_ai/<model>``,
-    preserves the provider prefix intact so ``api_surface="responses"`` resolves to
-    ``/openai/v1/responses`` with the deployment name in JSON body ``model``.
-    """
+    provider = get_explicit_llm_channel_model_provider(model)
+    # Native cloud routes carry the API surface separately in deployment metadata.
+    if provider in BEDROCK_PROVIDERS:
+        api, target = split_api_prefix(model.split("/", 1)[1])
+        return model if api in {None, "responses"} and target.strip() else None
+    if provider in {"azure", "azure_ai"}:
+        return model
+    if provider != "openai":
+        return None
+    prefix, remainder = model.split("/", 1)
+    return model if remainder.startswith("responses/") else f"{prefix}/responses/{remainder}"
+
+
+def apply_litellm_api_surface(model: str, api_surface: Optional[str]) -> str:
+    """Encode an explicit API surface in a normalized wire model."""
     normalized_model = (model or "").strip()
     if not normalized_model or normalize_llm_channel_api_surface(api_surface) != "responses":
         return normalized_model
-    provider = get_explicit_llm_channel_model_provider(normalized_model)
-    if provider in {"azure", "azure_ai"}:
-        return normalized_model
-    if provider != "openai":
+    wire_model = _responses_wire_model(normalized_model)
+    if wire_model is None:
         raise ValueError(
-            "Responses API surface requires a normalized openai/<model> or azure/<deployment> route; "
+            "Responses API surface requires a normalized openai/<model>, Azure or Bedrock Responses route; "
             f"got {normalized_model!r}"
         )
-    provider, remainder = normalized_model.split("/", 1)
-    if remainder.startswith("responses/"):
-        return normalized_model
-    return f"{provider}/responses/{remainder}"
+    return wire_model
 
 
 def resolve_llm_channel_base_url(channel_name: str, base_url: Optional[str]) -> str:
@@ -879,6 +886,9 @@ def is_custom_openai_compatible_base_url(base_url: Optional[str]) -> bool:
     path = (parsed.path or "").strip().rstrip("/").lower()
     if hostname in _OFFICIAL_CLOUD_PROVIDER_HOSTS:
         return False
+    # Runtime is covered by .amazonaws.com below. Mantle has a separate regional host.
+    if re.fullmatch(r"bedrock-mantle\.[^.]+\.api\.aws", hostname):
+        return False
     if hostname.endswith(
         (
             ".anthropic.com",
@@ -937,7 +947,14 @@ def route_discovered_llm_model(model_id: str, base_url: Optional[str]) -> str:
     ``openai/`` layer ensures both native and LiteLLM transports strip only the
     outer route prefix and send ``openai/gpt-4o-mini`` verbatim.
     """
+    from src.llm.bedrock_wire import MANTLE_BASE
+
     normalized_id = (model_id or "").strip()
+    if normalized_id and MANTLE_BASE.fullmatch((base_url or "").strip().rstrip("/")):
+        if normalized_id.startswith("bedrock_mantle/"):
+            return normalized_id
+        api = "messages/" if normalized_id.startswith("anthropic.claude-") else ""
+        return f"bedrock_mantle/{api}{normalized_id}"
     if not normalized_id or not is_custom_openai_compatible_base_url(base_url):
         return normalized_id
     if "/" in normalized_id and normalized_id.split("/", 1)[0].strip().lower() == "openai":
@@ -999,13 +1016,7 @@ def find_incompatible_llm_channel_models(
     api_surface: Optional[str],
     base_url: Optional[str] = None,
 ) -> List[str]:
-    """Return models whose actual LiteLLM route conflicts with the surface.
-
-    Responses routing is implemented through LiteLLM's OpenAI bridge, so both
-    the channel protocol and every normalized model route must resolve to the
-    OpenAI provider. This is the shared invariant used by validation, runtime
-    loading, diagnostics, and screening.
-    """
+    """Check the same normalized Responses routes used to build channel deployments."""
     if normalize_llm_channel_api_surface(api_surface) != "responses":
         return []
     resolved_protocol = resolve_llm_channel_protocol(
@@ -1018,11 +1029,7 @@ def find_incompatible_llm_channel_models(
     incompatible: List[str] = []
     for model in models:
         normalized_model = normalize_llm_channel_model(model, resolved_protocol, base_url)
-        if normalized_model and get_explicit_llm_channel_model_provider(normalized_model) not in {
-            "openai",
-            "azure",
-            "azure_ai",
-        }:
+        if normalized_model and _responses_wire_model(normalized_model) is None:
             incompatible.append(model)
     return incompatible
 
@@ -3166,12 +3173,12 @@ class Config:
                     f"LLM_{ch_upper}_MODELS",
                     "responses_requires_openai_model_provider",
                     (
-                        "Responses API surface requires every model to use the OpenAI "
-                        f"provider route; incompatible: {', '.join(incompatible_models[:3])}"
+                        "Responses requires a compatible OpenAI, Azure or Bedrock route. "
+                        f"Incompatible models: {', '.join(incompatible_models[:3])}"
                     ),
                 ))
                 _logger.warning(
-                    "LLM_%s_API_SURFACE=responses has non-OpenAI model routes (%s); channel skipped",
+                    "LLM_%s_API_SURFACE=responses has incompatible model routes (%s); channel skipped",
                     ch_upper,
                     ", ".join(incompatible_models[:3]),
                 )
@@ -3198,6 +3205,14 @@ class Config:
             if not api_keys and channel_allows_empty_api_key(protocol, base_url, models=models):
                 api_keys = [""]
 
+            if not api_keys and any(m.startswith(("bedrock/", "bedrock_mantle/")) for m in models):
+                # Keep the alias bound to its channel. Dropping it would silently
+                # retry as a direct model with the process's region, API and identity.
+                issues.append(HermesConfigIssue(
+                    f"LLM_{ch_upper}_API_KEY", "missing_api_key",
+                    "Bedrock channels require a channel key. For IAM use a direct LITELLM_MODEL.",
+                ))
+                api_keys = [""]
             if not api_keys:
                 _logger.warning(f"LLM channel '{ch_name}': no API key configured, skipped")
                 continue
@@ -3297,7 +3312,7 @@ class Config:
                     litellm_params: Dict[str, Any] = {
                         'model': wire_model,
                     }
-                    if api_key:
+                    if api_key or wire_model.startswith(("bedrock/", "bedrock_mantle/")):
                         litellm_params['api_key'] = api_key
                     if ch['base_url']:
                         litellm_params['api_base'] = ch['base_url']

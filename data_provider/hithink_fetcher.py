@@ -562,6 +562,7 @@ class HiThinkFetcher(BaseFetcher):
             result[column] = result[column].replace([math.inf, -math.inf], pd.NA)
         result["date"] = pd.to_datetime(result["date"], errors="coerce").dt.strftime("%Y-%m-%d")
         candidate_dates = result["date"].dropna()
+        self._remember_close_gaps(result)
         result = result.dropna(subset=["date", "open", "high", "low", "close", "volume"])
         result = result[(result["close"] > 0) & (result["volume"] >= 0)]
         if not result.empty:

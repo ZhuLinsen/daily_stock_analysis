@@ -1084,13 +1084,19 @@ const PROTOCOL_ALIASES: Record<string, string> = {
   openai_compat: 'openai',
 };
 
-function isVendorModelGatewayBaseUrl(baseUrl: string): boolean {
+function isVendorModelGatewayBaseUrl(baseUrl: string, provider = ''): boolean {
   const trimmed = baseUrl.trim();
   if (!trimmed) {
     return false;
   }
   try {
-    const hostname = new URL(trimmed).hostname.toLowerCase();
+    const { hostname, protocol } = new URL(trimmed);
+    if (provider === 'bedrock' || provider === 'bedrock_mantle') {
+      // A relay owns the entire Bedrock-prefixed ID. Only AWS uses the prefix for routing.
+      return (protocol === 'https:' || protocol === 'http:')
+        && !hostname.endsWith('.amazonaws.com')
+        && !/^bedrock-mantle\.[^.]+\.api\.aws$/.test(hostname);
+    }
     return hostname === 'requesty.ai' || hostname.endsWith('.requesty.ai') || hostname === 'api.x6.ai';
   } catch {
     return false;
@@ -1108,19 +1114,12 @@ function normalizeModelForRuntime(
     return trimmedModel;
   }
 
-  // Mirrors normalize_llm_channel_model: Vendor model IDs keep the OpenAI gateway route.
-  if (
-    protocol === 'openai'
-    && trimmedModel.includes('/')
-    && trimmedModel.split('/', 1)[0].trim().toLowerCase() !== 'openai'
-    && isVendorModelGatewayBaseUrl(baseUrl)
-  ) {
-    return `openai/${trimmedModel}`;
-  }
-
   if (trimmedModel.includes('/')) {
     const rawPrefix = trimmedModel.split('/', 1)[0].trim();
     const lowerPrefix = rawPrefix.toLowerCase();
+    if (protocol === 'openai' && lowerPrefix !== 'openai' && isVendorModelGatewayBaseUrl(baseUrl, lowerPrefix)) {
+      return `openai/${trimmedModel}`;
+    }
     const canonicalPrefix = PROTOCOL_ALIASES[lowerPrefix] || lowerPrefix;
     const isProtocolPrefix = canonicalPrefix === protocol;
     if (isProtocolPrefix || modelProviderPrefixes.has(lowerPrefix) || modelProviderPrefixes.has(canonicalPrefix)) {

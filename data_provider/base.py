@@ -20,6 +20,7 @@ import random
 import time
 from threading import BoundedSemaphore, Event, RLock, Thread
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Optional, List, Tuple, Dict, Any
@@ -237,7 +238,7 @@ def _coerce_chip_metric(value: Any) -> Optional[float]:
         if value is None:
             return None
         numeric = float(value)
-        if np.isnan(numeric):
+        if not np.isfinite(numeric):
             return None
         return numeric
     except (TypeError, ValueError):
@@ -254,10 +255,9 @@ def _is_meaningful_chip_distribution(chip: Any) -> bool:
     return (
         avg_cost is not None
         and avg_cost > 0
-        and (
-            (concentration_90 is not None and concentration_90 >= 0)
-            or (concentration_70 is not None and concentration_70 >= 0)
-        )
+        and _coerce_chip_metric(getattr(chip, "profit_ratio", None)) is not None
+        and concentration_90 is not None and concentration_90 >= 0
+        and concentration_70 is not None and concentration_70 >= 0
     )
 
 
@@ -598,9 +598,9 @@ class BaseFetcher(ABC):
             # Step 2: 标准化列名
             df = self._normalize_data(raw_df, stock_code)
             preserved_attrs = dict(getattr(df, "attrs", {}))
-            
             # Step 3: 数据清洗
             df = self._clean_data(df)
+            preserved_attrs.update(df.attrs)
             
             # Step 4: 计算技术指标
             df = self._calculate_indicators(df)
@@ -624,6 +624,17 @@ class BaseFetcher(ABC):
             )
             raise DataFetchError(f"[{self.name}] {stock_code}: {error_reason}") from e
     
+    @staticmethod
+    def _remember_close_gaps(df: pd.DataFrame) -> None:
+        """Capture explicit gaps before an adapter drops rows, never infer them from the calendar."""
+        if "date" not in df or "close" not in df:
+            return
+        close = pd.to_numeric(df["close"], errors="coerce")
+        missing = df.loc[~(close.gt(0) & np.isfinite(close)).fillna(False), "date"]
+        if not missing.empty:
+            dates = pd.to_datetime(missing, errors="coerce").dropna().dt.date
+            df.attrs["missing_close_dates"] = frozenset(dates).union(df.attrs.get("missing_close_dates", ()))
+
     def _clean_data(self, df: pd.DataFrame) -> pd.DataFrame:
         """
         数据清洗
@@ -647,10 +658,15 @@ class BaseFetcher(ABC):
                 df[col] = pd.to_numeric(df[col], errors='coerce')
         
         # 去除关键列为空的行
+        # Keep evidence of provider-reported gaps without persisting incomplete OHLCV rows.
+        self._remember_close_gaps(df)
+        missing_close_dates = df.attrs.get("missing_close_dates")
         df = df.dropna(subset=['close', 'volume'])
         
         # 按日期升序排序
         df = df.sort_values('date', ascending=True).reset_index(drop=True)
+        if missing_close_dates:
+            df.attrs["missing_close_dates"] = missing_close_dates
         
         return df
     
@@ -697,6 +713,126 @@ class BaseFetcher(ABC):
         sleep_time = random.uniform(min_seconds, max_seconds)
         logger.debug(f"Random sleep {sleep_time:.2f}s...")
         time.sleep(sleep_time)
+
+
+def daily_history_rank(latest: date, count: int, minimum: Optional[int]) -> tuple:
+    """Prefer requested coverage, then freshness. Ordinary reads remain date-first."""
+    return min(count, minimum or 0), latest, count
+
+
+def restore_close_gaps(frame: pd.DataFrame, end: date) -> pd.DataFrame:
+    """Reinsert reported missing closes only for tools requiring continuous windows."""
+    gaps = frame.attrs.get("missing_close_dates")
+    if not gaps or "date" not in frame:
+        return frame
+    dates = pd.to_datetime(frame["date"], errors="coerce")
+    if getattr(dates.dt, "tz", None) is not None:
+        dates = dates.dt.tz_localize(None)
+    valid_rows = dates.notna()
+    normalized_gaps = set()
+    for day in gaps:
+        if isinstance(day, datetime):
+            normalized_gaps.add(day.date())
+        elif isinstance(day, date):
+            normalized_gaps.add(day)
+        else:
+            parsed = pd.to_datetime(day, errors="coerce")
+            if pd.notna(parsed):
+                normalized_gaps.add(parsed.date())
+    existing_dates = set(dates.loc[valid_rows].dt.date)
+    missing = sorted(day for day in normalized_gaps.difference(existing_dates) if day <= end)
+    if not missing:
+        return frame
+    base_frame = frame.loc[valid_rows].assign(date=dates.loc[valid_rows].dt.date)
+    restored = pd.concat([base_frame, pd.DataFrame({"date": missing})], ignore_index=True)
+    return restored.sort_values("date", kind="stable").reset_index(drop=True)
+
+
+def _valid_close_mask(frame: pd.DataFrame) -> pd.Series:
+    if "close" not in frame:
+        return pd.Series(False, index=frame.index, dtype=bool)
+    close = pd.to_numeric(frame["close"], errors="coerce")
+    return (close.gt(0) & np.isfinite(close)).fillna(False)
+
+
+def _prepare_daily_window(
+    frame: pd.DataFrame,
+    days: Optional[int],
+    end: date,
+    contiguous: bool,
+) -> Tuple[pd.DataFrame, Optional[pd.Series]]:
+    """Filter to dates <= end in chronological order and slice to the trailing window."""
+    work = restore_close_gaps(frame, end) if contiguous else frame
+    parsed_dates: Optional[pd.Series] = None
+    if "date" in work:
+        parsed = pd.to_datetime(work["date"], errors="coerce")
+        if getattr(parsed.dt, "tz", None) is not None:
+            parsed = parsed.dt.tz_localize(None)
+        mask = parsed.notna() & (parsed.dt.date <= end)
+        work = work.loc[mask]
+        parsed_dates = parsed.loc[mask]
+        if not parsed_dates.is_monotonic_increasing:
+            order = parsed_dates.argsort(kind="mergesort")
+            work = work.iloc[order]
+            parsed_dates = parsed_dates.iloc[order]
+    if days is not None:
+        work = work.tail(days)
+        if parsed_dates is not None:
+            parsed_dates = parsed_dates.tail(days)
+    return work, parsed_dates
+
+
+def latest_valid_daily_date(
+    frame: pd.DataFrame,
+    days: Optional[int],
+    end: date,
+    contiguous: bool = False,
+) -> date:
+    """Return the latest date <= end in the window with a finite positive close."""
+    if frame is None or frame.empty or "date" not in frame:
+        return date.min
+    work, parsed_dates = _prepare_daily_window(frame, days, end, contiguous)
+    if parsed_dates is None or parsed_dates.empty:
+        return date.min
+    if "close" in work:
+        valid = _valid_close_mask(work)
+        parsed_dates = parsed_dates.loc[valid]
+    if parsed_dates.empty:
+        return date.min
+    return parsed_dates.iloc[-1].date()
+
+
+def usable_daily_count(frame: pd.DataFrame, days: int, end: date, contiguous: bool) -> int:
+    """Quant filters invalid prices. MA needs an unbroken suffix ending at the latest bar."""
+    work, _ = _prepare_daily_window(frame, days, end, contiguous)
+    if "close" not in work or work.empty:
+        return 0
+    valid = _valid_close_mask(work)
+    return int(valid.iloc[::-1].cummin().sum() if contiguous else valid.sum())
+
+
+class _DailyHistoryCandidates:
+    """Keep one usable response while looking for enough bars, without mixing providers."""
+
+    def __init__(self, min_records: Optional[int], end_date: Optional[str], days: int, contiguous: bool):
+        self.minimum = min_records
+        self.end = pd.Timestamp(end_date).date() if end_date else date.max
+        self.days = days
+        self.contiguous = contiguous
+        self.best: Optional[Tuple[pd.DataFrame, str]] = None
+        self._rank = daily_history_rank(date.min, 0, self.minimum)
+
+    def consider(self, df: pd.DataFrame, source: str) -> bool:
+        if not self.minimum:
+            self.best = (df, source)
+            return True
+        latest = latest_valid_daily_date(df, self.days, self.end, self.contiguous)
+        count = usable_daily_count(df, self.days, self.end, self.contiguous)
+        rank = daily_history_rank(latest, count, self.minimum)
+        if self.best is None or rank > self._rank:
+            self.best = (df, source)
+            self._rank = rank
+        return count >= self.minimum
 
 
 class DataFetcherManager:
@@ -872,22 +1008,29 @@ class DataFetcherManager:
                 self._fetcher_call_locks[fetcher_id] = lock
             return lock
 
-    def _call_fetcher_method(self, fetcher: BaseFetcher, method_name: str, *args, **kwargs):
-        """Serialize shared fetcher state access through manager-owned per-instance locks."""
+    @contextmanager
+    def _locked_fetcher_method(self, fetcher: BaseFetcher, method_name: str):
+        """Yield the method only after the per-fetcher lock and cancellation checks."""
         method = getattr(fetcher, method_name)
         lock = self._get_fetcher_call_lock(fetcher)
         if get_current_stock_cancellation() is None:
             with lock:
-                return method(*args, **kwargs)
+                yield method
+            return
 
         raise_if_stock_cancelled()
         while not lock.acquire(timeout=0.05):
             raise_if_stock_cancelled()
         try:
             raise_if_stock_cancelled()
-            result = method(*args, **kwargs)
+            yield method
         finally:
             lock.release()
+
+    def _call_fetcher_method(self, fetcher: BaseFetcher, method_name: str, *args, **kwargs):
+        """Serialize shared fetcher state access through manager-owned per-instance locks."""
+        with self._locked_fetcher_method(fetcher, method_name) as method:
+            result = method(*args, **kwargs)
         raise_if_stock_cancelled()
         return result
 
@@ -1093,7 +1236,10 @@ class DataFetcherManager:
         start_date: Optional[str],
         end_date: Optional[str],
         days: int,
+        min_records: Optional[int] = None,
+        contiguous: bool = False,
     ) -> Tuple[pd.DataFrame, str]:
+        candidates = _DailyHistoryCandidates(min_records, end_date, days, contiguous)
         source_order = self._CN_INDEX_DAILY_SOURCE_ORDER
         fetchers_by_name = {
             fetcher.name: fetcher for fetcher in self._get_fetchers_snapshot()
@@ -1225,7 +1371,9 @@ class DataFetcherManager:
                         len(df),
                         time.time() - request_start,
                     )
-                    return df, source_name
+                    if candidates.consider(df, source_name):
+                        return df, source_name
+                    continue
 
                 reason = "empty result"
                 record_provider_run(
@@ -1280,6 +1428,8 @@ class DataFetcherManager:
                 )
                 errors.append(f"[{source_name}] ({error_type}) {error_reason}")
 
+        if candidates.best is not None:
+            return candidates.best
         logger.error(
             "[index source exhausted] %s all index daily sources failed: elapsed=%.2fs; %s",
             target.canonical_id,
@@ -2102,6 +2252,8 @@ class DataFetcherManager:
         *,
         analysis_target: Optional[AnalysisTarget] = None,
         daily_validator: Optional[Callable[[pd.DataFrame], None]] = None,
+        min_records: Optional[int] = None,
+        contiguous: bool = False,
     ) -> Tuple[pd.DataFrame, str]:
         """
         获取日线数据（自动切换数据源）
@@ -2118,6 +2270,8 @@ class DataFetcherManager:
             start_date: 开始日期
             end_date: 结束日期
             days: 获取天数
+            min_records: 可选日线目标条数，不足时继续尝试其他源，优先保留覆盖更完整的短历史，同等覆盖时取最新。
+            contiguous: 均线按连续有效收盘价计数，量化因子按窗口内有效收盘价总数计数。
             daily_validator: 可选校验回调。拿到非空结果后调用，抛异常视为该数据源
                 不适合本次消费者，继续尝试下一个源（不计入数据源健康度）。
             
@@ -2145,8 +2299,11 @@ class DataFetcherManager:
                 start_date=start_date,
                 end_date=end_date,
                 days=days,
+                min_records=min_records,
+                contiguous=contiguous,
             )
 
+        candidates = _DailyHistoryCandidates(min_records, end_date, days, contiguous)
         # Normalize code (strip SH/SZ prefix etc.)
         stock_code = normalize_stock_code(stock_code)
 
@@ -2251,7 +2408,9 @@ class DataFetcherManager:
                                 f"rows={len(df)}, elapsed={elapsed:.2f}s"
                             )
                             self._record_daily_source_success(fetcher, market)
-                            return df, fetcher.name
+                            if candidates.consider(df, fetcher.name):
+                                return df, fetcher.name
+                            break
                         duration_ms = int((time.time() - attempt_start) * 1000)
                         record_provider_run(
                             data_type="daily_data",
@@ -2288,6 +2447,8 @@ class DataFetcherManager:
                         errors.append(error_msg)
                     break
 
+            if candidates.best is not None:
+                return candidates.best
             error_summary = f"{market_label} {stock_code} 获取失败:\n" + "\n".join(errors)
             elapsed = time.time() - request_start
             logger.error(
@@ -2372,7 +2533,9 @@ class DataFetcherManager:
                         f"rows={len(df)}, elapsed={elapsed:.2f}s"
                     )
                     self._record_daily_source_success(fetcher, market)
-                    return df, fetcher.name
+                    if candidates.consider(df, fetcher.name):
+                        return df, fetcher.name
+                    continue
                 duration_ms = int((time.time() - attempt_start) * 1000)
                 record_provider_run(
                     data_type="daily_data",
@@ -2414,6 +2577,8 @@ class DataFetcherManager:
                 # 继续尝试下一个数据源
                 continue
         
+        if candidates.best is not None:
+            return candidates.best
         # 所有数据源都失败
         error_summary = f"所有数据源获取 {stock_code} 失败:\n" + "\n".join(errors)
         elapsed = time.time() - request_start
@@ -2572,19 +2737,28 @@ class DataFetcherManager:
             )
             return 0
 
-    def prefetch_daily_klines(self, stock_codes: List[str], days: int = 30) -> int:
+    def prefetch_daily_klines(
+        self,
+        stock_codes: List[str],
+        days: int = 30,
+        *,
+        end_date: Optional[str] = None,
+    ) -> int:
         """Batch-prefetch TickFlow daily K-lines without changing per-stock callers."""
         fetcher = self._get_fetcher_by_name("TickFlowFetcher", capability="daily_data")
         if fetcher is None or not hasattr(fetcher, "prefetch_daily_klines"):
             return 0
 
         try:
+            kwargs: Dict[str, Any] = {"days": days}
+            if end_date is not None:
+                kwargs["end_date"] = end_date
             return int(
                 self._call_fetcher_method(
                     fetcher,
                     "prefetch_daily_klines",
                     stock_codes,
-                    days=days,
+                    **kwargs,
                 )
                 or 0
             )
@@ -3328,7 +3502,8 @@ class DataFetcherManager:
         if is_suffix_market_symbol(stock_code, "au"):
             return None
 
-        from .realtime_types import get_chip_circuit_breaker
+        from .realtime_types import chip_error_code, fetch_chip_with_reason, get_chip_circuit_breaker
+        from src.services.run_diagnostics import record_chip_skip
         from src.config import get_config
 
         config = get_config()
@@ -3340,9 +3515,10 @@ class DataFetcherManager:
 
         circuit_breaker = get_chip_circuit_breaker()
 
-        candidate_fetchers = []
+        pending_failure: Optional[Dict[str, Any]] = None
         # 直接遍历管理器已经按 priority 排好序的数据源列表
-        for fetcher in self._get_fetchers_snapshot():
+        providers = self._get_fetchers_snapshot()
+        for fetcher in providers:
             # 只处理实现了筹码分布逻辑的数据源
             if not hasattr(fetcher, 'get_chip_distribution'):
                 continue
@@ -3351,29 +3527,80 @@ class DataFetcherManager:
             # 动态生成熔断器的 key，例如 "TushareFetcher" -> "tushare_chip"
             source_key = f"{fetcher_name.replace('Fetcher', '').lower()}_chip"
 
-            # 检查熔断器状态
-            if not circuit_breaker.is_available(source_key):
+            # 取消时先在循环外结算上一源，不能为尚未尝试的备用源占用探测名额。
+            if is_current_stock_cancelled():
+                break
+            reservation_token = object()
+            if not circuit_breaker.is_available(source_key, probe_token=reservation_token):
+                record_chip_skip(fetcher_name, "CircuitOpen")
                 logger.debug(f"[circuit breaker] {fetcher_name} chip endpoint is open, trying next")
                 continue
+            if is_current_stock_cancelled():
+                circuit_breaker.release_unused_probe(source_key, reservation_token)
+                break
 
-            candidate_fetchers.append((fetcher, fetcher_name, source_key))
-
-        for index, (fetcher, fetcher_name, source_key) in enumerate(candidate_fetchers):
-            fallback_to = (
-                candidate_fetchers[index + 1][1]
-                if index + 1 < len(candidate_fetchers)
-                else None
-            )
-            attempt_start = time.time()
+            probe_token = reservation_token
+            started = False
+            attempt_start = 0.0
             try:
-                record_provider_run_started(
-                    data_type="chip",
-                    provider=fetcher_name,
-                    operation="get_chip_distribution",
-                )
-                chip = self._call_fetcher_method(fetcher, 'get_chip_distribution', stock_code)
+                with self._locked_fetcher_method(fetcher, 'get_chip_distribution') as fetch_chip:
+                    # 排队时的准入不能授权实际调用；等待期间来源可能已换轮次。
+                    probe_token = circuit_breaker.acquire_for_call(source_key, probe_token)
+                    raise_if_stock_cancelled()
+                    if probe_token is None:
+                        # 还没开始调用，不记录这个源，也不改写上一笔的 fallback_to。
+                        continue
+
+                    # 只有真正轮到这个源、并且拿到当前轮次的准入后才开始诊断。
+                    if pending_failure is not None:
+                        record_provider_run(**pending_failure, fallback_to=fetcher_name)
+                        pending_failure = None
+                    attempt_start = time.time()
+                    record_provider_run_started(
+                        data_type="chip",
+                        provider=fetcher_name,
+                        operation="get_chip_distribution",
+                    )
+                    started = True
+
+                    # 同步事件回调也可能取消请求或改变熔断状态；调用前再原子复核一次。
+                    raise_if_stock_cancelled()
+                    probe_token = circuit_breaker.acquire_for_call(source_key, probe_token)
+                    if probe_token is None:
+                        pending_failure = dict(
+                            data_type="chip", provider=fetcher_name, operation="get_chip_distribution",
+                            success=False, latency_ms=int((time.time() - attempt_start) * 1000),
+                            error_type="CircuitOpen", error_message="Chip source unavailable before dispatch",
+                            record_count=0,
+                        )
+                        continue
+                    raise_if_stock_cancelled()
+
+                    # 在释放实例锁前更新熔断状态，让下一个排队者看到本次结果。
+                    # 熔断器的全局锁不覆盖数据源调用。
+                    try:
+                        chip, reason = fetch_chip_with_reason(fetch_chip, stock_code)
+                        raise_if_stock_cancelled()
+                        usable = _is_meaningful_chip_distribution(chip)
+                    except Exception as exc:
+                        if is_current_stock_cancelled():
+                            circuit_breaker.record_inconclusive(source_key, probe_token=probe_token)
+                        else:
+                            code = chip_error_code(exc)
+                            circuit_breaker.record_failure(
+                                source_key, code, probe_token=probe_token,
+                                cooldown_seconds=60 if code == "ConnectionFailure" else None,
+                            )
+                        raise
+                    if usable:
+                        circuit_breaker.record_success(source_key, probe_token=probe_token)
+                    elif reason == "ConnectionFailure":
+                        circuit_breaker.record_failure(source_key, reason, probe_token=probe_token, cooldown_seconds=60)
+                    else:
+                        circuit_breaker.record_inconclusive(source_key, probe_token=probe_token)
+
                 latency_ms = int((time.time() - attempt_start) * 1000)
-                if _is_meaningful_chip_distribution(chip):
+                if usable:
                     record_provider_run(
                         data_type="chip",
                         provider=fetcher_name,
@@ -3382,19 +3609,17 @@ class DataFetcherManager:
                         latency_ms=latency_ms,
                         record_count=1,
                     )
-                    circuit_breaker.record_success(source_key)
                     logger.info(f"[chip distribution] {stock_code} fetched (source: {fetcher_name})")
                     return chip
                 else:
-                    record_provider_run(
+                    pending_failure = dict(
                         data_type="chip",
                         provider=fetcher_name,
                         operation="get_chip_distribution",
                         success=False,
                         latency_ms=latency_ms,
-                        error_type="empty",
-                        error_message="empty or incomplete chip distribution",
-                        fallback_to=fallback_to,
+                        error_type=reason,
+                        error_message="empty or incomplete chip distribution" if reason == "empty" else reason,
                         record_count=0,
                     )
                     if chip is not None:
@@ -3402,14 +3627,27 @@ class DataFetcherManager:
                             "[chip distribution] %s returned incomplete or placeholder fields, trying next source",
                             fetcher_name,
                         )
-                    # 空结果或占位结果：释放 HALF_OPEN 探测名额，避免卡死
-                    circuit_breaker.record_inconclusive(source_key)
             except Exception as e:
+                # 已发出调用的标识在锁内已结算；这里仅归还尚未使用的名额。
+                if probe_token is not None:
+                    circuit_breaker.release_unused_probe(source_key, probe_token)
                 if is_current_stock_cancelled():
-                    circuit_breaker.record_inconclusive(source_key)
+                    if not started:
+                        # 等锁时取消：没有开始这个源，只结算上一笔待回退的诊断。
+                        break
+                    record_provider_run(
+                        data_type="chip", provider=fetcher_name, operation="get_chip_distribution",
+                        success=False, latency_ms=int((time.time() - attempt_start) * 1000),
+                        error_type="CancelledError", error_message="Stock analysis cancelled",
+                    )
                     raise_if_stock_cancelled()
-                error_type, error_reason = summarize_exception(e)
-                record_provider_run(
+                if not started:
+                    raise
+                error_type = type(e).__name__
+                error_reason = chip_error_code(e)
+                if error_reason == "ConnectionFailure":
+                    error_type = error_reason
+                pending_failure = dict(
                     data_type="chip",
                     provider=fetcher_name,
                     operation="get_chip_distribution",
@@ -3417,12 +3655,19 @@ class DataFetcherManager:
                     latency_ms=int((time.time() - attempt_start) * 1000),
                     error_type=error_type,
                     error_message=error_reason,
-                    fallback_to=fallback_to,
                 )
-                logger.warning(f"[chip distribution] {fetcher_name} failed to fetch {stock_code}: {e}")
-                circuit_breaker.record_failure(source_key, str(e))
-                continue
+                logger.warning("Chip provider %s failed for %s (%s)", fetcher_name, stock_code, error_type)
 
+        if pending_failure is not None:
+            record_provider_run(**pending_failure)
+        raise_if_stock_cancelled()
+        mx_key = getattr(config, "mx_apikey", None)
+        if (
+            (not isinstance(mx_key, str) or not mx_key.strip())
+            and not any(provider.name == "MiaoxiangFetcher" for provider in providers)
+            and _market_tag(stock_code) == "cn"
+        ):
+            record_chip_skip("MiaoxiangFetcher", "NotConfigured")
         logger.warning(f"[chip distribution] {stock_code} all sources failed")
         return None
 

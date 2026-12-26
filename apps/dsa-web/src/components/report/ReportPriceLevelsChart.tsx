@@ -12,6 +12,9 @@ import {
   Tooltip,
   XAxis,
   YAxis,
+  usePlotArea,
+  useXAxisScale,
+  useYAxisScale,
 } from 'recharts';
 import type { StockHistoryResponse, StockKLineItem } from '../../api/stocks';
 import type { ReportLanguage, ReportStrategy } from '../../types/analysis';
@@ -20,6 +23,8 @@ import {
   enrichBarsWithMovingAverages,
   formatChartAxisPrice,
   formatChartDisplayPrice,
+  formatChartDetailAxisPrice,
+  getFocusedPriceDomain,
   parseStrategyPriceLevel,
   type PriceChartDatum,
 } from '../../utils/priceChart';
@@ -44,7 +49,131 @@ interface MergedReferenceLine {
   stroke: string;
   strokeDasharray: string;
   label: string;
-  position: 'insideTopRight' | 'insideBottomRight' | 'insideTopLeft';
+}
+
+const DEFAULT_RIGHT_MARGIN = 16;
+const LABEL_GAP = 16;
+const LABEL_EDGE = 8;
+const LABEL_LEADER_WIDTH = 16;
+
+function PriceReferenceLines({ lines }: { lines: MergedReferenceLine[] }) {
+  const scale = useYAxisScale();
+  // A linear scale can place distinct prices less than one stroke-width apart.
+  // Interleave dashes for physically overlapping strokes instead of moving the
+  // prices or letting whichever line is rendered last hide the other.
+  const groups: Array<Array<{ price: number; pixel: number }>> = [];
+  if (scale) {
+    const positions = lines.flatMap(({ y }) => {
+      const pixel = scale(y);
+      return typeof pixel === 'number' && Number.isFinite(pixel) ? [{ price: y, pixel }] : [];
+    }).sort((left, right) => left.pixel - right.pixel);
+    for (const point of positions) {
+      const last = groups[groups.length - 1];
+      if (last && point.pixel - last[last.length - 1].pixel < 2) last.push(point);
+      else groups.push([point]);
+    }
+  }
+  const dashStyles = new Map<number, { array: string; offset: number }>();
+  for (const group of groups) {
+    if (group.length < 2) continue;
+    group.forEach(({ price }, index) => {
+      // Equal length periods with disjoint 4px painted intervals (and a 1px
+      // gap) keep every color visible along the same true vertical coordinate.
+      dashStyles.set(price, { array: `4 ${group.length * 5 - 4}`, offset: -index * 5 });
+    });
+  }
+  return (
+    <>
+      {lines.map((line) => {
+        const style = dashStyles.get(line.y);
+        return (
+          <ReferenceLine
+            key={line.y}
+            y={line.y}
+            stroke={line.stroke}
+            strokeWidth={line.strokeDasharray ? 1.25 : 2}
+            strokeDasharray={style?.array ?? line.strokeDasharray}
+            strokeDashoffset={style?.offset}
+            strokeLinecap="butt"
+          />
+        );
+      })}
+    </>
+  );
+}
+
+function PriceLevelLabels({ lines }: { lines: MergedReferenceLine[] }) {
+  const plot = usePlotArea();
+  const scale = useYAxisScale();
+  if (!plot || !scale) return null;
+
+  const anchors = [...lines].sort((a, b) => b.y - a.y).flatMap((line) => {
+    const anchorY = scale(line.y);
+    return anchorY == null ? [] : [{ ...line, anchorY }];
+  });
+  const top = plot.y + LABEL_EDGE;
+  const bottom = plot.y + plot.height - LABEL_EDGE;
+  if (bottom - top < (anchors.length - 1) * LABEL_GAP) return null;
+
+  const right = plot.x + plot.width;
+  const labels: Array<(typeof anchors)[number] & { labelY: number }> = [];
+  let previousY = top - LABEL_GAP;
+  for (const [index, line] of anchors.entries()) {
+    // Reserve room below; keeping price order also keeps the leaders from crossing.
+    const lastAvailableY = bottom - (anchors.length - 1 - index) * LABEL_GAP;
+    const labelY = Math.min(lastAvailableY, Math.max(line.anchorY, previousY + LABEL_GAP));
+    labels.push({ ...line, labelY });
+    previousY = labelY;
+  }
+
+  return (
+    <g pointerEvents="none">
+      {labels.map(({ label, stroke, y, anchorY, labelY }) => (
+        <g key={y} data-testid={`level-label-${y}`}>
+          <path
+            d={`M ${right} ${anchorY} L ${right + 3} ${anchorY} L ${right + 12} ${labelY} H ${right + LABEL_LEADER_WIDTH - 1}`}
+            fill="none"
+            stroke={stroke}
+          />
+          <text
+            x={right + LABEL_LEADER_WIDTH + 2}
+            y={labelY}
+            dy="0.35em"
+            fill={stroke}
+            fontSize={10}
+          >
+            {label}
+          </text>
+        </g>
+      ))}
+    </g>
+  );
+}
+
+interface OffScalePrice {
+  date: string;
+  direction: 'high' | 'low';
+  label: string;
+}
+
+function OffScaleMarkers({ prices }: { prices: OffScalePrice[] }) {
+  const plot = usePlotArea();
+  const xScale = useXAxisScale();
+  if (!plot || !xScale) return null;
+  return <g>
+    {prices.map(({ date, direction, label }) => {
+      const x = xScale(date);
+      if (typeof x !== 'number' || !Number.isFinite(x)) return null;
+      const high = direction === 'high';
+      const y = high ? plot.y : plot.y + plot.height;
+      const baseY = y + (high ? 9 : -9);
+      return <g key={date + direction} data-testid="price-offscale-marker" aria-label={label}>
+        <path d={`M ${x} ${y} L ${x - 4} ${baseY} L ${x + 4} ${baseY} Z`}
+          fill="#f59e0b" stroke="#92400e" strokeWidth={0.75} />
+        <title>{label}</title>
+      </g>;
+    })}
+  </g>;
 }
 
 type WindowLimit = 20 | 40 | 60 | 0;
@@ -255,6 +384,10 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
   const [showMa60, setShowMa60] = useState<boolean>(false);
   const [showBoll, setShowBoll] = useState<boolean>(false);
   const [subPanel, setSubPanel] = useState<SubPanelMode>('none');
+  const [chartWidth, setChartWidth] = useState(0);
+  const [detailHidden, setDetailHidden] = useState(false);
+  const [fullOverviewRange, setFullOverviewRange] = useState(false);
+  const [detailChartWidth, setDetailChartWidth] = useState(0);
 
   const text = getReportText(language).priceLevelsChart;
   const qText = getQuantChartText(language);
@@ -302,7 +435,6 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
       tag: string;
       stroke: string;
       strokeDasharray: string;
-      position: 'insideTopRight' | 'insideBottomRight' | 'insideTopLeft';
       priority: number;
     }> = [];
     if (takeProfit != null) {
@@ -311,7 +443,6 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
         tag: text.takeProfitLine,
         stroke: '#10b981',
         strokeDasharray: '4 4',
-        position: 'insideTopRight',
         priority: 3,
       });
     }
@@ -321,7 +452,6 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
         tag: text.idealBuyLine,
         stroke: '#0ea5e9',
         strokeDasharray: '4 4',
-        position: 'insideBottomRight',
         priority: 2,
       });
     }
@@ -331,7 +461,6 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
         tag: text.secondaryBuyLine,
         stroke: '#f59e0b',
         strokeDasharray: '3 3',
-        position: 'insideTopLeft',
         priority: 1,
       });
     }
@@ -341,28 +470,26 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
         tag: text.stopLossLine,
         stroke: '#f43f5e',
         strokeDasharray: '5 3',
-        position: 'insideBottomRight',
         priority: 4,
       });
     }
 
+    // A near price is not the same price. Keep both charts and their labels exact.
     const groups: Array<{
       y: number;
       tags: string[];
       stroke: string;
       strokeDasharray: string;
-      position: 'insideTopRight' | 'insideBottomRight' | 'insideTopLeft';
       priority: number;
     }> = [];
 
     for (const item of candidates) {
-      const existing = groups.find((g) => Math.abs(g.y - item.y) < 1e-6);
+      const existing = groups.find((g) => g.y === item.y);
       if (existing) {
         existing.tags.push(item.tag);
         if (item.priority > existing.priority) {
           existing.stroke = item.stroke;
           existing.strokeDasharray = item.strokeDasharray;
-          existing.position = item.position;
           existing.priority = item.priority;
         }
       } else {
@@ -371,7 +498,6 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
           tags: [item.tag],
           stroke: item.stroke,
           strokeDasharray: item.strokeDasharray,
-          position: item.position,
           priority: item.priority,
         });
       }
@@ -381,25 +507,43 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
       y: g.y,
       stroke: g.stroke,
       strokeDasharray: g.strokeDasharray,
-      position: g.position,
       label: `${g.tags.join('/')} ${g.y}`,
     }));
   }, [idealBuy, secondaryBuy, stopLoss, takeProfit, text]);
 
-  const yDomain = useMemo<[number, number]>(() => {
-    const vals: number[] = [];
-    for (const d of data) {
-      vals.push(d.low, d.high, d.close);
-      if (!isUnadjusted) {
-        if (d.ma5 != null) vals.push(d.ma5);
-        if (d.ma20 != null) vals.push(d.ma20);
-        if (showMa60 && d.ma60 != null) vals.push(d.ma60);
-        if (showBoll) {
-          if (d.bollUpper != null) vals.push(d.bollUpper);
-          if (d.bollLower != null) vals.push(d.bollLower);
-        }
-      }
+  // Budget up to one font-size per character (including CJK), plus leader and edge padding.
+  const labelGutter = Math.max(0, ...referenceLines.map(({ label }) => label.length * 10))
+    + LABEL_LEADER_WIDTH + LABEL_EDGE;
+  // In very narrow charts, keep room for the plot; the existing chips still show every level.
+
+  const activeOverlays = useMemo(() => {
+    if (isUnadjusted) return [];
+    // One source of truth for rendering and both Y-axis modes.
+    const overlays: Array<{
+      key: 'ma5' | 'ma20' | 'ma60' | 'bollUpper' | 'bollLower';
+      name: string;
+      preserveAll: boolean;
+      stroke: string;
+      strokeWidth: number;
+      strokeDasharray?: string;
+    }> = [
+      { key: 'ma5', name: 'MA5', preserveAll: false, stroke: '#f59e0b', strokeWidth: 1.35 },
+      { key: 'ma20', name: 'MA20', preserveAll: false, stroke: '#a78bfa', strokeWidth: 1.35 },
+    ];
+    if (showMa60) overlays.push({ key: 'ma60', name: 'MA60', preserveAll: true, stroke: '#f472b6', strokeWidth: 1.35 });
+    if (showBoll) {
+      overlays.push({ key: 'bollUpper', name: qText.bollUpper, preserveAll: true, stroke: '#22d3ee', strokeWidth: 1.1, strokeDasharray: '3 3' });
+      overlays.push({ key: 'bollLower', name: qText.bollLower, preserveAll: true, stroke: '#22d3ee', strokeWidth: 1.1, strokeDasharray: '3 3' });
     }
+    return overlays.map(overlay => ({
+      ...overlay,
+      values: data.map(d => d[overlay.key]).filter((v): v is number => v != null && Number.isFinite(v)),
+    }));
+  }, [data, showMa60, showBoll, isUnadjusted, qText.bollUpper, qText.bollLower]);
+
+  const yDomain = useMemo<[number, number]>(() => {
+    const vals = data.flatMap(d => [d.low, d.high, d.close]);
+    for (const overlay of activeOverlays) vals.push(...overlay.values);
     for (const lvl of [idealBuy, secondaryBuy, stopLoss, takeProfit]) {
       if (lvl != null) vals.push(lvl);
     }
@@ -412,10 +556,46 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
       Math.max(minVal, maxVal) * 0.015,
       maxVal < 1 ? 0.0002 : 0.01,
     );
-    const lower = Math.max(0, Number((minVal - pad).toFixed(decimals)));
+    const paddedLower = Number((minVal - pad).toFixed(decimals));
+    const lower = minVal < 0 ? paddedLower : Math.max(0, paddedLower);
     const upper = Number((maxVal + pad).toFixed(decimals));
     return [lower, upper > lower ? upper : Number((lower + (maxVal < 1 ? 0.0004 : 0.02)).toFixed(decimals))];
-  }, [data, idealBuy, secondaryBuy, stopLoss, takeProfit, showMa60, showBoll, isUnadjusted]);
+  }, [data, idealBuy, secondaryBuy, stopLoss, takeProfit, activeOverlays]);
+
+  const focusedDomain = useMemo(
+    () => getFocusedPriceDomain(data, referenceLines.map(line => line.y), yDomain, activeOverlays),
+    [data, referenceLines, yDomain, activeOverlays],
+  );
+  const fullForOverlays = focusedDomain === null && activeOverlays.length > 0
+    && getFocusedPriceDomain(data, referenceLines.map(line => line.y), yDomain) !== null;
+  const isFocused = focusedDomain !== null && !fullOverviewRange;
+  const overviewDomain = isFocused ? focusedDomain : yDomain;
+  const clippedOverlays = isFocused ? activeOverlays.flatMap(overlay => {
+    const count = overlay.values.filter(value => value < overviewDomain[0] || value > overviewDomain[1]).length;
+    return count > 0 ? [`${overlay.name} (${count}/${overlay.values.length})`] : [];
+  }) : [];
+  const overviewAxisFormatter = isFocused
+    ? (value: number) => formatChartDetailAxisPrice(value, overviewDomain)
+    : formatChartAxisPrice;
+  const overviewAxisWidth = isFocused
+    ? Math.max(54, ...overviewDomain.map(value => overviewAxisFormatter(value).length * 7 + 12))
+    : 54;
+  const showLevelLabels = referenceLines.length > 0 && chartWidth - labelGutter - overviewAxisWidth >= 90;
+  const rightMargin = showLevelLabels ? labelGutter : DEFAULT_RIGHT_MARGIN;
+  // Mark every session with an off-axis close or intraday extreme. The marker
+  // denotes direction, not a clamped price; the key gives original values.
+  const offScalePrices: OffScalePrice[] = isFocused ? data.flatMap(d => {
+    const result: OffScalePrice[] = [];
+    for (const direction of ['high', 'low'] as const) {
+      const boundary = overviewDomain[direction === 'high' ? 1 : 0];
+      const outside = (value: number) => direction === 'high' ? value > boundary : value < boundary;
+      const values: string[] = [];
+      if (d.hasValidRange !== false && outside(d[direction])) values.push(`${direction === 'high' ? text.offScaleHigh : text.offScaleLow} ${d[direction]}`);
+      if (outside(d.close)) values.push(`${text.close} ${d.close}`);
+      if (values.length) result.push({ date: d.date, direction, label: `${d.date}: ${values.join(' · ')}` });
+    }
+    return result;
+  }) : [];
 
   const reportDay = useMemo(() => extractIsoDate(reportDate), [reportDate]);
   const { isHistoricalBeforeWindow, reportMarkerDate } = useMemo(() => {
@@ -462,6 +642,47 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
   }
 
   const latest = data[data.length - 1];
+  // Keep the historical series and all its indicators on their original axis.
+  // A second, linear price scale is useful only when the latest close and levels
+  // occupy a small part of that axis and at least two distinct prices are crowded.
+  const detailLines = referenceLines.map((line) => ({ ...line }));
+  const sameClose = detailLines.find((line) => line.y === latest.close);
+  if (sameClose) {
+    sameClose.label = `${text.latestClose}/${sameClose.label}`;
+  } else {
+    detailLines.push({
+      y: latest.close,
+      stroke: '#64748b',
+      strokeDasharray: '',
+      label: `${text.latestClose} ${latest.close}`,
+    });
+  }
+  const detailPrices = detailLines.map(({ y }) => y).sort((a, b) => a - b);
+  const detailMin = detailPrices[0];
+  const detailMax = detailPrices[detailPrices.length - 1];
+  const detailSpan = detailMax - detailMin;
+  const overviewSpan = yDomain[1] - yDomain[0];
+  const minGap = Math.min(...detailPrices.slice(1).map((price, index) => price - detailPrices[index]));
+  // With the 232px overview, a gap below 3.5% of its range is only a few plot pixels.
+  // Avoid a second chart unless its range would actually improve separation.
+  const detailAvailable = referenceLines.length >= 2 && detailSpan > 0
+    && detailSpan <= overviewSpan * 0.35 && minGap <= overviewSpan * 0.035;
+  // Pad the cluster, not the absolute asset price: a fixed percentage of the
+  // price can erase the separation between nearby levels. Use only enough
+  // floating-point headroom to keep the outer lines inside the plot.
+  const detailPad = Math.max(detailSpan * 0.12, detailMax * Number.EPSILON, Number.MIN_VALUE);
+  const detailDomain: [number, number] = [Math.max(0, detailMin - detailPad), detailMax + detailPad];
+  const detailLabelGutter = Math.max(...detailLines.map(({ label }) => label.length * 10))
+    + LABEL_LEADER_WIDTH + LABEL_EDGE;
+  const detailAxisFormatter = (value: number) => formatChartDetailAxisPrice(value, detailDomain);
+  const detailAxisWidth = Math.max(54, ...detailDomain.map((value) => detailAxisFormatter(value).length * 7 + 12));
+  const showDetailLabels = detailChartWidth - detailLabelGutter - detailAxisWidth >= 90;
+  // A compact numbered leader identifies the exact line even without color.
+  // Keep all labels (including merged close/strategy identities) in a wrapping key.
+  const numberedDetailLines = [...detailLines].sort((a, b) => b.y - a.y)
+    .map((line, index) => ({ ...line, number: String(index + 1) }));
+  const compactDetailLines = numberedDetailLines.map((line) => ({ ...line, label: line.number }));
+  const compactDetailGutter = LABEL_LEADER_WIDTH + LABEL_EDGE + 10;
   const historicalHint = isHistoricalBeforeWindow && !priceScaleMismatch && referenceLines.length > 0 && reportDay
     ? text.historicalOverlayHint
       .replace('{date}', reportDay)
@@ -722,12 +943,26 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
         </p>
       ) : null}
 
-      <div className="h-[232px] w-full">
-        <ResponsiveContainer width="100%" height="100%">
+      {focusedDomain ? (
+        <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-[10px] text-secondary-text">
+          <span>{isFocused ? text.focusedRangeNotice : text.fullRangeNotice}
+            {clippedOverlays.length > 0 ? ` · ${text.clippedOverlays}: ${clippedOverlays.join(', ')}` : null}
+          </span>
+          <button type="button" className={toolbarBtnClass(isFocused)}
+            onClick={() => setFullOverviewRange(isFocused)}>
+            {isFocused ? text.showFullPriceRange : text.focusPriceRange}
+          </button>
+        </div>
+      ) : fullForOverlays ? (
+        <p className="mb-1 text-[10px] text-secondary-text">{text.fullRangeForOverlays}</p>
+      ) : null}
+
+      <div data-testid="price-level-overview" className="h-[232px] w-full">
+        <ResponsiveContainer width="100%" height="100%" onResize={setChartWidth}>
           <ComposedChart
             data={data}
             syncId={subPanel !== 'none' ? syncId : undefined}
-            margin={{ top: 10, right: 16, bottom: 4, left: 2 }}
+            margin={{ top: 10, right: rightMargin, bottom: 4, left: 2 }}
           >
             <defs>
               <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
@@ -746,12 +981,13 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
               minTickGap={20}
             />
             <YAxis
-              domain={yDomain}
+              domain={overviewDomain}
+              allowDataOverflow={isFocused}
               tick={{ fontSize: 10, fill: '#94a3b8' }}
-              tickFormatter={formatChartAxisPrice}
+              tickFormatter={overviewAxisFormatter}
               axisLine={false}
               tickLine={false}
-              width={54}
+              width={overviewAxisWidth}
             />
             <Tooltip
               content={<LevelsTooltip closeLabel={text.close} highLowLabel={text.highLow} qText={qText} isUnadjusted={isUnadjusted} />}
@@ -774,86 +1010,35 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
               fill={`url(#${gradientId})`}
               isAnimationActive={false}
             />
-            {!isUnadjusted ? (
+            {activeOverlays.map(overlay => (
               <Line
+                key={overlay.key}
                 type="monotone"
-                dataKey="ma5"
-                name="MA5"
-                stroke="#f59e0b"
-                strokeWidth={1.35}
+                dataKey={overlay.key}
+                name={overlay.name}
+                stroke={overlay.stroke}
+                strokeDasharray={overlay.strokeDasharray}
+                strokeWidth={overlay.strokeWidth}
                 dot={false}
                 connectNulls={false}
                 isAnimationActive={false}
-              />
-            ) : null}
-            {!isUnadjusted ? (
-              <Line
-                type="monotone"
-                dataKey="ma20"
-                name="MA20"
-                stroke="#a78bfa"
-                strokeWidth={1.35}
-                dot={false}
-                connectNulls={false}
-                isAnimationActive={false}
-              />
-            ) : null}
-            {!isUnadjusted && showMa60 ? (
-              <Line
-                type="monotone"
-                dataKey="ma60"
-                name="MA60"
-                stroke="#f472b6"
-                strokeWidth={1.35}
-                dot={false}
-                connectNulls={false}
-                isAnimationActive={false}
-              />
-            ) : null}
-            {!isUnadjusted && showBoll ? (
-              <Line
-                type="monotone"
-                dataKey="bollUpper"
-                name={qText.bollUpper}
-                stroke="#22d3ee"
-                strokeDasharray="3 3"
-                strokeWidth={1.1}
-                dot={false}
-                connectNulls={false}
-                isAnimationActive={false}
-              />
-            ) : null}
-            {!isUnadjusted && showBoll ? (
-              <Line
-                type="monotone"
-                dataKey="bollLower"
-                name={qText.bollLower}
-                stroke="#22d3ee"
-                strokeDasharray="3 3"
-                strokeWidth={1.1}
-                dot={false}
-                connectNulls={false}
-                isAnimationActive={false}
-              />
-            ) : null}
-            {referenceLines.map((line) => (
-              <ReferenceLine
-                key={`${line.y}-${line.label}`}
-                y={line.y}
-                stroke={line.stroke}
-                strokeWidth={1.25}
-                strokeDasharray={line.strokeDasharray}
-                label={{
-                  value: line.label,
-                  position: line.position,
-                  fill: line.stroke,
-                  fontSize: 10,
-                }}
               />
             ))}
+            <PriceReferenceLines lines={referenceLines} />
+            {showLevelLabels ? <PriceLevelLabels lines={referenceLines} /> : null}
+            {offScalePrices.length > 0 ? <OffScaleMarkers prices={offScalePrices} /> : null}
           </ComposedChart>
         </ResponsiveContainer>
       </div>
+
+      {offScalePrices.length > 0 ? (
+        <ul data-testid="price-offscale-key" aria-label={text.offScalePrices}
+          className="mb-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] font-mono text-secondary-text">
+          {offScalePrices.map(price => <li key={price.date + price.direction}>
+            <span className="text-amber-500">{price.direction === 'high' ? '▲' : '▼'}</span> {price.label}
+          </li>)}
+        </ul>
+      ) : null}
 
       {subPanel !== 'none' && subPanelMeta ? (
         <div
@@ -879,7 +1064,7 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
             </p>
           ) : (
             <ResponsiveContainer width="100%" height="100%">
-              <ComposedChart data={data} syncId={syncId} margin={{ top: 6, right: 16, bottom: 2, left: 2 }}>
+              <ComposedChart data={data} syncId={syncId} margin={{ top: 6, right: rightMargin, bottom: 2, left: 2 }}>
                 <CartesianGrid vertical={false} stroke="rgba(148, 163, 184, 0.12)" strokeDasharray="3 3" />
                 <XAxis
                   dataKey="date"
@@ -895,7 +1080,7 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
                   tick={{ fontSize: 9, fill: '#94a3b8' }}
                   axisLine={false}
                   tickLine={false}
-                  width={54}
+                  width={overviewAxisWidth}
                 />
                 <Tooltip content={<QuantSubPanelTooltip subPanel={subPanel} />} />
                 {subPanel === 'rsi' ? (
@@ -990,6 +1175,57 @@ export const ReportPriceLevelsChart: React.FC<ReportPriceLevelsChartProps> = ({
           )}
         </div>
       ) : null}
+
+      {detailAvailable ? (
+        <section className="mt-2 rounded-lg border border-border/60 bg-background/30 px-2 py-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+            <span className="font-medium text-secondary-text">{text.detailTitle}</span>
+            <button
+              type="button"
+              aria-expanded={!detailHidden}
+              aria-controls={`price-detail-${gradientId}`}
+              className={toolbarBtnClass(!detailHidden)}
+              onClick={() => setDetailHidden((previous) => !previous)}
+            >
+              {detailHidden ? text.showDetail : (isFocused ? text.hideDetail : text.fullRangeOnly)}
+            </button>
+          </div>
+          {!detailHidden ? (
+            <div id={`price-detail-${gradientId}`} className="w-full">
+              <div data-testid="price-level-detail" className="h-[170px] w-full">
+                <ResponsiveContainer width="100%" height="100%" onResize={setDetailChartWidth}>
+                  <ComposedChart data={[latest]} margin={{ top: 8, right: showDetailLabels ? detailLabelGutter : compactDetailGutter, bottom: 8, left: 2 }}>
+                    <CartesianGrid vertical={false} stroke="rgba(148, 163, 184, 0.14)" strokeDasharray="3 3" />
+                    <XAxis hide dataKey="date" />
+                    <YAxis
+                      domain={detailDomain}
+                      allowDataOverflow
+                      tick={{ fontSize: 10, fill: '#94a3b8' }}
+                      tickFormatter={detailAxisFormatter}
+                      axisLine={false}
+                      tickLine={false}
+                      width={detailAxisWidth}
+                    />
+                    <PriceReferenceLines lines={detailLines} />
+                    <PriceLevelLabels lines={showDetailLabels ? detailLines : compactDetailLines} />
+                  </ComposedChart>
+                </ResponsiveContainer>
+              </div>
+              {!showDetailLabels ? (
+                <ul data-testid="price-detail-legend" className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-secondary-text">
+                  {numberedDetailLines.map(({ y, number, label }) => (
+                    <li key={y} className="flex min-w-0 items-baseline gap-1">
+                      <span data-testid="detail-marker-number" className="shrink-0 rounded border border-border px-1 font-mono text-foreground">{number}</span>
+                      <span className="break-words">{label}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          ) : null}
+        </section>
+      ) : null}
+
     </div>
   );
 };
