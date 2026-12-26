@@ -45,6 +45,7 @@ const TEXT = {
     issues: '异常',
     gaps: '缺少记录',
     incomplete: '记录不完整',
+    missingNews: '（初始输入没有新闻，后续是否补充未记录）',
     input: { available: '已进入分析', missing: '未进入分析', not_supported: '不支持此项', fetch_failed: '获取失败，未进入分析', partial: '部分输入', fallback: '备用数据', stale: '数据过期', estimated: '估算数据', unknown: '未记录输入情况' },
     advanced: '高级字段',
     copy: '复制排障信息',
@@ -75,6 +76,7 @@ const TEXT = {
     issues: 'Issues',
     gaps: 'Missing records',
     incomplete: 'Incomplete records',
+    missingNews: 'The initial input had no news. Later additions were not tracked.',
     input: { available: 'Included', missing: 'Not included', not_supported: 'Unsupported', fetch_failed: 'Fetch failed, not included', partial: 'Partial input', fallback: 'Fallback data', stale: 'Stale data', estimated: 'Estimated data', unknown: 'Input not recorded' },
     advanced: 'Advanced Fields',
     copy: 'Copy diagnostics',
@@ -105,6 +107,7 @@ const TEXT = {
     issues: '이상',
     gaps: '기록 누락',
     incomplete: '기록 불완전',
+    missingNews: '초기 입력에 뉴스가 없었으며 이후 추가 여부는 기록되지 않았습니다.',
     input: { available: '분석에 포함', missing: '분석에 미포함', not_supported: '지원 안 됨', fetch_failed: '수집 실패로 미포함', partial: '일부 입력', fallback: '대체 데이터', stale: '오래된 데이터', estimated: '추정 데이터', unknown: '입력 기록 없음' },
     advanced: '고급 필드',
     copy: '진단 정보 복사',
@@ -147,7 +150,6 @@ const COMPONENT_STATUS_STYLE: Record<RunDiagnosticComponentStatus, { variant: Ba
 const INPUT_KEYS: Record<string, string> = {
   realtime_quote: 'quote',
   daily_data: 'daily_bars',
-  news: 'news',
   chip: 'chip',
 };
 
@@ -425,8 +427,13 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
             <div className="divide-y divide-current/10">
               {components.length > 0 ? components.map((component) => {
                 const inputKey = INPUT_KEYS[component.key];
-                const status = inputBlocks?.find((block) => block.key === inputKey)?.status
-                  ?? component.details?.analysisInputStatus ?? component.details?.analysis_input_status;
+                const details = component.details;
+                const recorded = details?.analysisInputStatus ?? details?.analysis_input_status;
+                const status = inputBlocks?.find((block) => block.key === inputKey)?.status ?? recorded;
+                // Agent searches can run after the input snapshot. Keep the run's news
+                // diagnosis authoritative, including when it confirms later delivery.
+                const missingNews = component.key === 'news' && component.status === 'degraded'
+                  && recorded === 'missing' && !(details?.evidenceScope ?? details?.evidence_scope);
                 const inputStatus = typeof status === 'string' && Object.hasOwn(text.input, status)
                   ? text.input[status as keyof typeof text.input] : text.input.unknown;
                 const componentStyle = COMPONENT_STATUS_STYLE[component.status] || COMPONENT_STATUS_STYLE.unknown;
@@ -437,10 +444,12 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
                           <span className="text-sm font-medium text-foreground">{component.label}</span>
-                          {inputKey && <span className="text-xs text-secondary-text">{inputStatus}</span>}
+                          {inputKey && (status || component.status !== 'unknown') && (
+                            <span className="text-xs text-secondary-text">{inputStatus}</span>
+                          )}
                         </div>
                         <p className="mt-1 break-words text-xs leading-5 text-secondary-text">
-                          {component.message}
+                          {component.message}{missingNews && ` ${text.missingNews}`}
                         </p>
                       </div>
                       <Badge variant={componentStyle.variant} className="shrink-0 gap-1.5 shadow-none">

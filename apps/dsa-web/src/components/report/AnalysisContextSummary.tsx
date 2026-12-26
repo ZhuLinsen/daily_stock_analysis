@@ -73,7 +73,7 @@ const TEXT = {
     missingReasons: '说明',
     diagnosticCode: '诊断码',
     inputScope: '本次分析输入',
-    evidenceScope: '仅代表进入本次 LLM 的输入，不等同于数据源运行成功',
+    evidenceScope: '仅显示初始输入，后续检索情况请查看运行诊断',
     qualityScore: '质量分',
     limitations: '数据限制',
     newsResultCount: '新闻结果数',
@@ -105,7 +105,7 @@ const TEXT = {
     missingReasons: 'Details',
     diagnosticCode: 'Diagnostic code',
     inputScope: 'Analysis Input',
-    evidenceScope: 'Shows inputs included in this LLM run, not provider run success',
+    evidenceScope: 'Shows initial inputs. Check run diagnostics for later searches.',
     qualityScore: 'Quality',
     limitations: 'Data Limitations',
     newsResultCount: 'News Results',
@@ -137,7 +137,7 @@ const TEXT = {
     missingReasons: '설명',
     diagnosticCode: '진단 코드',
     inputScope: '이번 분석 입력',
-    evidenceScope: '이번 LLM 입력에 포함된 항목만 표시하며, 데이터 소스 실행 성공과는 다릅니다',
+    evidenceScope: '초기 입력만 표시합니다. 이후 검색 내역은 실행 진단에서 확인하세요.',
     qualityScore: '품질 점수',
     limitations: '데이터 한계',
     newsResultCount: '뉴스 결과 수',
@@ -164,7 +164,7 @@ const TEXT = {
 const MISSING_REASON_LABELS: Record<ReportLanguage, Record<string, string>> = {
   zh: {
     daily_bars_missing: '日线数据未进入本次分析，技术指标可能不完整；请检查日线数据源、网络或限流后重新分析',
-    news_context_missing: '新闻未进入本次 LLM 分析，结论未使用新闻上下文；报告页相关资讯由独立接口补充，显示与否不代表已进入本次分析。请检查搜索配置、网络或限流后重新分析',
+    news_context_missing: '初始输入中没有新闻。后续检索情况请查看运行诊断。报告页相关资讯单独加载。',
     realtime_quote_missing: '实时行情未进入本次分析，当前价格相关结论可能受限；请检查行情数据源、网络或限流后重新分析',
     trend_result_missing: '技术分析结果未进入本次分析，技术面判断可能不完整；请检查日线完整性后重新分析',
     fundamental_context_missing: '基本面未进入本次分析，结论未使用基本面数据；请检查基本面数据源、网络或限流后重新分析',
@@ -179,7 +179,7 @@ const MISSING_REASON_LABELS: Record<ReportLanguage, Record<string, string>> = {
   },
   en: {
     daily_bars_missing: 'Daily bars were not included, so technical indicators may be incomplete; check the daily data source, network, or rate limits and rerun',
-    news_context_missing: 'News was not included in this LLM run, so the conclusion did not use news context; related news on the report page is loaded separately and does not indicate that it was used in this analysis. Check search configuration, network, or rate limits and rerun',
+    news_context_missing: 'The initial input had no news. Check run diagnostics for later searches. Related news on the report page loads separately.',
     realtime_quote_missing: 'Real-time quotes were not included, so price-related conclusions may be limited; check the quote source, network, or rate limits and rerun',
     trend_result_missing: 'Technical analysis was not included, so the technical view may be incomplete; check daily-bar completeness and rerun',
     fundamental_context_missing: 'Fundamentals were not included, so the conclusion did not use fundamental data; check the data source, network, or rate limits and rerun',
@@ -194,7 +194,7 @@ const MISSING_REASON_LABELS: Record<ReportLanguage, Record<string, string>> = {
   },
   ko: {
     daily_bars_missing: '일봉이 포함되지 않아 기술 지표가 불완전할 수 있습니다. 일봉 소스, 네트워크 또는 제한을 확인한 후 다시 분석하세요',
-    news_context_missing: '뉴스가 이번 LLM 분석에 포함되지 않아 결론에 뉴스 맥락이 반영되지 않았습니다. 보고서 페이지의 관련 뉴스는 별도 API에서 불러오며, 표시 여부가 이번 분석에 사용되었음을 의미하지는 않습니다. 검색 설정, 네트워크 또는 제한을 확인한 후 다시 분석하세요',
+    news_context_missing: '초기 입력에 뉴스가 없었습니다. 이후 검색 내역은 실행 진단에서 확인하세요. 보고서의 관련 뉴스는 별도로 불러옵니다.',
     realtime_quote_missing: '실시간 시세가 포함되지 않아 가격 관련 결론이 제한될 수 있습니다. 시세 소스, 네트워크 또는 제한을 확인한 후 다시 분석하세요',
     trend_result_missing: '기술 분석 결과가 포함되지 않아 기술적 판단이 불완전할 수 있습니다. 일봉 완전성을 확인한 후 다시 분석하세요',
     fundamental_context_missing: '펀더멘털이 포함되지 않아 결론에 펀더멘털 데이터가 반영되지 않았습니다. 데이터 소스, 네트워크 또는 제한을 확인한 후 다시 분석하세요',
@@ -448,7 +448,9 @@ export const AnalysisContextSummary: React.FC<AnalysisContextSummaryProps> = ({
                     block.status,
                   ))
                   .join('; ')
-                : STATUS_FALLBACK_GUIDANCE[reportLanguage][block.status];
+                : block.key === 'news' && block.status === 'missing'
+                  ? MISSING_REASON_LABELS[reportLanguage].news_context_missing
+                  : STATUS_FALLBACK_GUIDANCE[reportLanguage][block.status];
               return (
                 <div key={block.key} className="home-subpanel p-3">
                   <div className="flex items-start justify-between gap-3">

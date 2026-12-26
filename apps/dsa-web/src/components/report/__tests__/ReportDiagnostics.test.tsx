@@ -119,7 +119,7 @@ describe('ReportDiagnostics', () => {
     expect(screen.getByText('缺少记录 1')).toBeInTheDocument();
     expect(screen.queryByText('正常')).not.toBeInTheDocument();
     fireEvent.click(screen.getByText('运行状态'));
-    expect(screen.getByText('未进入分析')).toBeInTheDocument();
+    expect(screen.queryByText('未进入分析')).not.toBeInTheDocument();
     expect(screen.getByText('无检索记录')).toBeInTheDocument();
     expect(screen.getByText(/trace-1234567890abcdef/).closest('details')).not.toHaveAttribute('open');
   });
@@ -134,9 +134,28 @@ describe('ReportDiagnostics', () => {
       },
     }} />);
     expect(screen.getByText('异常 1')).toBeInTheDocument();
-    expect(screen.getByText('新闻检索返回 3 条结果')).toBeInTheDocument();
-    expect(screen.getByText('未进入分析')).toBeInTheDocument();
+    expect(screen.getByText(/新闻检索返回 3 条结果.*后续是否补充未记录/)).toBeInTheDocument();
+    expect(screen.queryByText('未进入分析')).not.toBeInTheDocument();
     expect(screen.getByText('未记录输入情况')).toBeInTheDocument();
+  });
+
+  it.each([
+    ['ok', '新闻检索返回 3 条结果，本次分析已收到新闻证据', { recordCount: 3 }],
+    ['degraded', '新闻检索返回 3 条结果，但新闻未进入本次分析输入',
+      { recordCount: 3, analysisInputStatus: 'missing', evidenceScope: 'retrieval_vs_analysis_input' }],
+    ['unknown', '新闻未进入本次分析输入',
+      { analysis_input_status: 'missing', evidence_scope: 'analysis_input_only' }],
+  ] as const)('shows one news diagnosis for %s even when the initial block is empty', (status, message, details) => {
+    render(<ReportDiagnostics
+      summary={{
+        ...diagnosticSummary, reason: message,
+        components: { news: { key: 'news', label: '新闻', status, message, details } },
+      }}
+      inputBlocks={[{ key: 'news', label: '新闻', status: 'missing', warnings: [], missingReasons: [] }]}
+    />);
+    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(screen.queryByText('未进入分析')).not.toBeInTheDocument();
+    expect(screen.queryByText(/后续是否补充未记录/)).not.toBeInTheDocument();
   });
 
   it('matches quotes and daily bars by block key and keeps the status separate from retrieval', () => {

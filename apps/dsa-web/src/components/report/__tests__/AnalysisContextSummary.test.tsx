@@ -145,9 +145,9 @@ describe('AnalysisContextSummary', () => {
     expect(screen.getByText('数据限制:')).toBeInTheDocument();
     expect(screen.getByText(/基本面：抓取失败/)).toBeInTheDocument();
     expect(screen.getByText(/news_provider_timeout/)).toBeInTheDocument();
-    expect(screen.getByText(/说明: 新闻未进入本次 LLM 分析，结论未使用新闻上下文/)).toBeInTheDocument();
+    expect(screen.getByText(/说明: 初始输入中没有新闻/)).toBeInTheDocument();
     expect(screen.getByText(/诊断码: news_context_missing/)).toBeInTheDocument();
-    expect(screen.getByText(/报告页相关资讯由独立接口补充，显示与否不代表已进入本次分析/)).toBeInTheDocument();
+    expect(screen.getByText(/报告页相关资讯单独加载/)).toBeInTheDocument();
     expect(screen.getByText('来源: 未记录输入来源')).toBeInTheDocument();
     expect(screen.queryByText(/^处理:/)).not.toBeInTheDocument();
     expect(screen.queryByText(/^范围:/)).not.toBeInTheDocument();
@@ -166,7 +166,7 @@ describe('AnalysisContextSummary', () => {
     const panel = screen.getByTestId('analysis-context-summary');
     expect(panel).not.toHaveAttribute('open');
     expect(screen.getAllByText('Input Blocks')[0]).toBeVisible();
-    expect(screen.getByText('Shows inputs included in this LLM run, not provider run success')).toBeVisible();
+    expect(screen.getByText('Shows initial inputs. Check run diagnostics for later searches.')).toBeVisible();
     expect(screen.getAllByText('Available 1')[0]).toBeVisible();
     expect(screen.getAllByText('Missing 1')[0]).toBeVisible();
     expect(screen.getAllByText('Fetch failed 1')[0]).toBeVisible();
@@ -177,8 +177,8 @@ describe('AnalysisContextSummary', () => {
 
     expect(screen.getByText('Data Limitations:')).toBeInTheDocument();
     expect(screen.getByText(/fundamentals: Fetch failed/)).toBeInTheDocument();
-    expect(screen.getByText(/Details: News was not included in this LLM run, so the conclusion did not use news context/)).toBeInTheDocument();
-    expect(screen.getByText(/related news on the report page is loaded separately and does not indicate that it was used in this analysis/)).toBeInTheDocument();
+    expect(screen.getByText(/Details: The initial input had no news/)).toBeInTheDocument();
+    expect(screen.getByText(/Related news on the report page loads separately/)).toBeInTheDocument();
     expect(screen.getByText(/Diagnostic code: news_context_missing/)).toBeInTheDocument();
     expect(screen.queryByText(/^Action:/)).not.toBeInTheDocument();
   });
@@ -484,8 +484,8 @@ describe('ReportSummary analysis context placement', () => {
     expect(contextSummary.compareDocumentPosition(diagnostics) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(diagnostics.compareDocumentPosition(traceability) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(within(contextSummary).getAllByText('输入数据块')[0]);
-    expect(within(contextSummary).getByText(/说明: 新闻未进入本次 LLM 分析，结论未使用新闻上下文/)).toBeInTheDocument();
-    expect(within(contextSummary).getByText(/报告页相关资讯由独立接口补充，显示与否不代表已进入本次分析/)).toBeInTheDocument();
+    expect(within(contextSummary).getByText(/说明: 初始输入中没有新闻/)).toBeInTheDocument();
+    expect(within(contextSummary).getByText(/报告页相关资讯单独加载/)).toBeInTheDocument();
     expect(screen.queryByText('AI 建议 / 决策信号')).not.toBeInTheDocument();
     expect(screen.queryByRole('region', { name: '题材主线与个股位置' })).not.toBeInTheDocument();
     expect(screen.queryByText('Robotics')).not.toBeInTheDocument();
