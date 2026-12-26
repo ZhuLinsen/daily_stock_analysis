@@ -139,6 +139,25 @@ describe('ReportDiagnostics', () => {
     expect(screen.getByText('未记录输入情况')).toBeInTheDocument();
   });
 
+  it('matches quotes and daily bars by block key and keeps the status separate from retrieval', () => {
+    render(<ReportDiagnostics
+      summary={{
+        ...diagnosticSummary, status: 'normal', statusLabel: '正常', reason: '正常',
+        components: {
+          dailyData: { key: 'daily_data', label: '日线', status: 'ok', message: '日线已获取' },
+          realtimeQuote: { key: 'realtime_quote', label: '行情', status: 'ok', message: '行情已获取' },
+        },
+      }}
+      inputBlocks={[
+        { key: 'daily_bars', label: '日线', status: 'available', warnings: [], missingReasons: [] },
+        { key: 'quote', label: '行情', status: 'missing', warnings: [], missingReasons: [] },
+      ]}
+    />);
+    expect(screen.getByText('行情').parentElement).toHaveTextContent('未进入分析');
+    expect(screen.getByText('日线').parentElement).toHaveTextContent('已进入分析');
+    expect(screen.getAllByText('正常')).toHaveLength(3);
+  });
+
   it('shows provider reasons when chip data is unavailable', () => {
     const message = 'Tushare 接口权限不足，AkShare 连接中断或超时，东方财富妙想 未配置 MX_APIKEY';
     render(<ReportDiagnostics summary={{
