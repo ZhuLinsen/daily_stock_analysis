@@ -264,6 +264,87 @@ def test_breakout_volume_threshold_is_strict(monkeypatch, today, expected):
     assert [p["pattern"] for p in breakouts] == (["放量突破20日高点"] if expected else [])
 
 
+@pytest.mark.parametrize("bad_high", [None, float("nan"), 0, -1, float("-inf"), True, "bad", 9.5])
+def test_breakout_requires_all_twenty_valid_prior_highs(monkeypatch, bad_high):
+    rows = _candles([10.0] * 20 + [11.0])
+    rows[-5][1] = bad_high  # An interior NaN used to disappear in max().
+    df = _serve_history(monkeypatch, rows)
+    df["volume"] = [100] * 20 + [200]
+
+    response = McpReadOnlySurface(config=Config(stock_list=["600519"])).call_tool(
+        "analyze_pattern", {"stock_code": "600519"}
+    )
+    assert response["ok"]
+    for result in (response["result"], json.loads(response["result_text"])):
+        assert "放量突破20日高点" not in result["summary"]
+        assert "大阳线" in result["summary"]
+        assert result["patterns_count"] == len(result["patterns"])
+
+
+@pytest.mark.parametrize("bad_low", [None, 0, -1, float("inf"), pd.NA, "bad", 10.5])
+def test_invalid_low_does_not_create_a_consolidation_box(monkeypatch, bad_low):
+    rows = _candles([10.0] * 21)
+    rows[-5][2] = bad_low
+    assert "箱体震荡" not in _patterns(monkeypatch, rows)
+
+
+def test_chart_patterns_only_check_their_own_windows(monkeypatch):
+    rows = _candles([10.0] * 21 + [10.5])
+    rows[0][1] = None  # outside both windows
+    df = _serve_history(monkeypatch, rows)
+    df["volume"] = [100] * 21 + [200]
+
+    def signals():
+        result = analysis_tools._handle_analyze_pattern("600519")
+        return {p["type"] for p in result["patterns"]} & {"bullish_breakout", "consolidation"}
+
+    assert signals() == {"bullish_breakout", "consolidation"}
+    df.loc[1, "high"] = None  # oldest comparison high, outside the box
+    assert signals() == {"consolidation"}
+    df.loc[1, "high"] = 10.02
+    df.loc[12, "low"] = 0  # oldest low in the box
+    assert "consolidation" not in signals()
+
+
+def test_invalid_latest_close_is_unavailable_and_json_safe(monkeypatch):
+    rows = _candles([10.0] * 20 + [10.5])
+    rows[-1][3] = float("inf")
+    df = _serve_history(monkeypatch, rows)
+    df["volume"] = [100] * 20 + [200]
+    result = analysis_tools._handle_analyze_pattern("600519")
+    assert result["current_price"] is None
+    json.dumps(result, allow_nan=False)
+    assert not {"bullish_breakout", "consolidation"} & {p["type"] for p in result["patterns"]}
+
+
+def test_chart_windows_align_unsorted_volume_and_reject_duplicate_boundary(monkeypatch):
+    df = _serve_history(monkeypatch, _candles([10.0] * 21 + [10.5]))
+    df["volume"] = [100] * 21 + [200]
+    df = df.iloc[::-1].copy()
+    monkeypatch.setattr(history_loader, "load_history_df", lambda *args, **kwargs: (df, "x"))
+    result = analysis_tools._handle_analyze_pattern("600519", days=21)
+    assert result["current_price"] == 10.5
+    assert "放量突破20日高点" in result["summary"]
+    df.loc[0, "date"] = df.loc[1, "date"]
+    result = analysis_tools._handle_analyze_pattern("600519", days=21)
+    assert "放量突破20日高点" not in result["summary"]
+    assert "箱体震荡" in result["summary"]
+
+
+def test_chart_patterns_preserve_missing_session_barriers(monkeypatch):
+    from datetime import date
+    from src.core.trading_calendar import get_exchange_sessions_in_range
+
+    sessions = get_exchange_sessions_in_range("cn", date(2025, 10, 1), date(2025, 12, 31))
+    df = _serve_history(monkeypatch, _candles([10.0] * 21 + [10.5]))
+    df["date"] = sessions[-22:]
+    df["volume"] = [100] * 21 + [200]
+    df = df.drop(index=18)
+    monkeypatch.setattr(history_loader, "load_history_df", lambda *args, **kwargs: (df, "x"))
+    result = analysis_tools._handle_analyze_pattern("600519")
+    assert not {"bullish_breakout", "consolidation"} & {p["type"] for p in result["patterns"]}
+
+
 def test_high_volume_cannot_confirm_a_close_equal_to_the_previous_high(monkeypatch):
     rows = _candles([10.0] * 20 + [11.0])
     rows[0][1] = 11.0  # The oldest high still belongs to the 20-day window.
