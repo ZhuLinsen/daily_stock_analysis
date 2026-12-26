@@ -439,6 +439,10 @@ A Flex Web Service token can only download pre-configured Flex reports; it canno
 > - `FUNDAMENTAL_STAGE_TIMEOUT_SECONDS=8.0` indicates the target budget for the newly added fundamental stage, not a strict hard SLA; Windows, Docker, or rate-limited free data sources can raise it to `12-15s`.
 > - For a hard SLA, please upgrade to isolated child process execution in future versions to forcefully terminate timeout tasks.
 
+### Deterministic Valuation Metrics
+
+Individual analysis prompts and the Agent tool `get_stock_info` compute reference valuation metrics in pure code from the existing `fundamental_context` and current price: PEG, Graham number, DDM reference value/upside, and a PE band (low/mid/high). Fixed assumptions: DDM required return 8%; DDM uses net profit YoY as a proxy for long-term dividend growth capped at 0%-6%, and when net profit YoY is missing it computes a zero-growth scenario explicitly labeled `ddm_growth_basis=zero_growth_assumption` (not a real long-term growth forecast); the PE band center multiple is anchored to net profit YoY and clamped to 8x-40x (`center_clamped` marks whether clamping occurred and `raw_center_pe` keeps the raw anchor), while the low/high edges are the actual 0.8x/1.2x range around that center, not additional clamps. When the realtime quote is rejected by session validation (stale or unverified), its price, PE, PB, and price-derived dividend yield are excluded and those fields become N/A. The LLM only narrates these code-calculated values and must not invent replacements; they are conditional references, not price targets or investment advice.
+
 #### Market Review Structured Fields (Issue #1584)
 
 AkShare tries Eastmoney first and falls back to Sina if Eastmoney has no usable prices. If all quote providers fail to return usable A-share market statistics, the report's Data Limits section marks advance/decline counts, limit-up/down counts, and aggregate turnover as unavailable. The recap continues with available index, sector, and news data.

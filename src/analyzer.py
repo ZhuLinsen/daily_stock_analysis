@@ -51,6 +51,7 @@ from src.config import (
     resolve_news_window_days,
 )
 from src.core.stock_execution_context import is_current_stock_cancelled, raise_if_stock_cancelled
+from src.core.valuation_metrics import compute_valuation_metrics
 from src.llm.hermes import (
     HERMES_CHANNEL_NAME,
     build_hermes_redaction_values,
@@ -5432,6 +5433,103 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | TTM 分红事件数 | {ttm_count} | |
 
 > 若上述字段为 N/A 或缺失，请明确写“数据缺失，无法判断”，禁止编造。
+"""
+
+        realtime_section = (
+            context.get("realtime")
+            if isinstance(context, dict) and isinstance(context.get("realtime"), dict)
+            else {}
+        )
+        today_section = (
+            context.get("today")
+            if isinstance(context, dict) and isinstance(context.get("today"), dict)
+            else {}
+        )
+        realtime_ineligible = bool(
+            realtime_section.get("is_stale_for_session")
+            or realtime_section.get("is_unverified_for_session")
+        )
+        valuation_price = None if realtime_ineligible else realtime_section.get("price")
+        if valuation_price is None and not realtime_ineligible:
+            valuation_price = today_section.get("close")
+        valuation_metrics = compute_valuation_metrics(
+            fundamental_context,
+            price=valuation_price,
+            pe_ratio=None if realtime_ineligible else realtime_section.get("pe_ratio"),
+            pb_ratio=None if realtime_ineligible else realtime_section.get("pb_ratio"),
+            quote_ineligible=realtime_ineligible,
+        )
+        if valuation_metrics.get("status") != "insufficient_data":
+            def _valuation_text(key: str, digits: int = 2) -> str:
+                value = valuation_metrics.get(key)
+                return f"{value:.{digits}f}" if isinstance(value, (int, float)) else "N/A"
+
+            def _valuation_pct(key: str) -> str:
+                value = valuation_metrics.get(key)
+                return f"{value:.2f}%" if isinstance(value, (int, float)) else "N/A"
+
+            pe_band = valuation_metrics.get("pe_band") if isinstance(valuation_metrics.get("pe_band"), dict) else {}
+            pe_band_prices = (
+                f"{pe_band.get('low_price')} / {pe_band.get('mid_price')} / {pe_band.get('high_price')}"
+                if pe_band.get("mid_price") is not None
+                else "N/A"
+            )
+            pe_band_multiples = (
+                f"{pe_band.get('low_pe')}x / {pe_band.get('mid_pe')}x / {pe_band.get('high_pe')}x"
+                if pe_band.get("mid_pe") is not None
+                else "N/A"
+            )
+            ddm_basis = valuation_metrics.get("ddm_growth_basis")
+            if ddm_basis == "net_profit_yoy_capped_0_6":
+                ddm_basis_zh = "净利润同比增速假设（限制 0~6%）"
+                ddm_basis_en = "net profit YoY growth assumption (capped 0-6%)"
+            elif ddm_basis == "zero_growth_assumption":
+                ddm_basis_zh = "增速缺失，按 0% 零增长情景"
+                ddm_basis_en = "growth missing, zero-growth scenario"
+            else:
+                ddm_basis_zh = "无可用现金分红，DDM 不可用"
+                ddm_basis_en = "no TTM cash dividend, DDM unavailable"
+            raw_center_pe = pe_band.get("raw_center_pe")
+            if pe_band.get("mid_pe") is None:
+                pe_clamp_zh = "PE 带不可用"
+                pe_clamp_en = "PE band unavailable"
+            elif pe_band.get("center_clamped"):
+                pe_clamp_zh = f"中心倍数已触发 8~40 倍限制，原始锚定 {raw_center_pe} 倍"
+                pe_clamp_en = f"center multiple clamped to 8x-40x, raw anchor {raw_center_pe}x"
+            else:
+                pe_clamp_zh = f"中心倍数未触发限制，原始锚定 {raw_center_pe} 倍"
+                pe_clamp_en = f"center multiple not clamped, raw anchor {raw_center_pe}x"
+            if english:
+                prompt += f"""
+### Code-Calculated Valuation Metrics (deterministic)
+| Metric | Value | Note |
+|------|------|------|
+| Current Price | {_valuation_text('price')} | Input for per-share calculations |
+| PE / PB | {_valuation_text('pe_ratio')} / {_valuation_text('pb_ratio')} | From valuation context or quote |
+| Net Profit YoY / ROE | {_valuation_pct('growth_yoy_pct')} / {_valuation_pct('roe_pct')} | Growth quality inputs |
+| TTM Dividend Yield | {_valuation_pct('dividend_yield_pct')} | TTM cash dividend / price |
+| PEG | {_valuation_text('peg_ratio')} | PE / net profit YoY growth (> 0 only) |
+| Graham Number | {_valuation_text('graham_number')} | sqrt(22.5 x EPS x BVPS) |
+| DDM Fair Value (upside) | {_valuation_text('ddm_fair_value')} ({_valuation_pct('ddm_upside_pct')}) | DPS / (8% required return - {_valuation_pct('ddm_growth_assumption_pct')}); {ddm_basis_en} |
+| PE Band Price (low / mid / high) | {pe_band_prices} | EPS x PE multiples {pe_band_multiples}; low/high are actual 0.8x/1.2x edges of the center multiple; {pe_clamp_en} |
+
+> These valuation metrics are deterministic code calculations under fixed assumptions, not price targets or investment advice. If a value is N/A, state data unavailable; never fabricate a replacement.
+"""
+            else:
+                prompt += f"""
+### 代码计算估值指标（确定性）
+| 指标 | 数值 | 说明 |
+|------|------|------|
+| 当前价格 | {_valuation_text('price')} | 每股类指标的计算输入 |
+| 市盈率 / 市净率 | {_valuation_text('pe_ratio')} / {_valuation_text('pb_ratio')} | 来自估值上下文或行情 |
+| 净利润同比 / ROE | {_valuation_pct('growth_yoy_pct')} / {_valuation_pct('roe_pct')} | 成长质量输入 |
+| TTM 股息率 | {_valuation_pct('dividend_yield_pct')} | 近12个月现金分红 / 当前价 |
+| PEG | {_valuation_text('peg_ratio')} | 市盈率 / 净利润同比增速（仅增速为正时计算） |
+| 格雷厄姆数 | {_valuation_text('graham_number')} | sqrt(22.5 × EPS × BVPS) |
+| DDM 参考价值（空间） | {_valuation_text('ddm_fair_value')}（{_valuation_pct('ddm_upside_pct')}） | 每股分红 /（8% 要求回报率 - {_valuation_pct('ddm_growth_assumption_pct')}）；{ddm_basis_zh} |
+| PE 估值带价格（低/中/高） | {pe_band_prices} | EPS × PE 倍数 {pe_band_multiples}；上下沿为实际 0.8×/1.2× 区间；{pe_clamp_zh} |
+
+> 上述估值为代码按固定假设计算的确定性参考值，不是目标价或投资建议。若某项为 N/A，请明确说明数据缺失，禁止自行编造替代值。
 """
 
         capital_flow_block = (
