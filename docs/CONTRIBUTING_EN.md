@@ -65,6 +65,7 @@ Following mainstream open-source practices (such as Ghostty, LLVM, curl, and the
   - [ ] **Human review (required)**: I have read and understood every line of the final `git diff`, can explain the change independently, and take maintenance responsibility.
   ```
 
+- **Automatic rechecks**. PR events trigger `Human review signal` without write permissions. On the default branch, `Human review declaration` reads the current authors and descriptions of open PRs from GitHub and publishes `human-review`. Merge conflicts or a first-time contributor awaiting workflow approval can delay this check. Maintainers can run the latter workflow manually on `main` to refresh statuses without closing PRs.
 - **Seven-day grace period**. For non-exempt PRs targeting `main`, including existing PRs and drafts, the clock starts when the bot adds `needs-human-review`. Completing the declaration removes the label and cancels the timer. Pushes and comments alone do not reset it. The daily check at 02:17 UTC closes PRs still missing the declaration after seven full days. You can reopen after completing the declaration. This rule does not apply to issues.
 - **PRs that may be closed directly without deep review**:
   1. Unreviewed autonomous AI PRs, or drive-by bots/agents batch-opening PRs across open issues;

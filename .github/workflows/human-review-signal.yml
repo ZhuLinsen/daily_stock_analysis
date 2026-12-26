@@ -1,0 +1,17 @@
+name: Human review signal
+# workflow_run exposes head_sha, but not the previous SHA of a synchronize event.
+run-name: Review ${{ github.event.pull_request.head.sha }} from ${{ github.event.before || 'none' }}
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, edited, synchronize, ready_for_review, converted_to_draft, closed]
+
+permissions: {}
+
+jobs:
+  signal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: echo "Review requested. The default branch checks live PR metadata."
