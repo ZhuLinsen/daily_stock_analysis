@@ -57,6 +57,10 @@ _SENSITIVE_COMPACT_KEY_PATTERN = re.compile(
     r"authorization|cookie|password|readkey|secret|sendkey|token(?!s)|webhook"
 )
 _URL_PATTERN = re.compile(r"https?://[^\s,;)\]}]+", re.IGNORECASE)
+_NOTIFICATION_URL_PATTERN = re.compile(
+    r"https?://(?:\[REDACTED(?:_PATH|_URL)?\]|\[[0-9A-Fa-f:.]{2,45}\]|[^\s,;)\]}\"'])+",
+    re.IGNORECASE,
+)
 _TRAILING_URL_PUNCTUATION = "\"'`<>“”‘’「」『』《》（）【】.。，；！？:"
 _SERVERCHAN_EMBEDDED_URL_PATTERN = re.compile(
     r"https?://[0-9]+\.(?:push|max)\.ft07\.com/(?:send/)?"
@@ -356,7 +360,7 @@ def sanitize_notification_error(
         sanitized = pattern.sub("[REDACTED_PATH]", sanitized)
     sanitized = _WEBHOOK_QUERY_PATH_PATTERN.sub(r"\1[REDACTED]", sanitized)
     sanitized = _TOKEN_LIKE_PATTERN.sub(_REDACTED, sanitized)
-    sanitized = re.sub(r"https?://[^\s,;)\\]\"']+", "[REDACTED_URL]", sanitized)
+    sanitized = _NOTIFICATION_URL_PATTERN.sub("[REDACTED_URL]", sanitized)
     return " ".join(sanitized.split())[:max_length]
 
 

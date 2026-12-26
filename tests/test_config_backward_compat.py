@@ -677,6 +677,15 @@ def test_notification_senders_redact_webhook_credentials_in_console_and_file_log
             ),
         ):
             assert pushplus_sender.send_to_pushplus("hello") is False
+        with patch(
+            "src.notification_sender.pushplus_sender.requests.post",
+            side_effect=requests.exceptions.ProxyError(
+                'HTTPSConnectionPool(host="proxy.internal", port=8080): '
+                "Max retries exceeded with url: "
+                "https://proxy_user:proxy_pass_999@proxy.internal:8080/api/push?id=1"
+            ),
+        ):
+            assert pushplus_sender.send_to_pushplus("hello") is False
 
         pushover_tok = "pushover_secret_api_tok_6677"
         pushover_user = "pushover_secret_usr_key_4455"
@@ -751,6 +760,9 @@ def test_notification_senders_redact_webhook_credentials_in_console_and_file_log
         custom_ding_tok,
         custom_ding_bearer,
         pushplus_tok,
+        "proxy_user",
+        "proxy_pass_999",
+        "https://proxy_user:proxy_pass_999@proxy.internal:8080/api/push?id=1",
         pushover_tok,
         pushover_user,
         ntfy_topic,
@@ -782,6 +794,25 @@ def test_notification_senders_redact_webhook_credentials_in_console_and_file_log
     assert sanitize_notification_error("upstream rejected Basic dXNlcjpwYXNz header") == (
         "upstream rejected Basic [REDACTED] header"
     )
+    assert sanitize_notification_error(
+        'HTTPSConnectionPool(host="proxy.internal", port=8080): '
+        "Max retries exceeded with url: https://user:secretpass@proxy.internal/api/push?id=1",
+        "mytoken123",
+    ) == (
+        'HTTPSConnectionPool(host="proxy.internal", port=8080): '
+        "Max retries exceeded with url: [REDACTED_URL]"
+    )
+    assert sanitize_notification_error(
+        'redirected to "https://redirect.internal/private/path?id=1" '
+        "and 'http://internal.corp/secret'"
+    ) == 'redirected to "[REDACTED_URL]" and \'[REDACTED_URL]\''
+    assert sanitize_notification_error(
+        "upstream HTTPS://user:mytoken123@proxy.internal/private/path?token=abc&id=1",
+        "mytoken123",
+    ) == "upstream [REDACTED_URL]"
+    assert sanitize_notification_error(
+        "proxy https://user:secret@[2001:db8::1]:8080/api/push failed for https://example.com/status"
+    ) == "proxy [REDACTED_URL] failed for [REDACTED_URL]"
 
 
 def test_cli_debug_overrides_configured_console_level():
