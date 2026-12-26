@@ -78,7 +78,7 @@ English | [简体中文](../README.md) | [繁體中文](README_CHT.md)
 
 ### Option 1: GitHub Actions (Recommended)
 
-> Deploy in about 5 minutes, with no server and no infrastructure cost.
+> [Watch on YouTube · Schedule watchlist reports with GitHub Actions](https://youtu.be/OgaePUN4hMY). You don't need to run a server. Model provider fees may apply.
 
 #### 1. Fork this repository
 
@@ -162,6 +162,8 @@ Open the `Actions` tab and click `I understand my workflows, go ahead and enable
 By default, the workflow runs every weekday at 18:00 Beijing time and skips non-trading days. Forced runs, trading-day checks, and resume rules are covered in the [Full Guide](./full-guide_EN.md#scheduled-task-configuration).
 
 ### Option 2: Local / Docker Deployment
+
+> [Watch on YouTube · Install DSA Desktop v3.37.0 and schedule your first report](https://youtu.be/rHbl5H8JagU). On Windows or macOS, the desktop installer lets you skip the source setup below.
 
 For a Windows source install, use a short project path such as `C:\dsa`. See [installation troubleshooting](./FAQ_EN.md#windows-dependency-installation-fails-on-long-paths) if pip reports a path-length error.
 

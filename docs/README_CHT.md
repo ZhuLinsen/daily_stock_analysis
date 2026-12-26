@@ -76,9 +76,9 @@
 
 ## 🚀 快速開始
 
-### 方式一：[GitHub Actions（推薦）](https://www.bilibili.com/video/BV11FEb66EXG/)
+### 方式一：GitHub Actions（推薦）
 
-> 5 分鐘完成部署，零成本，無需伺服器。
+> [B 站影片｜用 GitHub Actions 定時推送自選股報告](https://www.bilibili.com/video/BV1SfSjz6Ejt/) · 無需自備伺服器，模型服務費用以所用平台為準。
 
 #### 1. Fork 本倉庫
 
@@ -161,7 +161,9 @@
 
 預設每個工作日 18:00（北京時間）自動執行，也可手動觸發。預設非交易日（含 A/H/US 節假日）不執行；強制運行、交易日檢查、斷點續傳等規則見 [完整指南](./full-guide.md#定时任务配置)。
 
-### 方式二：[客戶端配置教程](https://www.bilibili.com/video/BV11FEb66Eyr/) / 本地運行 / Docker 部署
+### 方式二：客戶端配置教程 / 本地運行 / Docker 部署
+
+> [B 站影片｜桌面版 v3.37.0 安裝、首次分析與定時任務](https://www.bilibili.com/video/BV1SZSjz3EXW/) · Windows 和 macOS 使用者可直接安裝桌面版，略過下方原始碼部署步驟。
 
 Windows 原始碼安裝建議使用較短的專案路徑（例如 `C:\dsa`）。若遇到相依套件路徑過長的錯誤，請參閱 [安裝疑難排解](./FAQ.md#windows-依赖安装路径过长)。
 
