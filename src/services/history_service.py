@@ -1976,6 +1976,17 @@ class HistoryService:
                 model_used=raw_result.get("model_used"),
                 candlestick_patterns=candlestick_patterns,
             )
+            # These optional runtime markers are excluded from AnalysisResult.__init__.
+            # Preserve unknown for historical reports that never recorded them.
+            stage = raw_result.get("agent_news_status")
+            if isinstance(stage, str) and stage in {
+                "tool_results", "opinion_in_prompt", "no_opinion_in_prompt", "summaries_in_prompt",
+                "skipped", "timeout", "fetch_failed", "empty",
+            }:
+                result.agent_news_status = stage
+            included = raw_result.get("news_context_in_prompt")
+            if isinstance(included, bool):
+                result.news_context_in_prompt = included
             guardrail_reason = extract_decision_guardrail_reason(raw_result)
             if guardrail_reason:
                 setattr(result, "guardrail_reason", guardrail_reason)

@@ -3594,14 +3594,22 @@ class AnalysisHistoryTestCase(unittest.TestCase):
         zero_hit = "⚠️ 本次未获取到可用的新闻面数据，以下结论未纳入新闻维度证据。"
         service = HistoryService(self.db)
 
-        for suffix, count, expected in (
-            ("none", None, no_channel),
-            ("zero", 0, zero_hit),
-            ("hits", 3, None),
+        missing_opinion = "⚠️ 找到了新闻，但生成最终结论的 AI 没有收到相关分析结果。"
+        for suffix, count, expected, stage in (
+            ("none", None, no_channel, None),
+            ("zero", 0, zero_hit, None),
+            ("hits", 3, None, None),
+            ("omitted", 3, missing_opinion, "no_opinion_in_prompt"),
+            ("skipped", 0, "本次 Agent 未执行新闻检索。", "skipped"),
+            ("timeout", 0, "新闻检索超时。", "timeout"),
+            ("failed", 0, "新闻检索失败。", "fetch_failed"),
         ):
             with self.subTest(state=suffix):
                 result = self._build_result()
                 result.news_result_count = count
+                result.agent_news_status = stage
+                result.news_context_in_prompt = count == 3 if stage is None else None
+                result.news_evidence_present = count == 3 and stage is None
                 result.news_summary = ""
                 query_id = f"query_empty_news_round_trip_{suffix}"
                 record_id = self.db.save_analysis_history(
@@ -3629,6 +3637,8 @@ class AnalysisHistoryTestCase(unittest.TestCase):
                 self.assertIsNotNone(rebuilt)
                 self.assertEqual(rebuilt.news_result_count, count)
                 self.assertTrue(rebuilt.news_result_count_known)
+                self.assertEqual(rebuilt.agent_news_status, stage)
+                self.assertIs(rebuilt.news_context_in_prompt, result.news_context_in_prompt)
                 markdown = service.get_markdown_report(str(record_id))
                 self.assertIsNotNone(markdown)
                 if expected is None:

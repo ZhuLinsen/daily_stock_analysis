@@ -2842,7 +2842,12 @@ class StockAnalysisPipeline:
             # Agent 自己调用搜索工具取证，所以披露计数只能来自这些工具的真实返回；
             # 分析结束后补打的 search_stock_news() 与 Agent 消费的证据无关。
             # 累加器对象在这里持有引用，reset 之后仍可安全读取。
-            news_evidence_token = activate_news_evidence_scope()
+            news_evidence_token = activate_news_evidence_scope(
+                matches=lambda item: self._captured_news_matches_subject(
+                    item, code=code, analysis_target=analysis_target,
+                ),
+                window_days=getattr(self.config, "get_effective_news_window_days", lambda: 3)(),
+            )
             news_evidence = get_current_news_evidence()
             try:
                 if _is_current_stock_cancelled():
@@ -2897,8 +2902,13 @@ class StockAnalysisPipeline:
                 # 与普通路径同样按来源逐个登记：Agent 运行期自己搜到的条数、注入的
                 # 社交情绪、注入的本地资讯池。这条路径不经过 format_intel_report()，
                 # 但仍不传拼好的整段，避免以后有人往里加会造占位文本的来源。
+                result.agent_news_status = None
+                if result.news_result_count is not None:
+                    result.agent_news_status = news_evidence.analysis_status(
+                        getattr(agent_result, "tool_calls_log", None) or []
+                    )
                 result.news_evidence_present = news_evidence_present(
-                    result.news_result_count,
+                    result.agent_news_status in ("tool_results", "opinion_in_prompt", "summaries_in_prompt"),
                     social_evidence_context,
                     persisted_intelligence_context,
                 )

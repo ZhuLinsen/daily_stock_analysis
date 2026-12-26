@@ -16,11 +16,13 @@ pipeline 可见。请勿把它换成保存不可变值的 ContextVar，那样父
 
 from __future__ import annotations
 
+import json
 import logging
+from datetime import date
 import threading
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -39,9 +41,17 @@ class CapturedNewsResponse:
 class NewsEvidenceAccumulator:
     """线程安全地累计 Agent 本次分析实际消费的新闻条数与搜索结果。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, matches: Optional[Callable[[CapturedNewsResponse], bool]] = None,
+                 window_days: int = 3) -> None:
+        self._matches = matches
+        self._window_days = window_days if type(window_days) is int and window_days > 0 else 3
+        self._summaries_in_prompt = False
         self._lock = threading.Lock()
         self._total = 0
+        self._stage_hits = 0
+        self._news_opinions: List[tuple[Any, list[CapturedNewsResponse]]] = []
+        self._covered: set[int] = set()
+        self._in_decision = False
         self._search_failed = False
         self._searched = False
         self._captured_responses: List[CapturedNewsResponse] = []
@@ -102,6 +112,111 @@ class NewsEvidenceAccumulator:
             self._total += other_total
             self._captured_responses.extend(other_responses)
 
+    def finish_stage(self, stage: "NewsEvidenceAccumulator", opinion: Any) -> None:
+        """Retain searches even if a stage failed, but only trace opinions it produced."""
+        self.merge_from(stage)
+        hits = stage.total
+        if hits:
+            captures = stage.captured_responses
+            with self._lock:
+                self._stage_hits += hits
+                if opinion is not None:
+                    self._news_opinions.append((opinion, captures))
+
+    def observe_decision_inputs(self, opinions: List[Any]) -> None:
+        # Match actual objects, never stage names, counts or model-authored strings.
+        with self._lock:
+            self._in_decision = False
+            self._covered.clear()
+            for candidate, captures in self._news_opinions:
+                if not any(item is candidate for item in opinions):
+                    continue
+                intel = getattr(candidate, "agent_name", None) == "intel"
+                if intel and not str(getattr(candidate, "reasoning", "") or "").strip():
+                    continue
+                self._in_decision = True
+                # An empty/default opinion or unrelated technical judgment must
+                # never suppress evidence from a failed news stage.
+                raw = getattr(candidate, "raw_data", None)
+                events = raw.get("key_news") if isinstance(raw, dict) else None
+                if (intel and isinstance(events, list)
+                        and any(isinstance(e, dict) and isinstance(e.get("title"), str)
+                                and e["title"].strip() for e in events)):
+                    self._covered.update(id(c) for c in captures)
+
+    def decision_news(self) -> str:
+        """Give the final model dated evidence even if no specialist opinion survived."""
+        from src.search_service import SearchService
+
+        if self._matches is None:
+            return ""
+        today = date.today()
+        selected = {}
+        with self._lock:
+            covered = self._covered.copy()
+        priority = {"risk_check": 0, "announcements": 1, "earnings": 2, "latest_news": 3}
+        for captured in self.captured_responses:
+            if not self._matches(captured):
+                continue
+            for rank, item in enumerate(captured.response.results):
+                published = SearchService._normalize_news_publish_date(getattr(item, "published_date", None))
+                if published is None or not 0 <= (today - published).days < self._window_days:
+                    continue
+                title = " ".join(str(getattr(item, "title", "") or "").split())[:140]
+                snippet = " ".join(str(getattr(item, "snippet", "") or "").split())[:280]
+                if not title or not snippet:
+                    continue
+                key = (published, SearchService._dedup_title_key(title))
+                # Interleave dimensions so all first-ranked hits precede the next round.
+                order = (id(captured) in covered, rank, priority.get(captured.dimension, 4), -len(snippet))
+                if key in selected and selected[key][0] <= order:
+                    continue
+                selected[key] = (order, {
+                    "date": published.isoformat(), "title": title, "summary": snippet,
+                    "source": str(getattr(item, "source", "") or "")[:64],
+                })
+
+        # A surviving intel assessment already includes its key events. Keep only
+        # a few dated references for it. Missing assessments get the budget first.
+        rows = []
+        remaining = 6000
+        references = 0
+        pending = sum(not order[0] for order, _ in selected.values())
+        for order, entry in sorted(selected.values(), key=lambda pair: pair[0]):
+            if order[0]:
+                if references >= 3:
+                    break
+                entry.pop("summary")
+                references += 1
+            else:
+                allowance = remaining // pending - len(json.dumps({**entry, "summary": ""}, ensure_ascii=False))
+                limit = max(60, allowance - 1)
+                if len(entry["summary"]) > limit:
+                    entry["summary"] = entry["summary"][:limit - 1] + "…"
+                pending -= 1
+            row = json.dumps(entry, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+            if len(row) > remaining:
+                continue
+            rows.append(row)
+            remaining -= len(row) + 1
+        with self._lock:
+            self._summaries_in_prompt = bool(rows)
+        return "\n".join(rows)
+
+    def analysis_status(self, tool_calls_log: List[dict]) -> str:
+        """Return only bounded state, without persisting any opinion or article text."""
+        with self._lock:
+            if self._in_decision:
+                return "opinion_in_prompt"
+            if self._summaries_in_prompt:
+                return "summaries_in_prompt"
+            if self._total > self._stage_hits:
+                return "tool_results"
+            if self._stage_hits:
+                return "no_opinion_in_prompt"
+        reason = self.empty_search_limitation(tool_calls_log)
+        return reason.removeprefix("news: ") if reason else "skipped"
+
     @property
     def total(self) -> int:
         with self._lock:
@@ -151,9 +266,10 @@ _CURRENT_ACCUMULATOR: ContextVar[Optional[NewsEvidenceAccumulator]] = ContextVar
 )
 
 
-def activate_news_evidence_scope() -> Token:
+def activate_news_evidence_scope(*, matches: Optional[Callable[[CapturedNewsResponse], bool]] = None,
+                                 window_days: int = 3) -> Token:
     """开启一次 Agent 运行的证据作用域，返回重置令牌。"""
-    return _CURRENT_ACCUMULATOR.set(NewsEvidenceAccumulator())
+    return _CURRENT_ACCUMULATOR.set(NewsEvidenceAccumulator(matches=matches, window_days=window_days))
 
 
 def set_news_evidence_accumulator(accumulator: Optional[NewsEvidenceAccumulator]) -> Token:
