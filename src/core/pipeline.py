@@ -2886,8 +2886,13 @@ class StockAnalysisPipeline:
                 # 与普通路径同样按来源逐个登记：Agent 运行期自己搜到的条数、注入的
                 # 社交情绪、注入的本地资讯池。这条路径不经过 format_intel_report()，
                 # 但仍不传拼好的整段，避免以后有人往里加会造占位文本的来源。
+                result.agent_news_status = None
+                if result.news_result_count is not None:
+                    result.agent_news_status = news_evidence.analysis_status(
+                        getattr(agent_result, "tool_calls_log", None) or []
+                    )
                 result.news_evidence_present = news_evidence_present(
-                    result.news_result_count,
+                    result.agent_news_status in ("tool_results", "opinion_in_prompt"),
                     social_evidence_context,
                     persisted_intelligence_context,
                 )

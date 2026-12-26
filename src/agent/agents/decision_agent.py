@@ -311,6 +311,11 @@ should sum to 100; all-zero means no effective signal and must not be faked.
             )
         else:
             parts.append("Synthesise the above into the Decision Dashboard JSON.")
+        from src.agent.news_evidence import get_current_news_evidence
+
+        evidence = get_current_news_evidence()
+        if evidence is not None:
+            evidence.observe_decision_inputs(ctx.opinions)
         return "\n".join(parts)
 
     def post_process(self, ctx: AgentContext, raw_text: str) -> Optional[AgentOpinion]:

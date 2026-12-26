@@ -2284,6 +2284,7 @@ class AnalysisResult:
     # True only for a rendered news section in the standard request. The section
     # may contain placeholders, so diagnostics must also check actual evidence.
     news_context_in_prompt: Optional[bool] = field(default=None, init=False)
+    agent_news_status: Optional[str] = field(default=None, init=False)
     data_sources: str = ""  # 数据来源说明
     success: bool = True
     error_message: Optional[str] = None
@@ -2360,6 +2361,8 @@ class AnalysisResult:
         normalized_patterns = normalize_candlestick_patterns(self.candlestick_patterns)
         if normalized_patterns:
             payload['candlestick_patterns'] = normalized_patterns
+        if self.agent_news_status is not None:
+            payload['agent_news_status'] = self.agent_news_status
         if self.news_context_in_prompt is not None:
             payload['news_context_in_prompt'] = self.news_context_in_prompt
         return payload

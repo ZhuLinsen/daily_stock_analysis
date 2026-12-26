@@ -185,3 +185,68 @@ def test_skill_opinion_weight_service_smoothed_small_samples() -> None:
     assert 1.0 < weights["bull_trend"] <= MAX_SKILL_OPINION_WEIGHT_FACTOR
     assert MIN_SKILL_OPINION_WEIGHT_FACTOR <= weights["hot_theme"] < 1.0
     assert weights["unknown_skill"] == 1.0
+
+
+def test_news_stage_is_traced_to_the_actual_decision_message(monkeypatch):
+    from src.agent.agents.decision_agent import DecisionAgent
+    from src.agent.runner import RunLoopResult
+    from src.services.empty_news import empty_news_disclosure_from_stored
+    from src.services.run_diagnostics import build_run_diagnostic_summary
+
+    for completed, retain in [(False, False), (True, False), (True, True)]:
+        ctx = AgentContext(query="test", stock_code="600519")
+        intel = IntelAgent(tool_registry=MagicMock(), llm_adapter=MagicMock())
+        decision = DecisionAgent(tool_registry=MagicMock(), llm_adapter=MagicMock())
+
+        def search(**kwargs):
+            record_news_evidence(3)
+            if not completed:
+                raise TimeoutError("stage timed out after search")
+            return RunLoopResult(success=True, content='{"signal":"hold","confidence":0.8,"reasoning":"NEWS-OPINION"}')
+
+        monkeypatch.setattr("src.agent.agents.base_agent.run_agent_loop", search)
+        token = activate_news_evidence_scope()
+        try:
+            stage = intel.run(ctx)
+            assert stage.success == completed
+            if not retain:
+                ctx.opinions.clear()
+            prompt = decision.build_user_message(ctx)
+            assert ("NEWS-OPINION" in prompt) == retain
+            evidence = get_current_news_evidence()
+            assert evidence.total == 3
+            state = evidence.analysis_status([])
+            assert state == ("opinion_in_prompt" if retain else "no_opinion_in_prompt")
+            raw = {"news_result_count": 3, "agent_news_status": state, "news_evidence_present": retain}
+            news = build_run_diagnostic_summary(raw_result=raw)["components"]["news"]
+            assert news["status"] == ("ok" if retain else "degraded")
+            assert ("已写入决策提示词" in news["message"]) == retain
+            assert bool(empty_news_disclosure_from_stored(raw, {})) == (not retain)
+        finally:
+            reset_news_evidence_scope(token)
+
+
+def test_agent_search_states_keep_zero_hits_distinct_from_an_unattempted_search():
+    from src.agent.news_evidence import NewsEvidenceAccumulator
+    from src.services.run_diagnostics import build_run_diagnostic_summary
+
+    from src.services.empty_news import empty_news_disclosure_from_stored
+
+    accumulator = NewsEvidenceAccumulator()
+    assert accumulator.analysis_status([]) == "skipped"
+    assert accumulator.analysis_status([{"tool": "search_stock_news", "timeout": True}]) == "timeout"
+    accumulator.record(0)
+    assert accumulator.analysis_status([]) == "empty"
+    accumulator.record(0, failed=True)
+    assert accumulator.analysis_status([]) == "fetch_failed"
+    accumulator.record(2)
+    assert accumulator.analysis_status([]) == "tool_results"
+    for status, text in [("empty", "没有符合条件"), ("timeout", "超时"), ("fetch_failed", "检索失败"), ("skipped", "未执行")]:
+        raw = {"news_result_count": 0, "agent_news_status": status, "news_evidence_present": True}
+        news = build_run_diagnostic_summary(raw_result=raw)["components"]["news"]
+        assert text in news["message"] and "已有其他资讯" in news["message"]
+        assert "缺少新闻" not in news["message"]
+        assert empty_news_disclosure_from_stored(raw, {}) is None
+        raw["news_evidence_present"] = False
+        if status != "empty":
+            assert text in empty_news_disclosure_from_stored(raw, {})

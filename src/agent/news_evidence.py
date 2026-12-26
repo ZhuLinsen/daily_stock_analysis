@@ -42,6 +42,9 @@ class NewsEvidenceAccumulator:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._total = 0
+        self._stage_hits = 0
+        self._news_opinions: List[Any] = []
+        self._in_decision = False
         self._search_failed = False
         self._searched = False
         self._captured_responses: List[CapturedNewsResponse] = []
@@ -101,6 +104,35 @@ class NewsEvidenceAccumulator:
             self._search_failed |= other_failed
             self._total += other_total
             self._captured_responses.extend(other_responses)
+
+    def finish_stage(self, stage: "NewsEvidenceAccumulator", opinion: Any) -> None:
+        """Retain searches even if a stage failed, but only trace opinions it produced."""
+        self.merge_from(stage)
+        hits = stage.total
+        if hits:
+            with self._lock:
+                self._stage_hits += hits
+                if opinion is not None:
+                    self._news_opinions.append(opinion)
+
+    def observe_decision_inputs(self, opinions: List[Any]) -> None:
+        # Match actual objects, never stage names, counts or model-authored strings.
+        with self._lock:
+            self._in_decision = any(
+                item is candidate for item in opinions for candidate in self._news_opinions
+            )
+
+    def analysis_status(self, tool_calls_log: List[dict]) -> str:
+        """Return only bounded state, without persisting any opinion or article text."""
+        with self._lock:
+            if self._in_decision:
+                return "opinion_in_prompt"
+            if self._total > self._stage_hits:
+                return "tool_results"
+            if self._stage_hits:
+                return "no_opinion_in_prompt"
+        reason = self.empty_search_limitation(tool_calls_log)
+        return reason.removeprefix("news: ") if reason else "skipped"
 
     @property
     def total(self) -> int:

@@ -1244,6 +1244,23 @@ def _reconcile_news_history(
     if isinstance(count, bool) or not isinstance(count, int) or count < 0:
         return _component("news", label, "unknown", "未记录有效的新闻检索条数")
     details = {"record_count": count}
+    stage = raw.get("agent_news_status")
+    if count and stage == "opinion_in_prompt":
+        return _component("news", label, "ok", f"检索到 {count} 条新闻，检索阶段的分析意见已写入决策提示词", details)
+    if count and stage == "tool_results":
+        return _component("news", label, "ok", f"检索到 {count} 条新闻，搜索工具已将结果返回给 Agent", details)
+    if count and stage == "no_opinion_in_prompt":
+        suffix = "，另有其他资讯" if evidence is True else ""
+        return _component("news", label, "degraded", f"检索到 {count} 条新闻，决策提示词未包含检索阶段的分析意见{suffix}", details)
+    if not count and isinstance(stage, str):
+        reason = {
+            "skipped": "本次 Agent 未执行新闻检索", "timeout": "新闻检索超时",
+            "fetch_failed": "新闻检索失败", "empty": "新闻检索完成，没有符合条件的新闻",
+        }.get(stage)
+        if reason:
+            suffix = "，已有其他资讯" if evidence is True else "，本次分析缺少新闻"
+            status = "skipped" if stage == "skipped" and evidence is True else "degraded"
+            return _component("news", label, status, reason + suffix, details)
     if included is True and evidence is True:
         text = f"检索到 {count} 条新闻，已将筛选后的摘要写入分析提示词" if count else "实时检索无结果，其他资讯已写入分析提示词"
         return _component("news", label, "ok", text, details)
@@ -1627,7 +1644,7 @@ def build_run_diagnostic_summary(
     if news_runs:
         news = components["news"]
         reasons = _source_failures(news_runs)
-        if (news.details.get("record_count") == 0 and not raw.get("news_search_status")
+        if (news.details.get("record_count") == 0 and not raw.get("agent_news_status")
                 and raw.get("news_evidence_present") is not True):
             outcome = None
             if all(run.get("success") is False for run in news_runs):
