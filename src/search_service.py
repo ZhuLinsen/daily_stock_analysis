@@ -4917,7 +4917,10 @@ class SearchService:
         Returns:
             格式化的情报报告文本
         """
-        lines = [f"【{stock_name} 情报搜索结果】"]
+        # Reserve a share for every admitted headline before allocating longer excerpts.
+        lines = [f"【{str(stock_name or '')[:64]} 情报搜索结果】"]
+        excerpts = {}
+        budget = 6000
         
         # 维度展示顺序
         display_order = ['latest_news', 'announcements', 'market_analysis', 'risk_check', 'earnings', 'industry']
@@ -4941,10 +4944,10 @@ class SearchService:
             # 获取维度描述
             dim_desc = dim_labels.get(dim_name, dim_name)
             
-            lines.append(f"\n{dim_desc} (来源: {resp.provider}):")
+            lines.append(f"\n{dim_desc} (来源: {str(resp.provider)[:40]}):")
             if resp.success and resp.results:
                 i = 0
-                for r in resp.results:
+                for r in resp.results[:6]:
                     title = SearchService._dedup_title_key(r.title)
                     key = (title, str(r.published_date)) if title else None
                     if key and key in seen_titles:
@@ -4964,24 +4967,22 @@ class SearchService:
                                 age_label = "今日"
                             else:
                                 age_label = f"{age_days}天前"
-                            date_str = f" [{r.published_date} · {age_label}]"
+                            date_str = f" [{pub_date.isoformat()} · {age_label}]"
                         else:
-                            date_str = f" [{r.published_date} · 日期未知·勿作短期催化]"
+                            date_str = f" [{str(r.published_date)[:24]} · 日期未知·勿作短期催化]"
                     else:
                         date_str = " [日期未知·勿作短期催化]"
-                    headline = " ".join((r.title or "").split())[:160]
-                    lines.append(f"  {i}. {headline}{date_str}")
+                    headline = " ".join((r.title or "").split())
+                    if len(headline) > 64:
+                        headline = headline[:63] + "…"
+                    source = " ".join((r.source or "").split())[:20]
+                    category = str(r.relevance_category or "")[:12]
+                    suffix = f" · {category}" if category else ""
+                    lines.append(f"{i}. {headline}{date_str} {source}{suffix}".rstrip())
                     snippet = " ".join((r.snippet or "").split())
-                    lines.append("     " + snippet[:320] + ("…" if len(snippet) > 320 else ""))
-                    if r.relevance_category or r.relevance_reasons:
-                        relevance_parts = []
-                        if r.relevance_category:
-                            relevance_parts.append(r.relevance_category)
-                        if r.relevance_score is not None:
-                            relevance_parts.append(f"score={r.relevance_score}")
-                        if r.relevance_reasons:
-                            relevance_parts.append(f"依据: {'；'.join(r.relevance_reasons[:3])}")
-                        lines.append(f"     关联度: {'; '.join(relevance_parts)}")
+                    if snippet:
+                        weight = 2 if dim_name in {"announcements", "risk_check"} else 1
+                        excerpts[len(lines) - 1] = (snippet, weight)
                 if not i:
                     lines.append("  与前述新闻重复，已合并")
             elif resp.success:
@@ -4989,6 +4990,19 @@ class SearchService:
             else:
                 lines.append("  检索失败，无法判断是否有相关信息")
         
+        # Short items release their unused allowance to the rest. Keep complete
+        # rows even for the last dimension, so a long first article cannot starve it.
+        available = budget - len("\n".join(lines))
+        weights = sum(w for _, w in excerpts.values())
+        for index in sorted(excerpts, key=lambda k: len(excerpts[k][0]) / excerpts[k][1]):
+            snippet, weight = excerpts[index]
+            size = min(320, available * weight // weights - 1)
+            weights -= weight
+            if size < 2:
+                continue
+            text = snippet if len(snippet) <= size else snippet[:size - 1] + "…"
+            lines[index] += "\n" + text
+            available -= len(text) + 1
         return "\n".join(lines)
     
     def batch_search(

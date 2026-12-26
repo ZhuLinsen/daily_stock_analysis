@@ -420,6 +420,10 @@ class BaseAgent(ABC):
         import json
         parts: List[str] = []
         for key, value in ctx.data.items():
+            if (self.agent_name == "decision" and key == "intel_opinion"
+                    and any(op.raw_data is value for op in ctx.opinions)):
+                # DecisionAgent includes this exact opinion in the evidence chain.
+                continue
             if value is not None:
                 payload = (
                     sanitize_portfolio_context_for_llm(value)

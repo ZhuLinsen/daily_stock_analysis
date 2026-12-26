@@ -49,7 +49,8 @@ class NewsEvidenceAccumulator:
         self._lock = threading.Lock()
         self._total = 0
         self._stage_hits = 0
-        self._news_opinions: List[Any] = []
+        self._news_opinions: List[tuple[Any, list[CapturedNewsResponse]]] = []
+        self._covered: set[int] = set()
         self._in_decision = False
         self._search_failed = False
         self._searched = False
@@ -116,17 +117,32 @@ class NewsEvidenceAccumulator:
         self.merge_from(stage)
         hits = stage.total
         if hits:
+            captures = stage.captured_responses
             with self._lock:
                 self._stage_hits += hits
                 if opinion is not None:
-                    self._news_opinions.append(opinion)
+                    self._news_opinions.append((opinion, captures))
 
     def observe_decision_inputs(self, opinions: List[Any]) -> None:
         # Match actual objects, never stage names, counts or model-authored strings.
         with self._lock:
-            self._in_decision = any(
-                item is candidate for item in opinions for candidate in self._news_opinions
-            )
+            self._in_decision = False
+            self._covered.clear()
+            for candidate, captures in self._news_opinions:
+                if not any(item is candidate for item in opinions):
+                    continue
+                intel = getattr(candidate, "agent_name", None) == "intel"
+                if intel and not str(getattr(candidate, "reasoning", "") or "").strip():
+                    continue
+                self._in_decision = True
+                # An empty/default opinion or unrelated technical judgment must
+                # never suppress evidence from a failed news stage.
+                raw = getattr(candidate, "raw_data", None)
+                events = raw.get("key_news") if isinstance(raw, dict) else None
+                if (intel and isinstance(events, list)
+                        and any(isinstance(e, dict) and isinstance(e.get("title"), str)
+                                and e["title"].strip() for e in events)):
+                    self._covered.update(id(c) for c in captures)
 
     def decision_news(self) -> str:
         """Give the final model dated evidence even if no specialist opinion survived."""
@@ -136,10 +152,13 @@ class NewsEvidenceAccumulator:
             return ""
         today = date.today()
         selected = {}
+        with self._lock:
+            covered = self._covered.copy()
+        priority = {"risk_check": 0, "announcements": 1, "earnings": 2, "latest_news": 3}
         for captured in self.captured_responses:
             if not self._matches(captured):
                 continue
-            for item in captured.response.results:
+            for rank, item in enumerate(captured.response.results):
                 published = SearchService._normalize_news_publish_date(getattr(item, "published_date", None))
                 if published is None or not 0 <= (today - published).days < self._window_days:
                     continue
@@ -148,21 +167,38 @@ class NewsEvidenceAccumulator:
                 if not title or not snippet:
                     continue
                 key = (published, SearchService._dedup_title_key(title))
-                if key in selected and len(snippet) <= len(selected[key]["summary"]):
+                # Interleave dimensions so all first-ranked hits precede the next round.
+                order = (id(captured) in covered, rank, priority.get(captured.dimension, 4), -len(snippet))
+                if key in selected and selected[key][0] <= order:
                     continue
-                selected[key] = {
+                selected[key] = (order, {
                     "date": published.isoformat(), "title": title, "summary": snippet,
                     "source": str(getattr(item, "source", "") or "")[:64],
-                }
-        # Limit repeated searches. Keep the date and source attached to every excerpt.
+                })
+
+        # A surviving intel assessment already includes its key events. Keep only
+        # a few dated references for it. Missing assessments get the budget first.
         rows = []
-        size = 0
-        for entry in selected.values():
+        remaining = 6000
+        references = 0
+        pending = sum(not order[0] for order, _ in selected.values())
+        for order, entry in sorted(selected.values(), key=lambda pair: pair[0]):
+            if order[0]:
+                if references >= 3:
+                    break
+                entry.pop("summary")
+                references += 1
+            else:
+                allowance = remaining // pending - len(json.dumps({**entry, "summary": ""}, ensure_ascii=False))
+                limit = max(60, allowance - 1)
+                if len(entry["summary"]) > limit:
+                    entry["summary"] = entry["summary"][:limit - 1] + "…"
+                pending -= 1
             row = json.dumps(entry, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
-            if size + len(row) > 12000:
-                break
+            if len(row) > remaining:
+                continue
             rows.append(row)
-            size += len(row) + 1
+            remaining -= len(row) + 1
         with self._lock:
             self._summaries_in_prompt = bool(rows)
         return "\n".join(rows)

@@ -149,3 +149,24 @@ def test_real_news_search_with_no_results_is_successful():
     assert payload["success"] is True
     assert payload["results_count"] == 0
     assert payload["results"] == []
+
+
+def test_model_receives_one_report_while_raw_search_details_are_preserved():
+    from src.agent.runner import _compact_news_for_model
+
+    payload = {"report": "dated analysis", "dimensions": {"latest_news": {"results": [{"title": "abc"}]}}}
+    registry = ToolRegistry()
+    registry.register(ToolDefinition(name="search_comprehensive_intel", description="Fixture",
+                                     parameters=[], handler=lambda: payload))
+    call = ToolCall(id="intel", name="search_comprehensive_intel", arguments={})
+    result = _execute_tools([call], registry, 1, None, [])[0]
+    assert json.loads(result["result_str"]) == payload
+    assert json.loads(result["model_result_str"]) == {"report": "dated analysis"}
+    untouched = json.dumps({**payload, "report": ""})
+    assert _compact_news_for_model(call.name, untouched) == untouched
+    assert _compact_news_for_model("other", result["result_str"]) == result["result_str"]
+    article = {"title": "a", "snippet": "b" * 700, "url": "https://example.com/news"}
+    raw = json.dumps({"results": [article]})
+    projected = json.loads(_compact_news_for_model("search_stock_news", raw))
+    assert len(projected["results"][0]["snippet"]) == 320
+    assert projected["results"][0]["url"] == article["url"]

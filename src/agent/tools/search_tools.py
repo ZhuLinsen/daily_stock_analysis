@@ -331,7 +331,7 @@ search_comprehensive_intel_tool = ToolDefinition(
     name="search_comprehensive_intel",
     description="Multi-dimensional intelligence search: latest news, market analysis, "
                 "risk checking, earnings outlook, and industry trends for a stock. "
-                "Returns a report and structured results for the same events. Count each event once. "
+                "Returns a report grouped by topic. Count each event once. "
                 "Assess the dated evidence, including conflicting reports, and explain its impact.",
     parameters=[
         ToolParameter(

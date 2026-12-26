@@ -230,6 +230,76 @@ def test_news_stage_is_traced_to_the_actual_decision_message(monkeypatch):
             reset_news_evidence_scope(token)
 
 
+def test_decision_only_compacts_covered_stage_and_uses_fallback_for_missing_analysis():
+    import json
+    from src.agent.agents.decision_agent import DecisionAgent
+    from src.agent.news_evidence import NewsEvidenceAccumulator
+    from src.search_service import SearchResponse, SearchResult
+
+    def capture(prefix, dimension):
+        stage = NewsEvidenceAccumulator()
+        articles = [
+            SearchResult(f"{prefix}{i}", f"detail-{prefix}{i}", "", "公告", date.today().isoformat())
+            for i in range(6)
+        ]
+        stage.record(len(articles))
+        stage.record_response(dimension, SearchResponse("q", articles, "fixture"), stock_code="600519")
+        return stage
+
+    parent = NewsEvidenceAccumulator(matches=lambda item: item.stock_code == "600519")
+    raw = {"key_news": [{"title": "A0", "impact": "neutral"}], "reasoning": "INTEL_RESULT"}
+    opinion = AgentOpinion(agent_name="intel", signal="hold", confidence=.8, reasoning="INTEL_RESULT", raw_data=raw)
+    parent.finish_stage(capture("A", "latest_news"), opinion)
+    parent.finish_stage(capture("B", "risk_check"), None)
+    parent.observe_decision_inputs([opinion])
+    rows = [json.loads(row) for row in parent.decision_news().splitlines()]
+    assert [r["summary"] for r in rows if "summary" in r] == [f"detail-B{i}" for i in range(6)]
+    assert len([r for r in rows if "summary" not in r]) == 3
+    assert all(r["date"] and r["source"] for r in rows)
+
+    ctx = AgentContext(query="test", stock_code="600519")
+    ctx.opinions.append(opinion)
+    ctx.set_data("intel_opinion", raw)
+    agent = DecisionAgent(tool_registry=MagicMock(), llm_adapter=MagicMock())
+    assert "INTEL_RESULT" not in agent._inject_cached_data(ctx)
+    assert agent.build_user_message(ctx).count("INTEL_RESULT") == 1
+    ctx.opinions.clear()
+    assert "INTEL_RESULT" in agent._inject_cached_data(ctx)
+    parent.observe_decision_inputs([])
+    assert parent.decision_news().count("detail-") == 12
+    opinion.reasoning = ""
+    parent.observe_decision_inputs([opinion])
+    assert parent.decision_news().count("detail-") == 12
+    assert parent.analysis_status([]) == "summaries_in_prompt"
+
+
+def test_long_news_budget_keeps_each_dimension_and_unbroken_fallback_json():
+    import json
+    from src.agent.news_evidence import NewsEvidenceAccumulator
+    from src.search_service import SearchResponse, SearchResult, SearchService
+
+    acc = NewsEvidenceAccumulator(matches=lambda _: True)
+    items = {}
+    for name in ("industry", "market_analysis", "earnings", "latest_news", "announcements", "risk_check"):
+        articles = [
+            SearchResult(f"{name}-{i}", "消" * 600, "", "来源", date.today().isoformat())
+            for i in range(6)
+        ]
+        response = SearchResponse("q", articles, "fixture")
+        acc.record_response(name, response, stock_code="600519")
+        items[name] = response
+    report = SearchService.format_intel_report(None, items, "测试")
+    backup = acc.decision_news()
+    assert len(report) <= 6000 and len(backup) <= 6000
+    assert report.count("…") == 36
+    assert len(report.split("risk_check-0")[1].splitlines()[1]) > len(report.split("industry-0")[1].splitlines()[1])
+    rows = [json.loads(row) for row in backup.splitlines()]
+    assert len(rows) == 36 and all(row["summary"] for row in rows)
+    assert rows[0]["title"] == "risk_check-0"
+    assert {r["title"] for r in rows[:6]} == {f"{name}-0" for name in items}
+    assert all(len(r.snippet) == 600 for item in items.values() for r in item.results)
+
+
 def test_agent_search_states_keep_zero_hits_distinct_from_an_unattempted_search():
     from src.agent.news_evidence import NewsEvidenceAccumulator
     from src.services.run_diagnostics import build_run_diagnostic_summary
