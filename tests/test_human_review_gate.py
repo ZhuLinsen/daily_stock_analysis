@@ -35,6 +35,8 @@ def run(pulls, event=None, *, before=None, schedule=False, history=(), fresh=Non
       JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
     const writes = [];
     const changes = [];
+    const core = {setFailed: message => changes.push(['error', message])};
+    const find = n => pulls.find(pr => pr.number === n);
     const source = signal || (event && {event:'pull_request', head_sha:event.head.sha,
       display_title:'Review ' + event.head.sha + ' from ' + (before || 'none'), pull_requests:[]});
     const context = {repo:{owner:'owner', repo:'repo'},
@@ -44,11 +46,29 @@ def run(pulls, event=None, *, before=None, schedule=False, history=(), fresh=Non
     Date.now = () => now;
     const issues = {
       listEvents() {},
-      addLabels: async p => changes.push(['add',p.issue_number,p.labels[0]]),
-      removeLabel: async p => changes.push(['remove',p.issue_number,p.name]),
+      addLabels: async p => {
+        changes.push(['add',p.issue_number,p.labels[0]]);
+        find(p.issue_number).labels.push({name:p.labels[0]});
+      },
+      removeLabel: async p => {
+        changes.push(['remove',p.issue_number,p.name]);
+        const pr = find(p.issue_number);
+        pr.labels = pr.labels.filter(item => item.name !== p.name);
+      },
     };
     let planning = true;
     const github = {
+      graphql: async (query, {id}) => {
+        if (!query.includes('convertPullRequestToDraft(input: {pullRequestId: $id})')) {
+          throw Error('Unexpected mutation');
+        }
+        const pr = pulls.find(row => row.node_id === id);
+        if (!pr || pr.draft || pr.state !== 'open') throw Error('Invalid draft target');
+        if (pr.denied) throw Error('Forbidden');
+        changes.push(['draft',pr.number]);
+        pr.draft = true;
+        return {convertPullRequestToDraft:{pullRequest:{isDraft:true}}};
+      },
       rest:{issues, pulls:{
         list() {},
         get:async p => ({data:fresh || pulls.find(pr => pr.number === p.pull_number)}),
@@ -81,8 +101,8 @@ def run(pulls, event=None, *, before=None, schedule=False, history=(), fresh=Non
     """
     result = subprocess.run(
         [node, "-e", js], input=json.dumps(dict(pulls=pulls, event=event, before=before, schedule=schedule,
-                                                  history=history, fresh=fresh, initial=initial, operations=operations,
-                                                  signal=signal)),
+                                                history=history, fresh=fresh, initial=initial, operations=operations,
+                                                signal=signal)),
         capture_output=True, encoding="utf-8", check=True, timeout=20,
     )
     if operations:
@@ -92,6 +112,7 @@ def run(pulls, event=None, *, before=None, schedule=False, history=(), fresh=Non
 
 def pr(sha, body, number=42, labeled=False):
     return {"head": {"sha": sha}, "body": body, "number": number, "base": {"ref": "main"},
+            "node_id": f"PR_{number}", "draft": False,
             "labels": [{"name": "needs-human-review"}] if labeled else [], "state": "open"}
 
 
@@ -145,7 +166,7 @@ def test_manual_backfill_checks_only_explicit_declarations():
         "    " + CHECKED, "<!--\n" + CHECKED + "\n-->", "```md\n" + CHECKED + "\n```",
         "~~~\n" + CHECKED + "\n~~~", "~~" + CHECKED + "~~",
     ]
-    rows = [pr(str(i), body) for i, body in enumerate(valid + invalid)]
+    rows = [pr(str(i), body, number=i) for i, body in enumerate(valid + invalid)]
     assert run(rows) == [
         (str(i), "human-review", "success" if i < len(valid) else "failure")
         for i in range(len(rows))
@@ -163,13 +184,13 @@ def test_existing_english_ownership_declaration_requires_the_full_checked_statem
         line + "\n" + CHECKED,
         "```md\n" + line + "\n```",
     ]
-    rows = [pr(str(i), body) for i, body in enumerate(bodies)]
+    rows = [pr(str(i), body, number=i) for i, body in enumerate(bodies)]
     assert [state for _, _, state in run(rows)] == ["success"] + ["failure"] * 5
 
 
 def test_latest_body_wins_and_same_sha_cannot_overwrite_failure():
     old = pr("head", CHECKED)
-    unchecked = pr("head", BOX)
+    unchecked = pr("head", BOX, number=43)
     pending = ("head", "human-review", "pending")
     failed = ("head", "human-review", "failure")
     assert run([unchecked, pr("other", CHECKED)], old) == [pending, failed]
@@ -190,7 +211,7 @@ def test_fork_signal_and_previous_shared_commit_only_recheck_live_prs():
         (current, "human-review", "pending"), (current, "human-review", "failure"),
         (previous, "human-review", "success"),
     ]
-    assert run(rows, moved, before=previous, operations=True) == [["add", 52, "needs-human-review"]]
+    assert run(rows, moved, before=previous, operations=True) == [["add", 52, "needs-human-review"], ["draft", 52]]
     assert run([old], moved, before=previous) == [(previous, "human-review", "success")]
     assert run([], moved, before=previous) == []
 
@@ -204,7 +225,37 @@ def test_signal_cannot_supply_a_verdict_or_publish_to_an_unrelated_commit():
     assert run([row], signal=dict(source, event="push")) == []
     assert run([row], signal=dict(source, head_sha="e" * 40)) == []
     assert run([row], signal=dict(source, head_sha="e" * 40,
-                                   display_title=f"Review {head} from none")) == [(head, "human-review", "failure")]
+                                  display_title=f"Review {head} from none")) == [(head, "human-review", "failure")]
+
+
+def test_draft_is_one_way_and_per_pr_even_on_a_shared_head():
+    missing = pr("head", BOX, labeled=True)
+    valid = dict(pr("head", CHECKED, number=43, labeled=True), draft=True)
+    owner = dict(pr("head", None, number=44), user={"id": 42829555})
+    rows = [missing, valid, owner, pr("head", CHECKED, number=45)]
+    assert run(rows, missing, operations=True) == [["draft", 42], ["remove", 43, "needs-human-review"]]
+    assert run([missing], operations=True) == [["draft", 42]]
+    assert run([dict(missing, draft=True)], operations=True) == []
+    assert run([dict(missing, draft=True, labels=[])], operations=True) == [["add", 42, "needs-human-review"]]
+    assert "markPullRequestReadyForReview" not in WORKFLOW["jobs"]["declaration"]["steps"][0]["with"]["script"]
+
+
+def test_recheck_before_converting_a_live_pr():
+    row = pr("head", BOX, labeled=True)
+    assert run([row], row, fresh=dict(row, updated_at="new"), operations=True) == [["draft", 42]]
+    for changed in ({"body": CHECKED}, {"head": {"sha": "moved"}}, {"base": {"ref": "dev"}},
+                    {"labels": []}, {"state": "closed"}, {"draft": True}, {"user": {"id": 42829555}}):
+        assert run([row], row, fresh={**row, **changed}, operations=True) == []
+
+
+def test_draft_error_is_visible_without_skipping_other_prs_or_weakening_the_gate():
+    denied = dict(pr("head", BOX), denied=True)
+    rows = [denied, pr("head", None, number=43, labeled=True)]
+    add, error, draft = run(rows, operations=True)
+    assert add == ["add", 42, "needs-human-review"]
+    assert error[0] == "error" and "#42" in error[1] and "Forbidden" in error[1]
+    assert draft == ["draft", 43]
+    assert run(rows)[-1] == ("head", "human-review", "failure")
 
 
 def test_seven_day_grace_and_final_live_check():
@@ -217,13 +268,16 @@ def test_seven_day_grace_and_final_live_check():
     def sweep(*, history=(stamp,), fresh=None, schedule=True):
         return run([waiting], schedule=schedule, history=history, fresh=fresh, operations=True)
 
-    assert run([pr("head", BOX)], schedule=True, operations=True) == [["add", 42, label]]
+    assert run([pr("head", BOX)], schedule=True, operations=True) == [["add", 42, label], ["draft", 42]]
     assert run([ready], operations=True) == [["remove", 43, label]]
-    assert sweep(schedule=False) == []
-    assert sweep(history=[dict(stamp, created_at="2026-12-18T00:00:01Z")]) == []
+    assert sweep(schedule=False) == [["draft", 42]]
+    assert sweep(history=[dict(stamp, created_at="2026-12-18T00:00:01Z")]) == [["draft", 42]]
     assert sweep() == [["closed", 42]]
-    assert sweep(history=[stamp, {"event": "reopened"}]) == [["remove", 42, label], ["add", 42, label]]
-    assert sweep(history=[dict(stamp, actor={"login": "other"})]) == [["remove", 42, label], ["add", 42, label]]
+    assert run([dict(waiting, draft=True)], schedule=True, history=[stamp], operations=True) == [["closed", 42]]
+    reset = [["remove", 42, label], ["add", 42, label], ["draft", 42]]
+    assert sweep(history=[stamp, {"event": "reopened"}]) == reset
+    assert sweep(history=[stamp, {"event": "base_ref_changed"}]) == reset
+    assert sweep(history=[dict(stamp, actor={"login": "other"})]) == reset
     assert run([waiting, ready], schedule=True, history=[stamp], operations=True) == [
         ["closed", 42], ["remove", 43, label],
     ]
@@ -241,7 +295,7 @@ def test_inline_ticks_are_not_open_fences():
         "~~~lang`example\n" + CHECKED,
         "````md\n```\n" + CHECKED,
     ]
-    assert [state for _, _, state in run([pr(str(i), text) for i, text in enumerate(bodies)])] == [
+    assert [state for _, _, state in run([pr(str(i), text, number=i) for i, text in enumerate(bodies)])] == [
         "success", "success", "success", "failure", "failure", "failure",
     ]
 
@@ -270,7 +324,7 @@ def test_only_owner_authored_pr_is_exempt():
     assert run([owner], schedule=True) == [("head", "human-review", "success")]
     assert run([dict(owner, body=BOX, labels=[], draft=True)], operations=True) == []
     assert run([owner, other], owner)[-1] == ("head", "human-review", "failure")
-    assert run([other], owner, operations=True) == [["add", 43, label]]
+    assert run([other], owner, operations=True) == [["add", 43, label], ["draft", 43]]
     assert run([other], schedule=True)[-1] == ("head", "human-review", "failure")
     assert run([owner, dict(other, labels=owner["labels"])],
                schedule=True, history=[stamp])[-1] == ("head", "human-review", "success")
