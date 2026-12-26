@@ -7,8 +7,12 @@ from unittest import mock
 import warnings
 
 import pandas as pd
+import pytest
 
+from src import quant_factors
 from src.quant_factors import QuantFactorResult, compute_quant_factors
+
+EQUAL_TYPICAL_PRICES = ((10.05, 9.85, 9.87), (10.05, 9.86, 9.86))
 
 
 def _make_ohlcv(
@@ -213,6 +217,97 @@ class TestComputeQuantFactors:
         assert res.donchian_low_20 is not None
         assert res.donchian_low_20 >= 99.0
         assert res.donchian_signal == "breakdown_20_low"
+
+
+class TestAtrAndMfi:
+    """Each case runs with TA-Lib (when installed) and with the numpy fallback."""
+
+    @staticmethod
+    def _bars(rows: list[tuple[float, float, float]], volumes: list[float] | None = None) -> pd.DataFrame:
+        frame = pd.DataFrame(rows, columns=["high", "low", "close"])
+        frame["open"] = frame["close"]
+        frame["volume"] = volumes if volumes is not None else 1_000_000.0
+        frame["date"] = pd.date_range("2026-01-01", periods=len(rows)).strftime("%Y-%m-%d")
+        return frame
+
+    @pytest.fixture(params=["talib", "fallback"], autouse=True)
+    def _backend(self, request, monkeypatch):
+        if request.param == "fallback":
+            monkeypatch.setattr(quant_factors, "talib", None)
+        elif quant_factors.talib is None:
+            pytest.skip("TA-Lib is not installed in this environment")
+
+    @pytest.mark.parametrize("bars", [20, 21, 60])
+    def test_first_day_range_of_new_listing_does_not_widen_stops(self, bars):
+        # The listing day spans 10 to 30; every later bar has a true range of exactly 1.
+        df = self._bars([(30.0, 10.0, 20.0)] + [(20.5, 19.5, 20.0)] * (bars - 1))
+        res = compute_quant_factors(df, "301999")
+        assert res.atr_14 == pytest.approx(1.0, rel=1e-12)
+        assert res.atr_stop_loss_long == pytest.approx(18.0, rel=1e-12)
+        assert res.atr_take_profit_2r == pytest.approx(24.0, rel=1e-12)
+
+    def test_trailing_stop_uses_previous_bar_atr(self):
+        df = self._bars([(30.0, 10.0, 20.0)] + [(20.5, 19.5, 20.0)] * 38 + [(20.5, 14.5, 15.0)])
+        res = compute_quant_factors(df, "301999")
+        assert res.atr_14 == pytest.approx((13 * 1.0 + 6.0) / 14, rel=1e-12)
+        assert res.atr_trailing_stop_long == pytest.approx(20.5 - 2.0, rel=1e-12)
+        assert res.atr_trailing_stop_breached is True
+
+    def test_atr_is_seeded_with_mean_true_range(self):
+        # True ranges of bars 1 to 19 are 1, 2, ..., 19: the mean of the first 14, then Wilder smoothing.
+        df = self._bars([(100.0, 100.0, 100.0)] + [(100.0 + i / 2, 100.0 - i / 2, 100.0) for i in range(1, 20)])
+        expected = sum(range(1, 15)) / 14
+        for true_range in range(15, 20):
+            expected = (expected * 13 + true_range) / 14
+        assert compute_quant_factors(df, "600519").atr_14 == pytest.approx(expected, rel=1e-12)
+
+    def test_mfi_ignores_rounding_of_equal_typical_prices(self):
+        # Both bars add up to 29.77, but their typical prices differ in the last digit as floats.
+        first, second = EQUAL_TYPICAL_PRICES
+        assert sum(first) / 3.0 != sum(second) / 3.0
+        rows = [first, second] * 15
+        # Only the last bar moves, and it moves down.
+        rows[-1] = tuple(round(price - 1.0, 2) for price in second)
+        res = compute_quant_factors(self._bars(rows), "600519")
+        assert res.mfi_14 == 0.0
+        assert res.mfi_status == "oversold"
+
+    @pytest.mark.parametrize("traded", [True, False])
+    def test_mfi_is_unavailable_without_money_flow_in_window(self, traded):
+        rows = [(10.5 + i % 3, 9.5 + i % 3, 10.0 + i % 3) for i in range(30)]
+        volumes = [1_000_000.0] * 30
+        if traded:  # volume, but no price move
+            rows[-15:] = [EQUAL_TYPICAL_PRICES[i % 2] for i in range(15)]
+        else:  # price moves, but no volume
+            volumes[-14:] = [0.0] * 14
+        res = compute_quant_factors(self._bars(rows, volumes), "600519")
+        assert res.mfi_14 is None
+        assert res.mfi_status == "neutral"
+
+    def test_mfi_hand_computed(self):
+        # One-tick moves between 10.00 and 10.01: seven up moves at 10.01 and seven down moves at 10.00.
+        rows = [(10.0 + 0.01 * (i % 2),) * 3 for i in range(30)]
+        volumes = [3_000_000.0 if i % 2 else 1_000_000.0 for i in range(30)]
+        res = compute_quant_factors(self._bars(rows, volumes), "600519")
+        assert res.mfi_14 == pytest.approx(100.0 * 30.03 / 40.03, rel=1e-9)
+
+    @pytest.mark.parametrize(
+        ("up_volume", "down_volume", "expected", "status"),
+        [(1, 4, 20.0, "oversold"), (9, 11, 45.0, "neutral"), (11, 9, 55.0, "neutral"), (4, 1, 80.0, "overbought")],
+    )
+    def test_mfi_status_is_exact_on_its_limits(self, up_volume, down_volume, expected, status):
+        # Up moves end at 10.1 and down moves at 10.0; the volumes make the money flows an exact ratio.
+        rows = [(10.0 + 0.1 * (i % 2),) * 3 for i in range(30)]
+        volumes = [up_volume * 100_000.0 if i % 2 else down_volume * 101_000.0 for i in range(30)]
+        res = compute_quant_factors(self._bars(rows, volumes), "600519")
+        assert res.mfi_14 == expected
+        assert res.mfi_status == status
+
+    @pytest.mark.parametrize(("step", "expected"), [(0.07, 100.0), (-0.07, 0.0)])
+    def test_mfi_of_one_way_window_is_exactly_at_its_bound(self, step, expected):
+        rows = [(round(20.0 + step * i, 2),) * 3 for i in range(30)]
+        volumes = [1_234_567.0 + 98_765.0 * (i * i % 17) for i in range(30)]
+        assert compute_quant_factors(self._bars(rows, volumes), "600519").mfi_14 == expected
 
 
 class TestStockAnalyzerIntegration:
