@@ -1636,12 +1636,91 @@ def format_feishu_markdown_blocks(content: str) -> List[Tuple[str, str]]:
     ]
 
 
+def _build_divider_hoisted_ranges(
+    items: List[Tuple[str, str, str, int]],
+    lo: int,
+    hi: int,
+    cuts: List[int],
+    *,
+    peel_last_trailing_divider: bool = False,
+) -> List[Tuple[int, int, Optional[str], bool]]:
+    """Build sub-ranges for ``cuts``, hoisting inter-section dividers into the next range's ``sep``."""
+    ranges: List[Tuple[int, int, Optional[str], bool]] = []
+    seg_start = lo
+    seg_sep: Optional[str] = None
+
+    for cut in cuts:
+        div_start = cut
+        while div_start > seg_start and items[div_start - 1][2] == "divider":
+            div_start -= 1
+        if seg_start < div_start < cut:
+            ranges.append((seg_start, div_start, seg_sep, False))
+            seg_sep = (
+                "".join(f"{items[j][0]}{items[j][1]}" for j in range(div_start, cut))
+                + items[cut][0]
+            )
+        else:
+            ranges.append((seg_start, cut, seg_sep, False))
+            seg_sep = None
+        seg_start = cut
+
+    ranges.append((seg_start, hi, seg_sep, peel_last_trailing_divider))
+    return ranges
+
+
 def _partition_feishu_range(
     items: List[Tuple[str, str, str, int]],
     lo: int,
     hi: int,
-) -> List[Tuple[int, int]]:
+    *,
+    peel_trailing_divider: bool = False,
+) -> List[Tuple[int, int, Optional[str], bool]]:
     """Partition ``items[lo:hi]`` at the highest available structural boundary."""
+    # 0. Divider-delimited heading sections: when a horizontal divider ('---' -> '────────')
+    #    immediately precedes a heading, treat those divider-bounded headings as primary
+    #    section boundaries (highest heading rank first) and hoist the inter-section divider
+    #    into the next node's ``sep``. This prevents embedded ATX/Setext headings inside
+    #    untrusted section bodies (e.g., '## 公告摘要' or '标题\n===' in latest_news) from
+    #    splitting a stock section, and stops a trailing section divider from pushing an
+    #    otherwise fitting stock section over the single-card budget.
+    for target_level in range(1, 9):
+        delimited_cuts = [
+            k
+            for k in range(lo + 1, hi)
+            if items[k][2] == "heading"
+            and 0 < items[k][3] <= target_level
+            and items[k - 1][2] == "divider"
+        ]
+        if delimited_cuts:
+            return _build_divider_hoisted_ranges(
+                items,
+                lo,
+                hi,
+                delimited_cuts,
+                peel_last_trailing_divider=True,
+            )
+
+    # 0b. Separate a trailing divider (or, on the final divider-delimited section, a trailing
+    #     divider followed only by non-heading footer lines such as timestamp/model metadata)
+    #     before subdividing the section's internal headings.
+    if peel_trailing_divider:
+        trailing_div: Optional[int] = None
+        for idx in range(hi - 1, lo, -1):
+            if items[idx][2] == "heading":
+                break
+            if items[idx][2] == "divider":
+                trailing_div = idx
+                break
+        if trailing_div is not None and trailing_div < hi - 1:
+            return _build_divider_hoisted_ranges(items, lo, hi, [trailing_div + 1])
+
+    if items[hi - 1][2] == "divider":
+        div_start = hi - 1
+        while div_start > lo and items[div_start - 1][2] == "divider":
+            div_start -= 1
+        if div_start > lo:
+            return [(lo, div_start, None, False), (div_start, hi, None, False)]
+
     # 1. Markdown headings (# -> 1, Setext === -> 2, ## -> 3, Setext --- -> 4, ###..###### -> 5..8)
     #    preserve CommonMark H1 > H2 > H3..H6 hierarchy while letting ATX break same-level ties over
     #    Setext (so ## 600016 outranks embedded 'text\n---', while '600016\n---' still owns '### 作战计划').
@@ -1653,14 +1732,14 @@ def _partition_feishu_range(
         ]
         if heading_cuts:
             bounds = [lo, *heading_cuts, hi]
-            return [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+            return [(bounds[i], bounds[i + 1], None, False) for i in range(len(bounds) - 1)]
 
     # 2. Horizontal dividers ('---' -> '────────') separate heading-less sections or split
     #    an oversized single heading section at internal thematic breaks before paragraph splits.
     divider_cuts = [k + 1 for k in range(lo, hi - 1) if items[k][2] == "divider"]
     if divider_cuts:
         bounds = [lo, *divider_cuts, hi]
-        return [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+        return [(bounds[i], bounds[i + 1], None, False) for i in range(len(bounds) - 1)]
 
     # 3. Blank-line paragraph boundaries ("\n\n"), keeping any trailing divider or Setext underline attached.
     para_cuts = [
@@ -1672,10 +1751,10 @@ def _partition_feishu_range(
     ]
     if para_cuts:
         bounds = [lo, *para_cuts, hi]
-        return [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+        return [(bounds[i], bounds[i + 1], None, False) for i in range(len(bounds) - 1)]
 
     # 4. Individual atomic leaf blocks (wide-table micro-card, closed fenced code block, or line).
-    return [(k, k + 1) for k in range(lo, hi)]
+    return [(k, k + 1, None, False) for k in range(lo, hi)]
 
 
 def format_feishu_markdown_tree(content: str) -> List[FeishuMarkdownNode]:
@@ -1690,19 +1769,42 @@ def format_feishu_markdown_tree(content: str) -> List[FeishuMarkdownNode]:
     if not items:
         return []
 
-    def _build_node(lo: int, hi: int) -> FeishuMarkdownNode:
+    def _build_node(
+        lo: int,
+        hi: int,
+        *,
+        sep_override: Optional[str] = None,
+        peel_trailing_divider: bool = False,
+    ) -> FeishuMarkdownNode:
         if hi - lo == 1:
             sep, block, _kind, _lvl = items[lo]
-            return FeishuMarkdownNode(sep=sep, text=block, children=())
-        sub_ranges = _partition_feishu_range(items, lo, hi)
-        children = tuple(_build_node(a, b) for a, b in sub_ranges)
+            return FeishuMarkdownNode(
+                sep=sep if sep_override is None else sep_override,
+                text=block,
+                children=(),
+            )
+        sub_ranges = _partition_feishu_range(
+            items, lo, hi, peel_trailing_divider=peel_trailing_divider,
+        )
+        children = tuple(
+            _build_node(
+                a,
+                b,
+                sep_override=(sep_override if idx == 0 and child_sep is None else child_sep),
+                peel_trailing_divider=child_peel,
+            )
+            for idx, (a, b, child_sep, child_peel) in enumerate(sub_ranges)
+        )
         text = children[0].text + "".join(f"{c.sep}{c.text}" for c in children[1:])
         return FeishuMarkdownNode(sep=children[0].sep, text=text, children=children)
 
     if len(items) == 1:
         return [_build_node(0, 1)]
     top_ranges = _partition_feishu_range(items, 0, len(items))
-    return [_build_node(a, b) for a, b in top_ranges]
+    return [
+        _build_node(a, b, sep_override=child_sep, peel_trailing_divider=child_peel)
+        for a, b, child_sep, child_peel in top_ranges
+    ]
 
 
 def format_feishu_markdown(content: str) -> str:

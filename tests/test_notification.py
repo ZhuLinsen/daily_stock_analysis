@@ -539,6 +539,113 @@ class TestNotificationServiceSendToMethods(unittest.TestCase):
         self.assertEqual(cards_h16, cards_s16)
 
     @mock.patch("src.notification.get_config")
+    def test_feishu_stream_3_stock_dashboard_keeps_600016_intact_across_embedded_headings_and_trailing_dividers(
+        self,
+        mock_get_config,
+    ):
+        """OR-COR-1bf74939 late-discovery boundaries: 3-stock generate_dashboard_report via
+        send_with_results (default 20,000-byte budget, no ViewModel) must keep 600016's detail
+        heading and '止损位：26.25' on the same card when latest_news embeds ATX/Setext headings
+        or when 600016's formatted body is 19,998 bytes right before the section divider/footer.
+        """
+        from bot.platforms.feishu_stream import FeishuReplyClient
+        from src.analyzer import AnalysisResult
+        from src.formatters import format_feishu_markdown
+
+        def _make_stock(code: str, name: str, stop_val: str, latest_news: str) -> AnalysisResult:
+            return AnalysisResult(
+                code=code,
+                name=name,
+                sentiment_score=85,
+                trend_prediction="看多",
+                operation_advice="买入",
+                analysis_summary="均线多头排列，量能温和放大。" * 3,
+                dashboard={
+                    "intelligence": {
+                        "sentiment_summary": "机构调研热度上升。" * 3,
+                        "earnings_outlook": "主营业务订单稳健增长。" * 3,
+                        "risk_alerts": ["原材料价格波动风险"],
+                        "positive_catalysts": ["新产线投产"],
+                        "latest_news": latest_news,
+                    },
+                    "core_conclusion": {
+                        "one_sentence": "回踩5日线企稳后可分批参与。",
+                        "time_sensitivity": "近3个交易日择机关注",
+                        "position_advice": {
+                            "no_position": "分批低吸",
+                            "has_position": "继续持有",
+                        },
+                    },
+                    "battle_plan": {
+                        "sniper_points": {
+                            "ideal_buy": "27.00",
+                            "secondary_buy": "26.60",
+                            "stop_loss": stop_val,
+                            "take_profit": "29.80",
+                        },
+                    },
+                },
+            )
+
+        cfg = _make_config(feishu_app_id="cli_test", feishu_app_secret="test", feishu_max_bytes=20000)
+        mock_get_config.return_value = cfg
+        service = NotificationService(source_message=_make_feishu_message())
+
+        def _send_and_assert(results, label: str):
+            report = service.generate_dashboard_report(results, report_date="2026-12-20")
+            client = object.__new__(FeishuReplyClient)
+            client._max_bytes = cfg.feishu_max_bytes
+            client._send_interactive_card = mock.Mock(return_value=True)
+            with mock.patch("bot.platforms.feishu_stream.FEISHU_SDK_AVAILABLE", True), \
+                 mock.patch("src.config.get_config", return_value=cfg), \
+                 mock.patch("bot.platforms.feishu_stream.FeishuReplyClient", return_value=client), \
+                 mock.patch("time.sleep"):
+                res = service.send_with_results(report, route_type="report")
+            self.assertTrue(res.success, label)
+            pages = [c.args[0] for c in client._send_interactive_card.call_args_list]
+            self.assertGreaterEqual(len(pages), 2, label)
+            for page in pages:
+                self.assertLessEqual(len(page.encode("utf-8")), 20000, label)
+                card_json = client._interactive_card_json(page, False, None)
+                self.assertLessEqual(client._app_card_wire_bytes(card_json, "chat-1"), 30000, label)
+                self.assertNotEqual(page.strip(), "────────", label)
+            heading_cards = [i for i, p in enumerate(pages) if "**🟢 测试股票16 (600016)**" in p]
+            stop_cards = [i for i, p in enumerate(pages) if "• 止损位：26.25" in p]
+            self.assertEqual(len(heading_cards), 1, label)
+            self.assertEqual(heading_cards, stop_cards, label)
+            card = pages[heading_cards[0]]
+            self.assertLess(card.index("**🟢 测试股票16 (600016)**"), card.index("• 止损位：26.25"), label)
+
+        # 1. Embedded ATX '##' / '#' and Setext '===' headings inside 600016 latest_news
+        stock_00_long = _make_stock("600000", "测试股票00", "18.00", "a" * 16000)
+        stock_17 = _make_stock("600017", "测试股票17", "20.00", "常规新闻")
+        for label, news in (
+            ("embedded_h2", "简报\n## 公告摘要\n" + "b" * 4000),
+            ("embedded_setext_h1", "简报\n公告摘要\n===\n" + "b" * 4000),
+            ("embedded_h1", "简报\n# 公告摘要\n" + "b" * 4000),
+        ):
+            _send_and_assert(
+                [stock_00_long, _make_stock("600016", "测试股票16", "26.25", news), stock_17],
+                label,
+            )
+
+        # 2. Exact 19,998-byte formatted detail body + generator trailing '---' divider
+        probe_report = service.generate_dashboard_report(
+            [_make_stock("600016", "测试股票16", "26.25", "X")],
+            report_date="2026-12-20",
+        )
+        probe_section = probe_report.split("\n---\n")[1].strip()
+        pad_needed = 19998 - (len(format_feishu_markdown(probe_section).encode("utf-8")) - 1)
+        stock_16_19998 = _make_stock("600016", "测试股票16", "26.25", "p" * pad_needed)
+        stock_00_small = _make_stock("600000", "测试股票00", "18.00", "常规新闻")
+
+        _send_and_assert([stock_00_small, stock_16_19998, stock_17], "exact_19998_mid_stock")
+        _send_and_assert(
+            [stock_00_small, _make_stock("600015", "测试股票15", "19.00", "常规新闻"), stock_16_19998],
+            "exact_19998_last_stock_with_footer",
+        )
+
+    @mock.patch("src.notification.get_config")
     def test_send_feishu_stream_reply_strips_hidden_metadata_before_chunking(
         self,
         mock_get_config: mock.MagicMock,

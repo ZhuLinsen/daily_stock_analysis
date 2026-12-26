@@ -528,6 +528,49 @@ class TestNotificationMarkdownFormatters(unittest.TestCase):
         self.assertIn("**🟢 民生银行 (600016)**", nodes[1].text)
         self.assertIn("• 止损位：26.25", nodes[1].text)
         self.assertNotIn("600017", nodes[1].text)
+        self.assertFalse(nodes[1].text.endswith("────────"))
+        self.assertIn("────────", nodes[1].sep)
+        self.assertIn("────────", nodes[2].sep)
+
+    def test_format_feishu_markdown_tree_keeps_embedded_headings_inside_divider_delimited_sections(self):
+        from src.formatters import format_feishu_markdown_tree
+
+        for embedded_news in (
+            "简报\n## 公告摘要\n正文内容",
+            "简报\n公告摘要\n===\n正文内容",
+            "简报\n# 公告摘要\n正文内容",
+        ):
+            sample = (
+                "# 🎯 2026-12-20 决策仪表盘\n\n"
+                "---\n\n"
+                "## 🟢 测试股票00 (600000)\n\n"
+                "• 止损位：18.00\n\n"
+                "---\n\n"
+                "## 🟢 测试股票16 (600016)\n\n"
+                "### 📰 重要信息\n\n"
+                f"**📢 最新消息**: {embedded_news}\n\n"
+                "### 🎯 作战计划\n\n"
+                "| 点位 | 价格 |\n"
+                "|---|---|\n"
+                "| 止损位 | 26.25 |\n\n"
+                "---\n\n"
+                "## 🟢 测试股票17 (600017)\n\n"
+                "• 止损位：20.00\n\n"
+                "---\n\n"
+                "*报告生成时间：2026-12-20 12:00:00*"
+            )
+            nodes = format_feishu_markdown_tree(sample)
+            self.assertEqual(len(nodes), 4)
+            reconstructed = nodes[0].text + "".join(f"{n.sep}{n.text}" for n in nodes[1:])
+            self.assertEqual(reconstructed, format_feishu_markdown(sample))
+            self.assertIn("**🟢 测试股票16 (600016)**", nodes[2].text)
+            self.assertIn("• 止损位：26.25", nodes[2].text)
+            self.assertFalse(nodes[2].text.endswith("────────"))
+            self.assertEqual(len(nodes[3].children), 2)
+            self.assertIn("**🟢 测试股票17 (600017)**", nodes[3].children[0].text)
+            self.assertNotIn("报告生成时间", nodes[3].children[0].text)
+            self.assertIn("报告生成时间", nodes[3].children[1].text)
+            self.assertIn("────────", nodes[3].children[1].sep)
 
     def test_feishu_formatter_preserves_empty_table_cells(self):
         text = (
