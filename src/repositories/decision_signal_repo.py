@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import and_, desc, func, or_, select
 
+from src.repositories._write_tx import finalize_detached_row, run_repo_write
 from src.schemas.decision_profile import (
     DECISION_PROFILE_FILTER_ALL,
     DecisionProfileFilter,
@@ -59,14 +60,53 @@ class DecisionSignalRepository:
     def __init__(self, db_manager: Optional[DatabaseManager] = None):
         self.db = db_manager or DatabaseManager.get_instance()
 
-    def create(self, fields: Dict[str, Any]) -> DecisionSignalRecord:
-        fields = self._normalize_datetime_fields(fields)
+    @staticmethod
+    def _due_signal_conditions(now_value: datetime) -> Tuple[Any, ...]:
+        return (
+            DecisionSignalRecord.status == "active",
+            DecisionSignalRecord.expires_at.is_not(None),
+            DecisionSignalRecord.expires_at <= now_value,
+        )
+
+    @classmethod
+    def _expire_due_signals_in_session(cls, session: Any, now_value: datetime) -> int:
+        rows = session.execute(
+            select(DecisionSignalRecord).where(*cls._due_signal_conditions(now_value))
+        ).scalars().all()
+        if not rows:
+            return 0
+        for row in rows:
+            row.status = "expired"
+            row.updated_at = now_value
+        flush_fn = getattr(session, "flush", None)
+        if callable(flush_fn):
+            flush_fn()
+        return len(rows)
+
+    def _expire_due_signals_if_needed(self) -> int:
+        now_value = utc_naive_now()
         with self.db.get_session() as session:
-            row = DecisionSignalRecord(**fields)
+            has_due = (
+                session.execute(
+                    select(DecisionSignalRecord.id)
+                    .where(*self._due_signal_conditions(now_value))
+                    .limit(1)
+                ).scalar_one_or_none()
+                is not None
+            )
+        if not has_due:
+            return 0
+        return self.expire_due_signals(now=now_value)
+
+    def create(self, fields: Dict[str, Any]) -> DecisionSignalRecord:
+        normalized_fields = self._normalize_datetime_fields(fields)
+
+        def _write(session: Any) -> DecisionSignalRecord:
+            row = DecisionSignalRecord(**normalized_fields)
             session.add(row)
-            session.commit()
-            session.refresh(row)
-            return row
+            return finalize_detached_row(session, row)
+
+        return run_repo_write(self.db, "create_decision_signal", _write)
 
     def create_if_absent(
         self,
@@ -74,21 +114,22 @@ class DecisionSignalRepository:
         *,
         allow_relaxed_horizon_fill: bool = False,
     ) -> DecisionSignalCreateResult:
-        self.expire_due_signals()
-        fields = self._normalize_datetime_fields(fields)
-        with self.db.get_session() as session:
-            existing = self._find_existing_in_session(session=session, fields=fields)
+        normalized_fields = self._normalize_datetime_fields(fields)
+
+        def _write(session: Any) -> DecisionSignalCreateResult:
+            self._expire_due_signals_in_session(session, utc_naive_now())
+            existing = self._find_existing_in_session(session=session, fields=normalized_fields)
             if existing is not None:
-                if self._should_refresh_existing(existing, fields):
-                    self._refresh_existing_in_session(existing, fields)
-                    session.commit()
-                    session.refresh(existing)
+                if self._should_refresh_existing(existing, normalized_fields):
+                    self._refresh_existing_in_session(existing, normalized_fields)
+                    finalize_detached_row(session, existing)
                     return DecisionSignalCreateResult(
                         row=existing,
                         created=False,
                         refreshed=True,
                         invalidation_reference_at=existing.updated_at,
                     )
+                finalize_detached_row(session, existing, flush=False, refresh=True)
                 return DecisionSignalCreateResult(
                     row=existing,
                     created=False,
@@ -98,19 +139,18 @@ class DecisionSignalRepository:
 
             relaxed_existing = self._find_relaxed_existing_in_session(
                 session=session,
-                fields=fields,
+                fields=normalized_fields,
                 allow_relaxed_horizon_fill=allow_relaxed_horizon_fill,
             )
             if relaxed_existing is not None:
-                if self._should_refresh_existing(relaxed_existing, fields):
-                    self._refresh_existing_in_session(relaxed_existing, fields)
+                if self._should_refresh_existing(relaxed_existing, normalized_fields):
+                    self._refresh_existing_in_session(relaxed_existing, normalized_fields)
                     self._fill_relaxed_dimensions_in_session(
                         relaxed_existing,
-                        fields,
+                        normalized_fields,
                         allow_horizon_fill=allow_relaxed_horizon_fill,
                     )
-                    session.commit()
-                    session.refresh(relaxed_existing)
+                    finalize_detached_row(session, relaxed_existing)
                     return DecisionSignalCreateResult(
                         row=relaxed_existing,
                         created=False,
@@ -120,18 +160,18 @@ class DecisionSignalRepository:
                 if relaxed_existing.status == "active":
                     changed = self._fill_relaxed_dimensions_in_session(
                         relaxed_existing,
-                        fields,
+                        normalized_fields,
                         allow_horizon_fill=allow_relaxed_horizon_fill,
                     )
                     if changed:
-                        session.commit()
-                        session.refresh(relaxed_existing)
+                        finalize_detached_row(session, relaxed_existing)
                         return DecisionSignalCreateResult(
                             row=relaxed_existing,
                             created=False,
                             refreshed=True,
                             invalidation_reference_at=relaxed_existing.created_at,
                         )
+                finalize_detached_row(session, relaxed_existing, flush=False, refresh=True)
                 return DecisionSignalCreateResult(
                     row=relaxed_existing,
                     created=False,
@@ -139,18 +179,19 @@ class DecisionSignalRepository:
                     invalidation_reference_at=relaxed_existing.created_at,
                 )
 
-            row = DecisionSignalRecord(**fields)
+            row = DecisionSignalRecord(**normalized_fields)
             session.add(row)
-            session.commit()
-            session.refresh(row)
+            finalize_detached_row(session, row)
             return DecisionSignalCreateResult(
                 row=row,
                 created=True,
                 invalidation_reference_at=row.created_at,
             )
 
+        return run_repo_write(self.db, "create_decision_signal_if_absent", _write)
+
     def get(self, signal_id: int) -> Optional[DecisionSignalRecord]:
-        self.expire_due_signals()
+        self._expire_due_signals_if_needed()
         with self.db.get_session() as session:
             return session.execute(
                 select(DecisionSignalRecord).where(DecisionSignalRecord.id == signal_id).limit(1)
@@ -177,7 +218,7 @@ class DecisionSignalRepository:
         page: int = 1,
         page_size: int = 20,
     ) -> Tuple[List[DecisionSignalRecord], int]:
-        self.expire_due_signals()
+        self._expire_due_signals_if_needed()
         created_from = self._normalize_optional_datetime(created_from)
         created_to = self._normalize_optional_datetime(created_to)
         expires_from = self._normalize_optional_datetime(expires_from)
@@ -226,7 +267,7 @@ class DecisionSignalRepository:
         market: Optional[str] = None,
         limit: int = 1,
     ) -> List[DecisionSignalRecord]:
-        self.expire_due_signals()
+        self._expire_due_signals_if_needed()
         safe_limit = max(1, min(int(limit), 100))
         conditions = [
             DecisionSignalRecord.status == "active",
@@ -252,7 +293,7 @@ class DecisionSignalRepository:
         decision_profile: Optional[str],
         exclude_signal_id: Optional[int] = None,
     ) -> List[DecisionSignalRecord]:
-        self.expire_due_signals()
+        self._expire_due_signals_if_needed()
         if not actions:
             return []
         conditions = [
@@ -280,7 +321,7 @@ class DecisionSignalRepository:
         metadata_json: Optional[str] = None,
         replace_metadata: bool = False,
     ) -> Optional[DecisionSignalRecord]:
-        with self.db.get_session() as session:
+        def _write(session: Any) -> Optional[DecisionSignalRecord]:
             row = session.execute(
                 select(DecisionSignalRecord).where(DecisionSignalRecord.id == signal_id).limit(1)
             ).scalar_one_or_none()
@@ -290,25 +331,17 @@ class DecisionSignalRepository:
             if replace_metadata:
                 row.metadata_json = metadata_json
             row.updated_at = utc_naive_now()
-            session.commit()
-            session.refresh(row)
-            return row
+            return finalize_detached_row(session, row)
+
+        return run_repo_write(self.db, "update_decision_signal_status", _write)
 
     def expire_due_signals(self, now: Optional[datetime] = None) -> int:
         now_value = to_utc_naive_datetime(now) if now is not None else utc_naive_now()
-        with self.db.get_session() as session:
-            rows = session.execute(
-                select(DecisionSignalRecord).where(
-                    DecisionSignalRecord.status == "active",
-                    DecisionSignalRecord.expires_at.is_not(None),
-                    DecisionSignalRecord.expires_at <= now_value,
-                )
-            ).scalars().all()
-            for row in rows:
-                row.status = "expired"
-                row.updated_at = now_value
-            session.commit()
-            return len(rows)
+        return run_repo_write(
+            self.db,
+            "expire_due_decision_signals",
+            lambda session: self._expire_due_signals_in_session(session, now_value),
+        )
 
     @staticmethod
     def _normalize_datetime_fields(fields: Dict[str, Any]) -> Dict[str, Any]:

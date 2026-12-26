@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import and_, delete, desc, func, select
 
+from src.repositories._write_tx import finalize_detached_row, run_repo_write
 from src.storage import (
     AlertCooldownRecord,
     AlertNotificationRecord,
@@ -27,12 +28,12 @@ class AlertRepository:
         self.db = db_manager or DatabaseManager.get_instance()
 
     def create_rule(self, fields: Dict[str, Any]) -> AlertRuleRecord:
-        with self.db.get_session() as session:
+        def _write(session: Any) -> AlertRuleRecord:
             row = AlertRuleRecord(**fields)
             session.add(row)
-            session.commit()
-            session.refresh(row)
-            return row
+            return finalize_detached_row(session, row)
+
+        return run_repo_write(self.db, "create_alert_rule", _write)
 
     def get_rule(self, rule_id: int) -> Optional[AlertRuleRecord]:
         with self.db.get_session() as session:
@@ -41,7 +42,7 @@ class AlertRepository:
             ).scalar_one_or_none()
 
     def update_rule(self, rule_id: int, fields: Dict[str, Any]) -> Optional[AlertRuleRecord]:
-        with self.db.get_session() as session:
+        def _write(session: Any) -> Optional[AlertRuleRecord]:
             row = session.execute(
                 select(AlertRuleRecord).where(AlertRuleRecord.id == rule_id).limit(1)
             ).scalar_one_or_none()
@@ -50,15 +51,16 @@ class AlertRepository:
             for key, value in fields.items():
                 setattr(row, key, value)
             row.updated_at = datetime.now()
-            session.commit()
-            session.refresh(row)
-            return row
+            return finalize_detached_row(session, row)
+
+        return run_repo_write(self.db, "update_alert_rule", _write)
 
     def delete_rule(self, rule_id: int) -> bool:
-        with self.db.get_session() as session:
+        def _write(session: Any) -> bool:
             result = session.execute(delete(AlertRuleRecord).where(AlertRuleRecord.id == rule_id))
-            session.commit()
             return bool(result.rowcount)
+
+        return run_repo_write(self.db, "delete_alert_rule", _write)
 
     def list_rules(
         self,
@@ -115,12 +117,12 @@ class AlertRepository:
     def create_trigger(self, fields: Dict[str, Any]) -> AlertTriggerRecord:
         self._validate_trigger_fields(fields)
 
-        with self.db.get_session() as session:
+        def _write(session: Any) -> AlertTriggerRecord:
             row = AlertTriggerRecord(**fields)
             session.add(row)
-            session.commit()
-            session.refresh(row)
-            return row
+            return finalize_detached_row(session, row)
+
+        return run_repo_write(self.db, "create_alert_trigger", _write)
 
     def create_trigger_if_absent(self, fields: Dict[str, Any]) -> Tuple[AlertTriggerRecord, bool]:
         """Create a triggered history row unless the same DB signal already exists.
@@ -138,7 +140,7 @@ class AlertRepository:
                 "create_trigger_if_absent requires triggered status, rule_id, and data_timestamp"
             )
 
-        with self.db.get_session() as session:
+        def _write(session: Any) -> Tuple[AlertTriggerRecord, bool]:
             query = select(AlertTriggerRecord).where(
                 AlertTriggerRecord.rule_id == rule_id,
                 AlertTriggerRecord.target == fields.get("target"),
@@ -155,13 +157,13 @@ class AlertRepository:
                 query.order_by(AlertTriggerRecord.id.asc()).limit(1)
             ).scalar_one_or_none()
             if existing is not None:
-                return existing, False
+                return finalize_detached_row(session, existing, flush=False, refresh=True), False
 
             row = AlertTriggerRecord(**fields)
             session.add(row)
-            session.commit()
-            session.refresh(row)
-            return row, True
+            return finalize_detached_row(session, row), True
+
+        return run_repo_write(self.db, "create_alert_trigger_if_absent", _write)
 
     @staticmethod
     def _validate_trigger_fields(fields: Dict[str, Any]) -> None:
@@ -174,12 +176,12 @@ class AlertRepository:
         if not fields.get("channel"):
             raise ValueError("alert notification channel is required")
 
-        with self.db.get_session() as session:
+        def _write(session: Any) -> AlertNotificationRecord:
             row = AlertNotificationRecord(**fields)
             session.add(row)
-            session.commit()
-            session.refresh(row)
-            return row
+            return finalize_detached_row(session, row)
+
+        return run_repo_write(self.db, "record_alert_notification_attempt", _write)
 
     def get_active_cooldown(
         self,
@@ -216,7 +218,7 @@ class AlertRepository:
         reason: Optional[str] = None,
         state: str = "active",
     ) -> AlertCooldownRecord:
-        with self.db.get_session() as session:
+        def _write(session: Any) -> AlertCooldownRecord:
             row = session.execute(
                 select(AlertCooldownRecord)
                 .where(
@@ -240,9 +242,9 @@ class AlertRepository:
             row.reason = reason
             row.state = state
             row.updated_at = datetime.now()
-            session.commit()
-            session.refresh(row)
-            return row
+            return finalize_detached_row(session, row)
+
+        return run_repo_write(self.db, "upsert_alert_cooldown", _write)
 
     def get_rule_cooldown_summary(
         self,
