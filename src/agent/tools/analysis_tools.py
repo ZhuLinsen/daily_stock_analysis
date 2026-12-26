@@ -436,7 +436,11 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
     # Average volumes (exclude incomplete US intraday bar and stale partial bars from completed-day baselines)
     avg_vol_5 = float(volume.tail(5).mean())
     avg_vol_10 = float(volume.tail(10).mean())
-    avg_vol_20 = float(volume.tail(20).mean()) if len(completed_df) >= 20 else avg_vol_10
+    avg_vol_20 = (
+        float(completed_pool["volume"].tail(20).mean())
+        if len(completed_pool) >= 20
+        else avg_vol_10
+    )
     latest_vol = (
         float(df["volume"].iloc[-1])
         if scoped_intraday_ctx is not None
