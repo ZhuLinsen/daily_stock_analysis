@@ -196,7 +196,7 @@ class PortfolioRepository:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
         except OperationalError as exc:
             session.close()
-            if self._is_sqlite_locked_error(exc):
+            if self._is_sqlite_transient_error(exc):
                 raise PortfolioBusyError("Portfolio ledger is busy; please retry shortly.") from exc
             raise
 
@@ -208,7 +208,7 @@ class PortfolioRepository:
             session.commit()
         except OperationalError as exc:
             session.rollback()
-            if self._is_sqlite_locked_error(exc):
+            if self._is_sqlite_transient_error(exc):
                 raise PortfolioBusyError("Portfolio ledger is busy; please retry shortly.") from exc
             raise
         except Exception:
@@ -1018,7 +1018,14 @@ class PortfolioRepository:
         )
 
     @staticmethod
-    def _is_sqlite_locked_error(exc: OperationalError) -> bool:
+    def _is_sqlite_transient_error(exc: OperationalError) -> bool:
+        """Match SQLite errors that a short backoff can plausibly clear.
+
+        Keeps parity with ``storage.DatabaseManager``: lock conflicts and
+        SQLITE_CANTOPEN ("unable to open database file", e.g. when an
+        external file scanner momentarily holds the database or WAL files)
+        are both transient and surface as a clean busy signal to callers.
+        """
         err_text = str(getattr(exc, "orig", exc)).lower()
         return any(
             token in err_text
@@ -1026,6 +1033,7 @@ class PortfolioRepository:
                 "database is locked",
                 "database schema is locked",
                 "database table is locked",
+                "unable to open database file",
             )
         )
 

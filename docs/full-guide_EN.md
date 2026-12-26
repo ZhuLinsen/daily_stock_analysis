@@ -1494,7 +1494,7 @@ You can tune the behavior in `.env`:
 |----------|---------|-------------|
 | `SQLITE_WAL_ENABLED` | `true` | Enable `journal_mode=WAL` for file-based SQLite |
 | `SQLITE_BUSY_TIMEOUT_MS` | `5000` | SQLite lock wait timeout in milliseconds |
-| `SQLITE_WRITE_RETRY_MAX` | `3` | Max retries for `database is locked` / `database table is locked` errors |
+| `SQLITE_WRITE_RETRY_MAX` | `3` | Max retries for transient SQLite write errors such as `database is locked` / `unable to open database file` |
 | `SQLITE_WRITE_RETRY_BASE_DELAY` | `0.1` | Base backoff delay in seconds for exponential write retries |
 
 ---
