@@ -205,7 +205,7 @@ class TestBaostockFetcher(unittest.TestCase):
         self.addCleanup(DatabaseManager.reset_instance)
         db = DatabaseManager("sqlite:///:memory:")
         fetcher = BaostockFetcher()
-        for baseline, current, expected in ((0, 20, None), (-10, 20, None), (10, 20, 2.0), (10, 0, 0.0)):
+        for baseline, current, expected in ((0, 20, None), (-10, 20, None), (10, 20, 2.0), (10, 0, 0.0), (10, -1, None)):
             with self.subTest(baseline=baseline, current=current):
                 volumes = [baseline] * 5 + [current]
                 raw = pd.DataFrame({
@@ -215,8 +215,16 @@ class TestBaostockFetcher(unittest.TestCase):
                 })
                 with patch.object(fetcher, "_fetch_raw_data", return_value=raw):
                     bars = fetcher.get_daily_data("600001", "2026-11-16", "2026-11-23")
-                self.assertEqual(bars.iloc[0]["volume_ratio"], 1.0)
+                # Only an observed first volume (including zero) gets the neutral ratio.
+                if baseline < 0:
+                    self.assertTrue(pd.isna(bars.iloc[0]["volume"]))
+                    self.assertTrue(pd.isna(bars.iloc[0]["volume_ratio"]))
+                else:
+                    self.assertEqual(bars.iloc[0]["volume_ratio"], 1.0)
                 db.save_daily_data(bars, "600001", "Baostock")
+                first = min(db.get_latest_data("600001", days=6), key=lambda row: row.date)
+                self.assertEqual(first.volume_ratio, None if baseline < 0 else 1.0)
+                self.assertEqual(first.volume_provenance, "missing" if baseline < 0 else "observed")
                 self.assertEqual(db.get_latest_data("600001", days=1)[0].volume_ratio, expected)
                 ratio = db.get_analysis_context("600001")["today"]["volume_ratio"]
                 self.assertEqual(ratio, expected)
