@@ -509,9 +509,11 @@ export interface StockPoolState {
   isLoadingReport: boolean;
   isHistoryTrendOpen: boolean;
   stockHistoryItems: HistoryItem[];
+  stockHistoryPage1Items: HistoryItem[];
   stockHistoryTotal: number;
   stockHistoryPage: number;
   stockHistoryHasMore: boolean;
+  stockHistoryInjectedReportId: number | null;
   isLoadingStockHistory: boolean;
   isLoadingMoreStockHistory: boolean;
   stockHistoryError: ParsedApiError | null;
@@ -595,9 +597,11 @@ const initialState = {
   isLoadingReport: false,
   isHistoryTrendOpen: false,
   stockHistoryItems: [] as HistoryItem[],
+  stockHistoryPage1Items: [] as HistoryItem[],
   stockHistoryTotal: 0,
   stockHistoryPage: 1,
   stockHistoryHasMore: false,
+  stockHistoryInjectedReportId: null as number | null,
   isLoadingStockHistory: false,
   isLoadingMoreStockHistory: false,
   stockHistoryError: null as ParsedApiError | null,
@@ -825,12 +829,12 @@ function includeSelectedReport(
   items: HistoryItem[],
   report: AnalysisReport,
   range: StockHistoryRange,
-): HistoryItem[] {
+): { items: HistoryItem[]; injectedReportId: number | null } {
   const current = reportToHistoryItem(report);
   if (!current || !isDateInHistoryRange(current.createdAt, range) || items.some((item) => item.id === current.id)) {
-    return items;
+    return { items, injectedReportId: null };
   }
-  return [current, ...items];
+  return { items: [current, ...items], injectedReportId: current.id };
 }
 
 function dedupeHistoryItems(items: HistoryItem[]): HistoryItem[] {
@@ -847,9 +851,11 @@ function dedupeHistoryItems(items: HistoryItem[]): HistoryItem[] {
 function resetStockHistoryState(set: (partial: Partial<StockPoolState>) => void) {
   set({
     stockHistoryItems: [],
+    stockHistoryPage1Items: [],
     stockHistoryTotal: 0,
     stockHistoryPage: 1,
     stockHistoryHasMore: false,
+    stockHistoryInjectedReportId: null,
     isLoadingStockHistory: false,
     isLoadingMoreStockHistory: false,
     stockHistoryError: null,
@@ -889,15 +895,34 @@ async function fetchStockHistory(
       return null;
     }
 
-    const nextItems = reset
-      ? dedupeHistoryItems(includeSelectedReport(response.items, report, state.stockHistoryFilters.range))
-      : dedupeHistoryItems([...get().stockHistoryItems, ...response.items]);
+    const prevItems = reset ? [] : get().stockHistoryItems;
+    const prevInjectedId = reset ? null : get().stockHistoryInjectedReportId;
+    const mergedReset = reset
+      ? includeSelectedReport(response.items, report, state.stockHistoryFilters.range)
+      : null;
+    const nextItems = mergedReset
+      ? dedupeHistoryItems(mergedReset.items)
+      : dedupeHistoryItems([...prevItems, ...response.items]);
+    const nextInjectedReportId = mergedReset
+      ? mergedReset.injectedReportId
+      : (prevInjectedId !== null && response.items.some((item) => item.id === prevInjectedId)
+          ? null
+          : prevInjectedId);
+    const loadedServerCount = nextInjectedReportId !== null ? nextItems.length - 1 : nextItems.length;
     const nextTotal = Math.max(response.total, nextItems.length);
     set({
       stockHistoryItems: nextItems,
+      // Keep the raw atomic page-1 server response untouched by injected rows
+      // or later OFFSET pages so delta computation is immune to count()/OFFSET drift.
+      stockHistoryPage1Items: reset ? dedupeHistoryItems(response.items) : get().stockHistoryPage1Items,
       stockHistoryTotal: nextTotal,
       stockHistoryPage: page,
-      stockHistoryHasMore: nextItems.length < nextTotal,
+      stockHistoryHasMore: response.items.length > 0 && (
+        nextInjectedReportId !== null
+          ? loadedServerCount < response.total
+          : nextItems.length < nextTotal
+      ),
+      stockHistoryInjectedReportId: nextInjectedReportId,
     });
     return response;
   } catch (error) {

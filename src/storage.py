@@ -3782,12 +3782,13 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             else:
                 conditions.append(AnalysisHistory.created_at >= cutoff_date)
 
-            if code:
+            if code is not None:
                 if isinstance(code, (list, tuple, set)):
-                    codes = [c for c in code if c]
-                    if codes:
-                        conditions.append(AnalysisHistory.code.in_(codes))
-                else:
+                    codes = list(dict.fromkeys(str(c) for c in code if c))
+                    if not codes:
+                        return []
+                    conditions.append(AnalysisHistory.code.in_(codes))
+                elif code:
                     conditions.append(AnalysisHistory.code == code)
 
             # exclude_query_id only applies when not doing exact lookup (query_id is None)
@@ -3802,7 +3803,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             results = session.execute(
                 select(AnalysisHistory)
                 .where(and_(*conditions))
-                .order_by(desc(AnalysisHistory.created_at))
+                .order_by(desc(AnalysisHistory.created_at), desc(AnalysisHistory.id))
                 .limit(limit)
             ).scalars().all()
 
@@ -3864,12 +3865,13 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         with self.get_session() as session:
             conditions = []
             
-            if code:
-                if isinstance(code, list):
-                    codes = [c for c in code if c]
-                    if codes:
-                        conditions.append(AnalysisHistory.code.in_(codes))
-                else:
+            if code is not None:
+                if isinstance(code, (list, tuple, set)):
+                    codes = list(dict.fromkeys(str(c) for c in code if c))
+                    if not codes:
+                        return [], 0
+                    conditions.append(AnalysisHistory.code.in_(codes))
+                elif code:
                     conditions.append(AnalysisHistory.code == code)
             if report_type:
                 conditions.append(AnalysisHistory.report_type == report_type)
@@ -3891,7 +3893,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             data_query = (
                 select(AnalysisHistory)
                 .where(where_clause)
-                .order_by(desc(AnalysisHistory.created_at))
+                .order_by(desc(AnalysisHistory.created_at), desc(AnalysisHistory.id))
                 .offset(offset)
                 .limit(limit)
             )
@@ -4013,7 +4015,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         counts_by_code: Dict[str, int] = {}
         with self.get_session() as session:
             if all(code_groups.values()):
-                codes = sorted({code for aliases in code_groups.values() for code in aliases})
+                codes = sorted({str(code) for aliases in code_groups.values() for code in aliases if code})
                 # Include legacy SQLite builds with a 999-variable limit.
                 batch_size = 900
                 for offset in range(0, len(codes), batch_size):
