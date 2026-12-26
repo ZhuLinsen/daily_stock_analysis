@@ -414,6 +414,32 @@ class PortfolioServiceTestCase(unittest.TestCase):
                     self.assertEqual(account["positions"][0]["price_stale"], not available)
             self.assertEqual(lookup.call_count, 2)
 
+    def test_us_intraday_quote_after_server_midnight_and_at_close(self) -> None:
+        aid = self._create_account_with_position(
+            symbol="AAPL", market="us", currency="USD", close=200, close_date=date(2026, 1, 9),
+        )
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account", target=str(aid), alert_type="portfolio_price_stale", parameters={},
+        )
+        # Monday 13:00 in New York is already Tuesday 02:00 in Shanghai.
+        written = datetime(2026, 1, 12, 18, tzinfo=timezone.utc)
+        with self.db.get_session() as session:
+            session.add(StockDaily(
+                code="AAPL", date=written.date(), close=205, updated_at=written.astimezone().replace(tzinfo=None),
+            ))
+            session.commit()
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant, patch.object(self.service, "_fetch_realtime_position_price", return_value=(None, None)):
+            clock.today.return_value = date(2026, 1, 13)
+            for hour, price, stale in [(18, 205, False), (21, 200, True)]:
+                with self.subTest(utc_hour=hour):
+                    instant.now.return_value = written.replace(hour=hour)
+                    snapshot = self.service.get_portfolio_snapshot(account_id=aid, include_realtime=False)
+                    pos = snapshot["accounts"][0]["positions"][0]
+                    alert = evaluate_portfolio_risk_alert(rule, portfolio_service=self.service)
+                    self.assertEqual((pos["last_price"], pos["price_stale"], alert["triggered"]), (price, stale, stale))
+
     def test_exchange_ahead_of_server_detects_missing_close_and_alerts(self) -> None:
         aid = self._create_account_with_position(
             symbol="600519", market="cn", currency="CNY", close=110, close_date=date(2026, 1, 9),

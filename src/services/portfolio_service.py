@@ -157,7 +157,8 @@ def make_close_lookup(
                     price=float(close_price),
                     source="history_close",
                     price_date=close_date,
-                    is_stale=close_date < through and close_date != completed,
+                    # The server may be a day ahead while the exchange is still trading.
+                    is_stale=close_date < (completed or as_of),
                     is_available=True,
                 )
 

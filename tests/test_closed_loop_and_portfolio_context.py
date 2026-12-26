@@ -508,6 +508,25 @@ def test_pipeline_auto_hydrates_open_local_portfolio_position_without_network_ca
     assert pipeline._resolve_local_portfolio_context("600519") is None
 
 
+def test_us_intraday_hydration_after_server_midnight(isolated_db: DatabaseManager) -> None:
+    service = PortfolioService(repo=PortfolioRepository(db_manager=isolated_db))
+    account = service.create_account(name="US", broker="manual", market="us", base_currency="USD")
+    service.record_trade(
+        account_id=account["id"], symbol="AAPL", trade_date=date(2026, 1, 2),
+        side="buy", quantity=1, price=180, market="us", currency="USD",
+    )
+    with isolated_db.get_session() as session:
+        session.add(StockDaily(code="AAPL", date=date(2026, 1, 12), close=205))
+        session.commit()
+    pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+    pipeline.db = isolated_db
+    reference = datetime(2026, 1, 13, 2, tzinfo=timezone(timedelta(hours=8)))
+    context = pipeline._resolve_local_portfolio_context("AAPL", current_time=reference)
+    assert context["price_date"] == "2026-01-12"
+    assert context["price_available"]
+    assert not context["price_stale"]
+
+
 def _tokyo_portfolio_pipeline(db: DatabaseManager, quote_key: str) -> StockAnalysisPipeline:
     service = PortfolioService(repo=PortfolioRepository(db_manager=db))
     account = service.create_account(name="Tokyo", broker="manual", market="jp", base_currency="JPY")
