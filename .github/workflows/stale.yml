@@ -114,6 +114,10 @@ jobs:
             const prQuery = `
               query($owner: String!, $repo: String!, $cursor: String) {
                 repository(owner: $owner, name: $repo) {
+                  pinnedIssues(first: 100) {
+                    pageInfo { hasNextPage }
+                    nodes { issue { number } }
+                  }
                   pullRequests(states: OPEN, first: 100, after: $cursor) {
                     pageInfo { hasNextPage endCursor }
                     nodes {
@@ -121,43 +125,85 @@ jobs:
                       title
                       body
                       closingIssuesReferences(first: 50) {
-                        nodes {
-                          number
-                          repository { nameWithOwner }
-                        }
+                        pageInfo { hasNextPage endCursor }
+                        nodes { number repository { nameWithOwner } }
                       }
                     }
                   }
                 }
               }
             `;
-            const collectLinkedIssues = async () => {
-              const result = new Set();
+            // Native GitHub pins are independent of a label named "pinned".
+            // Refresh pins together with PR links before any final close decision.
+            const collectProtectedIssues = async (previous = null) => {
+              const pinned = new Set(previous?.pinned);
+              const linked = new Set(previous?.linked);
+              const seenPrCursors = new Set();
               let cursor = null;
               let hasNextPage = true;
               while (hasNextPage) {
                 const res = await github.graphql(prQuery, { owner, repo, cursor });
-                const prs = res.repository.pullRequests;
-                for (const pr of prs.nodes || []) {
-                  for (const ref of pr.closingIssuesReferences?.nodes || []) {
-                    if ((ref.repository?.nameWithOwner || '').toLowerCase() === fullName) {
-                      result.add(Number(ref.number));
+                const repository = res?.repository;
+                if (!repository) throw new Error('Unable to load repository protection data');
+                const { pinnedIssues, pullRequests: prs } = repository;
+                if (pinnedIssues?.pageInfo?.hasNextPage) throw new Error('Incomplete pinned issue list');
+                for (const pin of pinnedIssues?.nodes ?? []) {
+                  if (Number.isInteger(pin?.issue?.number)) pinned.add(pin.issue.number);
+                }
+                for (const pr of prs?.nodes ?? []) {
+                  if (!pr) continue;
+                  // GitHub can omit closing links even for a PR whose body references issues.
+                  let refs = pr.closingIssuesReferences;
+                  const seenRefCursors = new Set();
+                  while (refs) {
+                    for (const ref of refs.nodes ?? []) {
+                      if (
+                        ref?.repository?.nameWithOwner?.toLowerCase() === fullName &&
+                        Number.isInteger(ref.number)
+                      ) {
+                        linked.add(ref.number);
+                      }
                     }
+                    if (!refs.pageInfo?.hasNextPage) break;
+                    const refCursor = refs.pageInfo.endCursor;
+                    if (!refCursor || seenRefCursors.has(refCursor) || !Number.isInteger(pr.number)) {
+                      throw new Error('Incomplete closing issue references list');
+                    }
+                    seenRefCursors.add(refCursor);
+                    const next = await github.graphql(`
+                      query($owner: String!, $repo: String!, $number: Int!, $after: String!) {
+                        repository(owner: $owner, name: $repo) {
+                          pullRequest(number: $number) {
+                            closingIssuesReferences(first: 100, after: $after) {
+                              pageInfo { hasNextPage endCursor }
+                              nodes { number repository { nameWithOwner } }
+                            }
+                          }
+                        }
+                      }
+                    `, { owner, repo, number: pr.number, after: refCursor });
+                    if (!next?.repository) throw new Error('Unable to load repository protection data');
+                    refs = next.repository.pullRequest?.closingIssuesReferences;
                   }
                   const text = `${pr.title || ''}\n${pr.body || ''}`;
                   for (const match of text.matchAll(refPattern)) {
                     if (!match[1] || match[1].toLowerCase() === fullName) {
-                      result.add(Number(match[2]));
+                      linked.add(Number(match[2]));
                     }
                   }
                 }
-                hasNextPage = prs.pageInfo.hasNextPage;
-                cursor = prs.pageInfo.endCursor;
+                hasNextPage = Boolean(prs?.pageInfo?.hasNextPage);
+                cursor = prs?.pageInfo?.endCursor ?? null;
+                if (hasNextPage) {
+                  if (!cursor || seenPrCursors.has(cursor)) {
+                    throw new Error('Incomplete open pull request list');
+                  }
+                  seenPrCursors.add(cursor);
+                }
               }
-              return result;
+              return { pinned, linked };
             };
-            let linkedIssues = await collectLinkedIssues();
-            core.info(`Open PR linked/exempt issues: ${Array.from(linkedIssues).sort((a, b) => a - b).join(', ') || '(none)'}`);
+            let protection = await collectProtectedIssues();
 
             const issues = await github.paginate(github.rest.issues.listForRepo, {
               owner,
@@ -190,19 +236,29 @@ jobs:
               'unpinned',
             ]);
             const isExemptIssue = (issueNumber, labelNames) =>
-              linkedIssues.has(Number(issueNumber)) ||
+              protection.pinned.has(issueNumber) ||
+              protection.linked.has(issueNumber) ||
               labelNames.some((name) => EXEMPT_LABELS.has(name));
+            // PR descriptions can contain closed issues, PR numbers and numeric color codes.
+            // Report only actual open issues, without echoing untrusted PR content.
+            const open = issues.filter((issue) => !issue.pull_request);
+            const numbers = (items) => items.map((i) => i.number).sort((a, b) => a - b).join(', ') || '(none)';
+            core.info(`Pinned open issues: ${numbers(open.filter((i) => protection.pinned.has(i.number)))}`);
+            core.info(`Open issues linked to open PRs: ${numbers(open.filter((i) => protection.linked.has(i.number)))}`);
+            const eligible = open.filter((i) => !i.locked && !isExemptIssue(i.number, getLabelNames(i)));
+            core.info(`Issues subject to inactivity checks: ${numbers(eligible)}`);
+
             // updated_at also advances on bot comments and label changes. Body
             // edits have their own timestamp and need not produce timeline events.
             const bodyEditedSince = async (number, staleAddedAt) => {
-              const { repository } = await github.graphql(`
+              const res = await github.graphql(`
                 query($owner: String!, $repo: String!, $number: Int!) {
                   repository(owner: $owner, name: $repo) {
                     issue(number: $number) { lastEditedAt }
                   }
                 }
               `, { owner, repo, number });
-              const lastEdit = repository?.issue?.lastEditedAt;
+              const lastEdit = res?.repository?.issue?.lastEditedAt;
               if (lastEdit === null) return false;
               const timestamp = Date.parse(lastEdit);
               if (!Number.isFinite(timestamp)) {
@@ -314,7 +370,7 @@ jobs:
 
                 if (isExemptIssue(issue.number, labelNames)) {
                   if (hasStale) {
-                    await removeStale(issue.number, 'exempt label or linked open PR');
+                    await removeStale(issue.number, 'pinned, exempt label or linked open PR');
                   }
                   continue;
                 }
@@ -333,7 +389,7 @@ jobs:
                   const liveLabels = getLabelNames(liveIssue);
                   if (!liveLabels.includes(STALE_LABEL)) continue;
                   if (isExemptIssue(liveIssue.number, liveLabels)) {
-                    await removeStale(liveIssue.number, 'exempt label or linked open PR');
+                    await removeStale(liveIssue.number, 'pinned, exempt label or linked open PR');
                     continue;
                   }
 
@@ -354,9 +410,9 @@ jobs:
                   if (now - staleAddedAt >= DAYS_BEFORE_CLOSE * DAY_MS) {
                     // Refresh open PR links BEFORE final live verification so replies/events arriving
                     // during the GraphQL scan are never missed before closing.
-                    linkedIssues = await collectLinkedIssues();
+                    protection = await collectProtectedIssues(protection);
                     if (isExemptIssue(liveIssue.number, liveLabels)) {
-                      await removeStale(liveIssue.number, 'exempt label or linked open PR');
+                      await removeStale(liveIssue.number, 'pinned, exempt label or linked open PR');
                       continue;
                     }
                     // Final pre-close verification immediately before mutating issue state.
@@ -371,7 +427,7 @@ jobs:
                     const confirmLabels = getLabelNames(confirmIssue);
                     if (!confirmLabels.includes(STALE_LABEL)) continue;
                     if (isExemptIssue(confirmIssue.number, confirmLabels)) {
-                      await removeStale(confirmIssue.number, 'exempt label or linked open PR');
+                      await removeStale(confirmIssue.number, 'pinned, exempt label or linked open PR');
                       continue;
                     }
                     const confirmLifecycle = await getStaleLifecycleState(confirmIssue.number);
