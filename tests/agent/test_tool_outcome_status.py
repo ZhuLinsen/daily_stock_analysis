@@ -89,7 +89,7 @@ def test_real_tool_failures_remain_failed_when_cached_and_do_not_abort_the_loop(
     assert len(done_events) == 3
     assert all(event["success"] is False for event in done_events)
     manager.get_realtime_quote.assert_called_once_with("AAPL")
-    service.search_stock_news.assert_called_once_with("AAPL", "Apple", max_results=5)
+    service.search_stock_news.assert_called_once_with("AAPL", "Apple", max_results=10)
     tool_messages = [message for message in result.messages if message["role"] == "tool"]
     assert [message["tool_call_id"] for message in tool_messages] == ["quote1", "news1", "quote2"]
     assert tool_messages[0]["content"] == tool_messages[2]["content"]
