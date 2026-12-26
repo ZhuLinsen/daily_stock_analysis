@@ -1,10 +1,11 @@
 import type React from 'react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Activity, Check, ChevronDown, Copy, TriangleAlert, Workflow } from 'lucide-react';
+import { AnalysisContextSummary } from './AnalysisContextSummary';
 import { historyApi } from '../../api/history';
 import { formatUiText, UI_TEXT } from '../../i18n/uiText';
 import type {
-  AnalysisContextPackOverviewBlock,
+  AnalysisContextPackOverview,
   ReportLanguage,
   RunDiagnosticComponent,
   RunDiagnosticComponentStatus,
@@ -18,7 +19,7 @@ import { Badge, Button, Card, StatusDot } from '../common';
 interface ReportDiagnosticsProps {
   recordId?: number;
   summary?: RunDiagnosticSummary;
-  inputBlocks?: AnalysisContextPackOverviewBlock[];
+  overview?: AnalysisContextPackOverview | null;
   language?: ReportLanguage;
   onOpenRunFlow?: (recordId: number) => void;
 }
@@ -170,7 +171,7 @@ const getOrderedComponents = (
 export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
   recordId,
   summary,
-  inputBlocks,
+  overview,
   language = 'zh',
   onOpenRunFlow,
 }) => {
@@ -243,24 +244,22 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
   const loadFailed = !summary && Boolean(fetchedForRecord?.failed);
   const isLoading = Boolean(recordId && !summary && !fetchedForRecord);
 
+  const hasInputs = Boolean(overview?.blocks?.length);
   const visibleSummary = useMemo<RunDiagnosticSummary | null>(() => {
     if (loadedSummary) {
       return loadedSummary;
     }
-    if (!recordId && !summary) {
-      return null;
-    }
-    if (!isLoading && !loadFailed) {
+    if (!hasInputs && !isLoading && !loadFailed) {
       return null;
     }
     return {
       status: 'unknown',
       statusLabel: text.overall.unknown,
-      reason: loadFailed ? text.unavailable : text.loading,
+      reason: isLoading ? text.loading : text.unavailable,
       components: {},
       copyText: '',
     };
-  }, [isLoading, loadFailed, loadedSummary, recordId, summary, text]);
+  }, [hasInputs, isLoading, loadFailed, loadedSummary, text]);
 
   const copyIdentity = `${recordId ?? ''}\u0000${visibleSummary?.copyText ?? ''}`;
   const [prevCopyIdentity, setPrevCopyIdentity] = useState(copyIdentity);
@@ -284,9 +283,12 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
   }
 
   const components = getOrderedComponents(visibleSummary.components);
-  const issues = components.filter(({ status }) => status === 'failed' || status === 'degraded').length;
+  const represented = new Set(components.map(({ key }) => INPUT_KEYS[key] ?? key));
+  const inputIssues = overview?.blocks?.filter(block =>
+    !represented.has(block.key) && ['missing', 'fetch_failed'].includes(block.status)).length ?? 0;
+  const issues = inputIssues + components.filter(({ status }) => status === 'failed' || status === 'degraded').length;
   const gaps = components.filter(({ status }) => status === 'unknown').length;
-  const incomplete = visibleSummary.status === 'normal' && gaps > 0;
+  const incomplete = visibleSummary.status === 'normal' && (gaps > 0 || issues > 0);
   const statusStyle = OVERALL_STATUS_STYLE[incomplete ? 'unknown' : visibleSummary.status] || OVERALL_STATUS_STYLE.unknown;
   const statusLabel = incomplete ? text.incomplete : text.overall[visibleSummary.status] || visibleSummary.statusLabel || text.overall.unknown;
   const reason = typeof visibleSummary.reason === 'string' ? visibleSummary.reason.trim() : '';
@@ -294,6 +296,12 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
     && !components.some(({ message }) => message === reason);
   const hasCopyText = Boolean(visibleSummary.copyText && !isLoading);
   const advancedPayload = {
+    initialInputs: hasInputs ? {
+      counts: overview?.counts,
+      newsResultCount: overview?.metadata?.newsResultCount,
+      blocks: overview?.blocks.map(({ key, status, source, warnings, missingReasons }) =>
+        ({ key, status, source, warnings, missingReasons })),
+    } : undefined,
     traceId: visibleSummary.traceId,
     taskId: visibleSummary.taskId,
     queryId: visibleSummary.queryId,
@@ -309,7 +317,7 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
     }, {}),
   };
   const hasAdvancedPayload = Boolean(
-    visibleSummary.traceId
+    hasInputs || visibleSummary.traceId
     || visibleSummary.taskId
     || visibleSummary.queryId
     || visibleSummary.stockCode
@@ -429,7 +437,8 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
                 const inputKey = INPUT_KEYS[component.key];
                 const details = component.details;
                 const recorded = details?.analysisInputStatus ?? details?.analysis_input_status;
-                const status = inputBlocks?.find((block) => block.key === inputKey)?.status ?? recorded;
+                const block = overview?.blocks?.find(item => item.key === inputKey);
+                const status = block?.status ?? recorded;
                 // Agent searches can run after the input snapshot. Keep the run's news
                 // diagnosis authoritative, including when it confirms later delivery.
                 const missingNews = component.key === 'news' && component.status === 'degraded'
@@ -449,6 +458,7 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
                           )}
                         </div>
                         <p className="mt-1 break-words text-xs leading-5 text-secondary-text">
+                          {block?.source && !component.message?.includes(block.source) && `${block.source} · `}
                           {component.message}{missingNews && ` ${text.missingNews}`}
                         </p>
                       </div>
@@ -459,13 +469,15 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
                     </div>
                   </div>
                 );
-              }) : (
+              }) : hasInputs ? null : (
                 <p className="home-subpanel p-3 text-sm text-secondary-text">
                   {text.noComponents}
                 </p>
               )}
             </div>
           </div>
+
+          <AnalysisContextSummary overview={overview} represented={represented} language={reportLanguage} />
 
           {hasAdvancedPayload ? (
             <details className="home-subpanel group/advanced p-3">

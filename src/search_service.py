@@ -45,7 +45,8 @@ from src.data.stock_mapping import (
     canonicalize_foreign_stock_code,
     foreign_stock_english_aliases,
 )
-from src.services.run_diagnostics import record_provider_run, record_provider_run_started
+from src.agent.news_evidence import get_current_news_evidence
+from src.services.run_diagnostics import provider_failure_reason, record_provider_run, record_provider_run_started
 
 logger = logging.getLogger(__name__)
 
@@ -503,10 +504,6 @@ class TavilySearchProvider(BaseSearchProvider):
             
         except Exception as e:
             error_msg = str(e)
-            # 检查是否是配额问题
-            if 'rate limit' in error_msg.lower() or 'quota' in error_msg.lower():
-                error_msg = f"API 配额已用尽: {error_msg}"
-            
             return SearchResponse(
                 query=query,
                 results=[],
@@ -1105,8 +1102,8 @@ class BochaSearchProvider(BaseSearchProvider):
                 
                 # 根据错误码处理
                 if response.status_code == 403:
-                    error_msg = f"余额不足: {error_message}"
-                    log_error = f"Insufficient balance/quota: {error_message}"
+                    error_msg = f"HTTP 403: {error_message}"
+                    log_error = "HTTP 403"
                 elif response.status_code == 401:
                     error_msg = f"API KEY无效: {error_message}"
                     log_error = f"Invalid API key: {error_message}"
@@ -1295,8 +1292,8 @@ class AnspireSearchProvider(BaseSearchProvider):
                 
                 # 根据错误码处理
                 if response.status_code == 403:
-                    error_msg = f"余额不足或权限不足：{error_message}"
-                    log_error = f"Insufficient balance or permission: {error_message}"
+                    error_msg = f"HTTP 403: {error_message}"
+                    log_error = "HTTP 403"
                 elif response.status_code == 401:
                     error_msg = f"API KEY 无效：{error_message}"
                     log_error = f"Invalid API key: {error_message}"
@@ -4376,6 +4373,8 @@ class SearchService:
             return cached
 
         try:
+            # Only searches within the Agent scope can explain analysis input.
+            operation = "agent_search_stock_news" if get_current_news_evidence() is not None else "search_stock_news"
             # 依次尝试各个搜索引擎（若过滤后为空，继续尝试下一引擎）
             had_provider_success = False
             best_ranked_response: Optional[SearchResponse] = None
@@ -4401,13 +4400,13 @@ class SearchService:
                     record_provider_run_started(
                         data_type="news_search",
                         provider=provider.name,
-                        operation="search_stock_news",
+                        operation=operation,
                     )
                     response = provider.search(query, provider_max_results, days=search_days, **search_kwargs)
                 except Exception as exc:
                     self._record_news_search_run(
                         provider=provider.name,
-                        operation="search_stock_news",
+                        operation=operation,
                         success=False,
                         latency_ms=self._elapsed_ms(started_at),
                         error_type=type(exc).__name__,
@@ -4452,7 +4451,7 @@ class SearchService:
                     admitted_count = len(limited_response.results or [])
                     self._record_news_search_run(
                         provider=provider.name,
-                        operation="search_stock_news",
+                        operation=operation,
                         success=bool(limited_response.success and limited_response.results),
                         latency_ms=self._elapsed_ms(started_at),
                         record_count=admitted_count,
@@ -4527,7 +4526,7 @@ class SearchService:
                     filtered_count = len(filtered_response.results or []) if filtered_response.success else 0
                     self._record_news_search_run(
                         provider=provider.name,
-                        operation="search_stock_news",
+                        operation=operation,
                         success=bool(filtered_response.success and filtered_response.results),
                         latency_ms=self._elapsed_ms(started_at),
                         record_count=filtered_count,
@@ -4883,6 +4882,17 @@ class SearchService:
                 filtered_response,
                 max_results=target_per_dimension,
             )
+            # Persist a safe outcome per dimension, including failures with no results.
+            count = len(filtered_response.results or [])
+            failure = None if response.success else provider_failure_reason(response.error_message)
+            self._record_news_search_run(
+                provider=provider.name,
+                operation="search_comprehensive_intel",
+                success=response.success,
+                record_count=count,
+                error_type=None if response.success else "SearchFailed",
+                error_message=failure,
+            )
             results[dim['name']] = filtered_response
             search_count += 1
             
@@ -4894,7 +4904,7 @@ class SearchService:
                     len(filtered_response.results),
                 )
             else:
-                logger.warning(f"[IntelSearch] {dim['desc']}: search failed - {response.error_message}")
+                logger.warning("[IntelSearch] %s: search failed with %s", dim['desc'], provider.name)
             
             # 短暂延迟避免请求过快
             time.sleep(0.5)

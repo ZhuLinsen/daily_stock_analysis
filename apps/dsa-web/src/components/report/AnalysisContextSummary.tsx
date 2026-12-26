@@ -1,17 +1,16 @@
 import type React from 'react';
-import { ChevronDown, Database } from 'lucide-react';
 import type {
   AnalysisContextPackBlockStatus,
   AnalysisContextPackOverview,
   ReportLanguage,
 } from '../../types/analysis';
 import { normalizeReportLanguage } from '../../utils/reportLanguage';
-import { Badge, Card, StatusDot } from '../common';
-import { DashboardPanelHeader } from '../dashboard';
+import { Badge, StatusDot } from '../common';
 
 interface AnalysisContextSummaryProps {
   overview?: AnalysisContextPackOverview | null;
   language?: ReportLanguage;
+  represented?: ReadonlySet<string>;
 }
 
 type BadgeVariant = NonNullable<React.ComponentProps<typeof Badge>['variant']>;
@@ -64,19 +63,13 @@ const BLOCK_LABELS: Record<ReportLanguage, Record<string, string>> = {
 
 const TEXT = {
   zh: {
-    eyebrow: '数据上下文',
-    title: '输入数据块',
-    counts: '状态计数',
     source: '来源',
     sourceUnavailable: '未记录输入来源',
     warnings: '告警',
     missingReasons: '说明',
     diagnosticCode: '诊断码',
-    inputScope: '本次分析输入',
-    evidenceScope: '仅显示初始输入，后续检索情况请查看运行诊断',
     qualityScore: '质量分',
     limitations: '数据限制',
-    newsResultCount: '新闻结果数',
     triggerSource: '触发来源',
     qualityLevel: {
       good: '良好',
@@ -96,19 +89,13 @@ const TEXT = {
     },
   },
   en: {
-    eyebrow: 'DATA CONTEXT',
-    title: 'Input Blocks',
-    counts: 'Status Counts',
     source: 'Source',
     sourceUnavailable: 'Input source not recorded',
     warnings: 'Warnings',
     missingReasons: 'Details',
     diagnosticCode: 'Diagnostic code',
-    inputScope: 'Analysis Input',
-    evidenceScope: 'Shows initial inputs. Check run diagnostics for later searches.',
     qualityScore: 'Quality',
     limitations: 'Data Limitations',
-    newsResultCount: 'News Results',
     triggerSource: 'Trigger',
     qualityLevel: {
       good: 'Good',
@@ -128,19 +115,13 @@ const TEXT = {
     },
   },
   ko: {
-    eyebrow: '데이터 컨텍스트',
-    title: '입력 데이터 블록',
-    counts: '상태 카운트',
     source: '출처',
     sourceUnavailable: '입력 출처 기록 없음',
     warnings: '경고',
     missingReasons: '설명',
     diagnosticCode: '진단 코드',
-    inputScope: '이번 분석 입력',
-    evidenceScope: '초기 입력만 표시합니다. 이후 검색 내역은 실행 진단에서 확인하세요.',
     qualityScore: '품질 점수',
     limitations: '데이터 한계',
-    newsResultCount: '뉴스 결과 수',
     triggerSource: '트리거',
     qualityLevel: {
       good: '양호',
@@ -248,30 +229,6 @@ const STATUS_FALLBACK_GUIDANCE: Record<
   },
 };
 
-const STATUS_ORDER: AnalysisContextPackBlockStatus[] = [
-  'available',
-  'missing',
-  'fetch_failed',
-  'not_supported',
-  'fallback',
-  'stale',
-  'estimated',
-  'partial',
-];
-
-const getCount = (
-  overview: AnalysisContextPackOverview,
-  status: AnalysisContextPackBlockStatus,
-): number => {
-  if (status === 'not_supported') {
-    return overview.counts.notSupported || 0;
-  }
-  if (status === 'fetch_failed') {
-    return overview.counts.fetchFailed || 0;
-  }
-  return overview.counts[status] || 0;
-};
-
 const formatLimitation = (
   value: string,
   language: ReportLanguage,
@@ -306,6 +263,7 @@ const formatMissingReason = (
 
 export const AnalysisContextSummary: React.FC<AnalysisContextSummaryProps> = ({
   overview,
+  represented,
   language = 'zh',
 }) => {
   const reportLanguage = normalizeReportLanguage(language);
@@ -315,191 +273,89 @@ export const AnalysisContextSummary: React.FC<AnalysisContextSummaryProps> = ({
     return null;
   }
 
-  const visibleCounts = STATUS_ORDER
-    .map((status) => ({ status, value: getCount(overview, status) }))
-    .filter((item) => item.value > 0);
-  const summaryCounts = STATUS_ORDER
-    .map((status) => ({ status, value: getCount(overview, status) }))
-    .filter((item) => item.status === 'available' || item.status === 'missing' || item.value > 0);
-  const metadataItems = [
-    typeof overview.metadata?.newsResultCount === 'number'
-      ? `${text.newsResultCount}: ${overview.metadata.newsResultCount}`
-      : null,
-  ].filter((item): item is string => Boolean(item));
+  const remaining = overview.blocks.filter(block => !represented?.has(block.key));
   const triggerSource = overview.metadata?.triggerSource?.trim();
   const quality = overview.dataQuality;
   const qualityLevel = quality?.level || undefined;
   const qualityStyle = qualityLevel ? QUALITY_STYLE[qualityLevel] : undefined;
   const qualityLabel = qualityLevel ? text.qualityLevel[qualityLevel] : undefined;
-  const limitations = quality?.limitations?.map((item) => formatLimitation(item, reportLanguage, text)) || [];
+  const limitations = quality?.limitations?.filter(item => !represented?.has(item.split(':')[0].trim()))
+    .map((item) => formatLimitation(item, reportLanguage, text)) || [];
 
   return (
-    <Card variant="bordered" padding="none" className="home-panel-card">
-      <details data-testid="analysis-context-summary" className="group">
-        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3">
-          <div className="flex min-w-0 items-center gap-3">
-            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-cyan/10 text-cyan">
-              <Database className="h-4 w-4" aria-hidden="true" />
-            </span>
-            <span className="min-w-0">
-              <span className="label-uppercase">{text.eyebrow}</span>
-              <span className="mt-0.5 block truncate text-base font-semibold text-foreground">
-                {text.title}
-              </span>
-              <span className="mt-1 block text-xs leading-5 text-muted-text">
-                {text.evidenceScope}
-              </span>
-            </span>
-          </div>
-          <span className="flex min-w-0 flex-wrap items-center justify-end gap-2">
-            {typeof quality?.overallScore === 'number' ? (
-              <Badge variant={qualityStyle?.variant || 'default'} className="gap-1.5 shadow-none">
-                {qualityStyle ? <StatusDot tone={qualityStyle.tone} className="h-1.5 w-1.5" /> : null}
-                {text.qualityScore} {quality.overallScore}/100{qualityLabel ? ` ${qualityLabel}` : ''}
-              </Badge>
-            ) : null}
-            {summaryCounts.map(({ status, value }) => {
-              const style = STATUS_STYLE[status];
-              return (
-                <Badge key={status} variant={style.variant} className="gap-1.5 shadow-none">
-                  <StatusDot tone={style.tone} className="h-1.5 w-1.5" />
-                  {text.status[status]} {value}
-                </Badge>
-              );
-            })}
-            {triggerSource ? (
-              <span className="home-accent-chip px-2 py-0.5 text-xs text-muted-text">
-                {text.triggerSource}: {triggerSource}
-              </span>
-            ) : null}
-            <span className="home-accent-chip px-2 py-0.5 text-xs text-muted-text">
-              {text.inputScope}
-            </span>
-            <ChevronDown className="h-4 w-4 shrink-0 text-muted-text transition-transform group-open:rotate-180" aria-hidden="true" />
+    <div data-testid="analysis-context-summary">
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        {typeof quality?.overallScore === 'number' ? (
+          <Badge variant={qualityStyle?.variant || 'default'} className="gap-1.5 shadow-none">
+            {qualityStyle ? <StatusDot tone={qualityStyle.tone} className="h-1.5 w-1.5" /> : null}
+            {text.qualityScore} {quality.overallScore}/100{qualityLabel ? ` ${qualityLabel}` : ''}
+          </Badge>
+        ) : null}
+        {triggerSource ? (
+          <span className="home-accent-chip px-2 py-0.5 text-xs text-muted-text">
+            {text.triggerSource}: {triggerSource}
           </span>
-        </summary>
+        ) : null}
+      </div>
 
-        <div className="home-divider border-t px-4 pb-4 pt-3">
-          <DashboardPanelHeader
-            eyebrow={text.eyebrow}
-            title={text.title}
-            leading={(
-              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-cyan/10 text-cyan">
-                <Database className="h-4 w-4" aria-hidden="true" />
-              </span>
-            )}
-            actions={metadataItems.length > 0 || typeof quality?.overallScore === 'number' ? (
-              <div className="hidden flex-wrap justify-end gap-2 text-xs text-muted-text md:flex">
-                {typeof quality?.overallScore === 'number' ? (
-                  <span className="home-accent-chip px-2 py-0.5">
-                    {text.qualityScore}: {quality.overallScore}/100{qualityLabel ? ` ${qualityLabel}` : ''}
-                  </span>
-                ) : null}
-                {metadataItems.map((item) => (
-                  <span key={item} className="home-accent-chip px-2 py-0.5">
-                    {item}
-                  </span>
-                ))}
-                <span className="home-accent-chip px-2 py-0.5">
-                  {text.inputScope}
-                </span>
-              </div>
-            ) : undefined}
-          />
-
-          {visibleCounts.length > 0 ? (
-            <div className="mb-3 flex flex-wrap items-center gap-2">
-              <span className="label-uppercase">{text.counts}</span>
-              {visibleCounts.map(({ status, value }) => {
-                const style = STATUS_STYLE[status];
-                return (
-                  <Badge key={status} variant={style.variant} className="gap-1.5 shadow-none">
-                    <StatusDot tone={style.tone} className="h-1.5 w-1.5" />
-                    {text.status[status]} {value}
-                  </Badge>
-                );
-              })}
-            </div>
-          ) : null}
-
-          {limitations.length ? (
-            <div className="mb-3 home-subpanel p-3 text-xs leading-5 text-muted-text">
-              <span className="font-medium text-foreground">{text.limitations}: </span>
-              {limitations.join(', ')}
-            </div>
-          ) : null}
-
-          {overview.warnings?.length ? (
-            <div className="mb-3 home-subpanel p-3 text-xs leading-5 text-warning">
-              <span className="font-medium">{text.warnings}: </span>
-              {overview.warnings.join(', ')}
-            </div>
-          ) : null}
-
-          <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
-            {overview.blocks.map((block) => {
-              const style = STATUS_STYLE[block.status] || STATUS_STYLE.missing;
-              const hasMissingReasons = Boolean(block.missingReasons?.length);
-              const detail = hasMissingReasons
-                ? block.missingReasons
-                  ?.map((reason) => formatMissingReason(
-                    reason,
-                    reportLanguage,
-                    block.status,
-                  ))
-                  .join('; ')
-                : block.key === 'news' && block.status === 'missing'
-                  ? MISSING_REASON_LABELS[reportLanguage].news_context_missing
-                  : STATUS_FALLBACK_GUIDANCE[reportLanguage][block.status];
-              return (
-                <div key={block.key} className="home-subpanel p-3">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="truncate text-sm font-medium text-foreground">{block.label}</p>
-                      <p className="mt-1 truncate text-xs text-secondary-text">
-                        {text.source}: {block.source || text.sourceUnavailable}
-                      </p>
-                    </div>
-                    <Badge variant={style.variant} className="shrink-0 gap-1.5 shadow-none">
-                      <StatusDot tone={style.tone} className="h-1.5 w-1.5" />
-                      {text.status[block.status] || block.status}
-                    </Badge>
-                  </div>
-
-                  {block.warnings?.length ? (
-                    <p className="mt-2 text-xs leading-5 text-warning">
-                      {text.warnings}: {block.warnings.join(', ')}
-                    </p>
-                  ) : null}
-                  {detail ? (
-                    <p className="mt-2 text-xs leading-5 text-muted-text">
-                      {text.missingReasons}: {detail}
-                    </p>
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
-
-          {metadataItems.length > 0 || typeof quality?.overallScore === 'number' ? (
-            <div className="mt-3 flex flex-wrap gap-2 text-xs text-muted-text md:hidden">
-              {typeof quality?.overallScore === 'number' ? (
-                <span className="home-accent-chip px-2 py-0.5">
-                  {text.qualityScore}: {quality.overallScore}/100{qualityLabel ? ` ${qualityLabel}` : ''}
-                </span>
-              ) : null}
-              {metadataItems.map((item) => (
-                <span key={item} className="home-accent-chip px-2 py-0.5">
-                  {item}
-                </span>
-              ))}
-              <span className="home-accent-chip px-2 py-0.5">
-                {text.inputScope}
-              </span>
-            </div>
-          ) : null}
+      {limitations.length ? (
+        <div className="mb-3 home-subpanel p-3 text-xs leading-5 text-muted-text">
+          <span className="font-medium text-foreground">{text.limitations}: </span>
+          {limitations.join(', ')}
         </div>
-      </details>
-    </Card>
+      ) : null}
+
+      {overview.warnings?.length ? (
+        <div className="mb-3 home-subpanel p-3 text-xs leading-5 text-warning">
+          <span className="font-medium">{text.warnings}: </span>
+          {overview.warnings.join(', ')}
+        </div>
+      ) : null}
+
+      <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+        {remaining.map((block) => {
+          const style = STATUS_STYLE[block.status] || STATUS_STYLE.missing;
+          const hasMissingReasons = Boolean(block.missingReasons?.length);
+          const detail = hasMissingReasons
+            ? block.missingReasons
+              ?.map((reason) => formatMissingReason(
+                reason,
+                reportLanguage,
+                block.status,
+              ))
+              .join('; ')
+            : block.key === 'news' && block.status === 'missing'
+              ? MISSING_REASON_LABELS[reportLanguage].news_context_missing
+              : STATUS_FALLBACK_GUIDANCE[reportLanguage][block.status];
+          return (
+            <div key={block.key} className="home-subpanel p-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-medium text-foreground">{block.label}</p>
+                  <p className="mt-1 truncate text-xs text-secondary-text">
+                    {text.source}: {block.source || text.sourceUnavailable}
+                  </p>
+                </div>
+                <Badge variant={style.variant} className="shrink-0 gap-1.5 shadow-none">
+                  <StatusDot tone={style.tone} className="h-1.5 w-1.5" />
+                  {text.status[block.status] || block.status}
+                </Badge>
+              </div>
+
+              {block.warnings?.length ? (
+                <p className="mt-2 text-xs leading-5 text-warning">
+                  {text.warnings}: {block.warnings.join(', ')}
+                </p>
+              ) : null}
+              {detail ? (
+                <p className="mt-2 text-xs leading-5 text-muted-text">
+                  {text.missingReasons}: {detail}
+                </p>
+              ) : null}
+            </div>
+          );
+        })}
+      </div>
+    </div>
   );
 };

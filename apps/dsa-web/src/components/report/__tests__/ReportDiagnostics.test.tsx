@@ -2,8 +2,13 @@ import { StrictMode } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { historyApi } from '../../../api/history';
-import type { RunDiagnosticSummary } from '../../../types/analysis';
+import type { AnalysisContextPackOverview, RunDiagnosticSummary } from '../../../types/analysis';
 import { ReportDiagnostics } from '../ReportDiagnostics';
+
+const inputs = (blocks: AnalysisContextPackOverview['blocks']): AnalysisContextPackOverview => ({
+  packVersion: '1', subject: { code: 'EXAMPLE' }, blocks, warnings: [], metadata: {},
+  counts: { available: 0, missing: 1, notSupported: 0, fallback: 0, stale: 0, estimated: 0, partial: 0, fetchFailed: 0 },
+});
 
 vi.mock('../../../api/history', () => ({
   historyApi: {
@@ -113,7 +118,7 @@ describe('ReportDiagnostics', () => {
         ...diagnosticSummary, status: 'normal', statusLabel: '正常', reason: '正常',
         components: { news: { key: 'news', label: '新闻', status: 'unknown', message: '无检索记录' } },
       }}
-      inputBlocks={[{ key: 'news', label: '新闻', status: 'missing', warnings: [], missingReasons: [] }]}
+      overview={inputs([{ key: 'news', label: '新闻', status: 'missing', warnings: [], missingReasons: [] }])}
     />);
     expect(screen.getByText('记录不完整')).toBeInTheDocument();
     expect(screen.getByText('缺少记录 1')).toBeInTheDocument();
@@ -122,6 +127,15 @@ describe('ReportDiagnostics', () => {
     expect(screen.queryByText('未进入分析')).not.toBeInTheDocument();
     expect(screen.getByText('无检索记录')).toBeInTheDocument();
     expect(screen.getByText(/trace-1234567890abcdef/).closest('details')).not.toHaveAttribute('open');
+  });
+
+  it('keeps the only input record when there is no diagnostics endpoint', () => {
+    render(<ReportDiagnostics overview={inputs([
+      { key: 'news', label: '新闻', status: 'missing', warnings: [], missingReasons: [] },
+    ])} />);
+    fireEvent.click(screen.getByText('运行状态'));
+    expect(screen.getByText(/初始输入中没有新闻/)).toBeVisible();
+    expect(screen.getByText('运行诊断暂不可用')).toBeVisible();
   });
 
   it('preserves retrieval counts separately from the input status for historical reports', () => {
@@ -151,7 +165,7 @@ describe('ReportDiagnostics', () => {
         ...diagnosticSummary, reason: message,
         components: { news: { key: 'news', label: '新闻', status, message, details } },
       }}
-      inputBlocks={[{ key: 'news', label: '新闻', status: 'missing', warnings: [], missingReasons: [] }]}
+      overview={inputs([{ key: 'news', label: '新闻', status: 'missing', warnings: [], missingReasons: [] }])}
     />);
     expect(screen.getByText(message)).toBeInTheDocument();
     expect(screen.queryByText('未进入分析')).not.toBeInTheDocument();
@@ -167,10 +181,10 @@ describe('ReportDiagnostics', () => {
           realtimeQuote: { key: 'realtime_quote', label: '行情', status: 'ok', message: '行情已获取' },
         },
       }}
-      inputBlocks={[
+      overview={inputs([
         { key: 'daily_bars', label: '日线', status: 'available', warnings: [], missingReasons: [] },
         { key: 'quote', label: '行情', status: 'missing', warnings: [], missingReasons: [] },
-      ]}
+      ])}
     />);
     expect(screen.getByText('行情').parentElement).toHaveTextContent('未进入分析');
     expect(screen.getByText('日线').parentElement).toHaveTextContent('已进入分析');
