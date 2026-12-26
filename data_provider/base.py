@@ -660,10 +660,13 @@ class BaseFetcher(ABC):
         # 去除关键列为空的行
         # Keep evidence of provider-reported gaps without persisting incomplete OHLCV rows.
         self._remember_close_gaps(df)
+        missing_close_dates = df.attrs.get("missing_close_dates")
         df = df.dropna(subset=['close', 'volume'])
         
         # 按日期升序排序
         df = df.sort_values('date', ascending=True).reset_index(drop=True)
+        if missing_close_dates:
+            df.attrs["missing_close_dates"] = missing_close_dates
         
         return df
     
@@ -723,25 +726,88 @@ def restore_close_gaps(frame: pd.DataFrame, end: date) -> pd.DataFrame:
     if not gaps or "date" not in frame:
         return frame
     dates = pd.to_datetime(frame["date"], errors="coerce")
-    missing = sorted(day for day in gaps.difference(dates.dt.date) if day <= end)
+    if getattr(dates.dt, "tz", None) is not None:
+        dates = dates.dt.tz_localize(None)
+    valid_rows = dates.notna()
+    normalized_gaps = set()
+    for day in gaps:
+        if isinstance(day, datetime):
+            normalized_gaps.add(day.date())
+        elif isinstance(day, date):
+            normalized_gaps.add(day)
+        else:
+            parsed = pd.to_datetime(day, errors="coerce")
+            if pd.notna(parsed):
+                normalized_gaps.add(parsed.date())
+    existing_dates = set(dates.loc[valid_rows].dt.date)
+    missing = sorted(day for day in normalized_gaps.difference(existing_dates) if day <= end)
     if not missing:
         return frame
-    restored = pd.concat([frame.assign(date=dates.dt.date), pd.DataFrame({"date": missing})])
+    base_frame = frame.loc[valid_rows].assign(date=dates.loc[valid_rows].dt.date)
+    restored = pd.concat([base_frame, pd.DataFrame({"date": missing})], ignore_index=True)
     return restored.sort_values("date", kind="stable").reset_index(drop=True)
+
+
+def _valid_close_mask(frame: pd.DataFrame) -> pd.Series:
+    if "close" not in frame:
+        return pd.Series(False, index=frame.index, dtype=bool)
+    close = pd.to_numeric(frame["close"], errors="coerce")
+    return (close.gt(0) & np.isfinite(close)).fillna(False)
+
+
+def _prepare_daily_window(
+    frame: pd.DataFrame,
+    days: Optional[int],
+    end: date,
+    contiguous: bool,
+) -> Tuple[pd.DataFrame, Optional[pd.Series]]:
+    """Filter to dates <= end in chronological order and slice to the trailing window."""
+    work = restore_close_gaps(frame, end) if contiguous else frame
+    parsed_dates: Optional[pd.Series] = None
+    if "date" in work:
+        parsed = pd.to_datetime(work["date"], errors="coerce")
+        if getattr(parsed.dt, "tz", None) is not None:
+            parsed = parsed.dt.tz_localize(None)
+        mask = parsed.notna() & (parsed.dt.date <= end)
+        work = work.loc[mask]
+        parsed_dates = parsed.loc[mask]
+        if not parsed_dates.is_monotonic_increasing:
+            order = parsed_dates.argsort(kind="mergesort")
+            work = work.iloc[order]
+            parsed_dates = parsed_dates.iloc[order]
+    if days is not None:
+        work = work.tail(days)
+        if parsed_dates is not None:
+            parsed_dates = parsed_dates.tail(days)
+    return work, parsed_dates
+
+
+def latest_valid_daily_date(
+    frame: pd.DataFrame,
+    days: Optional[int],
+    end: date,
+    contiguous: bool = False,
+) -> date:
+    """Return the latest date <= end in the window with a finite positive close."""
+    if frame is None or frame.empty or "date" not in frame:
+        return date.min
+    work, parsed_dates = _prepare_daily_window(frame, days, end, contiguous)
+    if parsed_dates is None or parsed_dates.empty:
+        return date.min
+    if "close" in work:
+        valid = _valid_close_mask(work)
+        parsed_dates = parsed_dates.loc[valid]
+    if parsed_dates.empty:
+        return date.min
+    return parsed_dates.iloc[-1].date()
 
 
 def usable_daily_count(frame: pd.DataFrame, days: int, end: date, contiguous: bool) -> int:
     """Quant filters invalid prices. MA needs an unbroken suffix ending at the latest bar."""
-    if contiguous:
-        frame = restore_close_gaps(frame, end)
-    if "date" in frame:
-        dates = pd.to_datetime(frame["date"], errors="coerce").dt.date
-        frame = frame.loc[dates.notna() & (dates <= end)]
-    frame = frame.tail(days)
-    if "close" not in frame:
+    work, _ = _prepare_daily_window(frame, days, end, contiguous)
+    if "close" not in work or work.empty:
         return 0
-    close = pd.to_numeric(frame["close"], errors="coerce")
-    valid = (close.gt(0) & np.isfinite(close)).fillna(False)
+    valid = _valid_close_mask(work)
     return int(valid.iloc[::-1].cummin().sum() if contiguous else valid.sum())
 
 
@@ -760,10 +826,7 @@ class _DailyHistoryCandidates:
         if not self.minimum:
             self.best = (df, source)
             return True
-        latest = date.min
-        if "date" in df.columns:
-            dates = pd.to_datetime(df["date"], errors="coerce").dt.date.dropna()
-            latest = max((day for day in dates if day <= self.end), default=date.min)
+        latest = latest_valid_daily_date(df, self.days, self.end, self.contiguous)
         count = usable_daily_count(df, self.days, self.end, self.contiguous)
         rank = daily_history_rank(latest, count, self.minimum)
         if self.best is None or rank > self._rank:

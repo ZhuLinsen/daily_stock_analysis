@@ -455,13 +455,17 @@ def test_convergence_analysis_family_reads_only_bound_index_cache(db, chat_stock
             for i in range(250 if tool_name == "calculate_ma" else 90)
         ]), code, "fixture")
     reads = []
-    original = db.get_data_range
 
-    def observed(code, *args, **kwargs):
-        reads.append(code)
-        return original(code, *args, **kwargs)
+    def observe_read(original):
+        def observed(code, *args, **kwargs):
+            reads.append(code)
+            return original(code, *args, **kwargs)
+        return observed
 
-    monkeypatch.setattr(db, "get_data_range", observed)
+    # MA reads bars and gap markers in one snapshot. Track both paths so
+    # a fallback that queried a different stock would also fail this test.
+    for method in ("get_data_range", "get_data_range_with_close_gaps"):
+        monkeypatch.setattr(db, method, observe_read(getattr(db, method)))
     monkeypatch.setattr(history_loader, "_get_fetcher_manager", lambda: pytest.fail("fresh complete cache"))
     identity = StockIdentity.from_code("sh000001", default_index_registry())
     scope = StockScope(expected_stock_code="sh000001", allowed_stock_codes={"sh000001"}, strict=True, identities=(identity,))
