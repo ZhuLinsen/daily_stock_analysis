@@ -239,29 +239,91 @@ def closed_agent_bars(stock_code: str, df: pd.DataFrame) -> pd.DataFrame:
         build_market_phase_context, resolve_pattern_closed_through,
     )
 
+    attrs_backup = dict(getattr(df, "attrs", {}))
     market = resolve_agent_tool_market(stock_code)
     if not market or "date" not in df.columns:
-        return df.iloc[:0]
+        empty = df.iloc[:0].copy()
+        empty.attrs = dict(attrs_backup)
+        return empty
     cutoff = resolve_pattern_closed_through(
         build_market_phase_context(market=market), frozen_target=get_frozen_target_date(),
     )
     if cutoff is None:
-        return df.iloc[:0]
+        empty = df.iloc[:0].copy()
+        empty.attrs = dict(attrs_backup)
+        return empty
     keep = [
         (day := parse_date(row.get("date"))) is not None
         and day <= cutoff and not _is_explicitly_unclosed_row(row, df.columns)
         for row in df.to_dict(orient="records")
     ]
-    return df if all(keep) else df.loc[keep]
+    if all(keep):
+        return df
+    filtered = df.loc[keep].copy()
+    filtered.attrs = dict(attrs_backup)
+    return filtered
 
 
 def cached_daily_frame(bars: list) -> pd.DataFrame:
     """Preserve gaps in legacy history instead of treating early writes as final closes."""
+    from data_provider.base import (
+        OHLC_PROVENANCE_IMPUTED,
+        OHLC_PROVENANCE_OBSERVED,
+        VOLUME_PROVENANCE_MISSING,
+        VOLUME_PROVENANCE_OBSERVED,
+        normalize_iso_date_str,
+    )
     from src.core.trading_calendar import was_cached_before_close
 
     rows = []
+    vol_missing: set[str] = set()
+    vol_observed: set[str] = set()
+    ohlc_imputed: set[str] = set()
+    ohlc_observed: set[str] = set()
+    all_rows_ohlc_imputed = bool(bars)
+
     for bar in bars:
         row = bar.to_dict()
+        row_date_iso = normalize_iso_date_str(row.get("date"))
+
+        raw_vp = getattr(bar, "volume_provenance", None)
+        vp = raw_vp.strip().lower() if isinstance(raw_vp, str) else None
+        if vp == VOLUME_PROVENANCE_MISSING:
+            row = {**row, "volume": None}
+            if row_date_iso:
+                vol_missing.add(row_date_iso)
+        elif vp == VOLUME_PROVENANCE_OBSERVED:
+            if row_date_iso:
+                vol_observed.add(row_date_iso)
+        elif "volume" in row:
+            # Legacy/unknown provenance: NEVER infer 0.0 as missing,
+            # but NULL/non-finite/negative volume is genuinely missing.
+            raw_vol = row.get("volume")
+            vol_is_missing = False
+            if raw_vol is None or isinstance(raw_vol, bool):
+                vol_is_missing = True
+            else:
+                try:
+                    num_vol = float(raw_vol)
+                    if not math.isfinite(num_vol) or num_vol < 0:
+                        vol_is_missing = True
+                except (TypeError, ValueError, OverflowError):
+                    vol_is_missing = True
+            if vol_is_missing:
+                row = {**row, "volume": None}
+                if row_date_iso:
+                    vol_missing.add(row_date_iso)
+
+        raw_op = getattr(bar, "ohlc_provenance", None)
+        op = raw_op.strip().lower() if isinstance(raw_op, str) else None
+        if op == OHLC_PROVENANCE_IMPUTED:
+            if row_date_iso:
+                ohlc_imputed.add(row_date_iso)
+        else:
+            all_rows_ohlc_imputed = False
+            if op == OHLC_PROVENANCE_OBSERVED and row_date_iso:
+                ohlc_observed.add(row_date_iso)
+
         if isinstance(row.get("code"), str) and was_cached_before_close(
             row["code"], row.get("date"), getattr(bar, "updated_at", None)
         ):
@@ -271,6 +333,16 @@ def cached_daily_frame(bars: list) -> pd.DataFrame:
         rows = [{"is_partial_bar": False, **row} for row in rows]
     frame = pd.DataFrame(rows)
     _restore_unavailable_volume_ratios(frame)
+    if vol_missing:
+        frame.attrs["volume_missing_dates"] = frozenset(vol_missing)
+    if vol_observed:
+        frame.attrs["volume_observed_dates"] = frozenset(vol_observed)
+    if ohlc_imputed:
+        frame.attrs["ohlc_imputed_dates"] = frozenset(ohlc_imputed)
+    if ohlc_observed:
+        frame.attrs["ohlc_observed_dates"] = frozenset(ohlc_observed)
+    if all_rows_ohlc_imputed:
+        frame.attrs["ohlc_synthesized"] = True
     return frame
 
 
@@ -379,9 +451,11 @@ def load_history_df(
         if fetched_df is not None and not fetched_df.empty and "date" in fetched_df.columns:
             parsed_dates = pd.to_datetime(fetched_df["date"], errors="coerce").dt.date
             if bool((parsed_dates.notna() & (parsed_dates > end)).any()):
+                attrs_backup = dict(getattr(fetched_df, "attrs", {}))
                 fetched_df = fetched_df[
                     parsed_dates.isna() | (parsed_dates <= end)
                 ].reset_index(drop=True)
+                fetched_df.attrs = attrs_backup
         return fetched_df, fetched_source
 
     df: Optional[pd.DataFrame] = None
@@ -500,7 +574,9 @@ def load_history_df(
                             max_closed = cal_cutoff
                         unclosed_mask = norm_dates.notna() & (norm_dates.dt.date > max_closed)
                         if bool(unclosed_mask.any()):
+                            attrs_backup = dict(getattr(df, "attrs", {}))
                             df = df.copy()
+                            df.attrs = attrs_backup
                             existing_partial = (
                                 df["is_partial_bar"].fillna(False).astype(bool)
                                 if "is_partial_bar" in df.columns

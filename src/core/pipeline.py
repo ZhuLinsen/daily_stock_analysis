@@ -3424,6 +3424,17 @@ class StockAnalysisPipeline:
         if df is None or df.empty:
             return None
 
+        from data_provider.base import (
+            extract_volume_missing_dates,
+            normalize_iso_date_set,
+            normalize_iso_date_str,
+        )
+
+        attrs = dict(getattr(df, "attrs", {}))
+        missing_vol_dates = extract_volume_missing_dates(df)
+        amount_unavailable = bool(attrs.get("amount_unavailable"))
+        missing_amt_dates = normalize_iso_date_set(attrs.get("amount_missing_dates"))
+
         frame = df.copy()
         frame.columns = [str(column).lower() for column in frame.columns]
         if "date" in frame.columns:
@@ -3435,13 +3446,25 @@ class StockAnalysisPipeline:
 
         def normalize_row(row: Dict[str, Any]) -> Dict[str, Any]:
             normalized: Dict[str, Any] = {"code": row.get("code") or code}
-            for key in ("open", "high", "low", "close", "volume", "amount", "pct_chg", "ma5", "ma10", "ma20", "volume_ratio"):
-                value = row.get(key)
-                if pd.notna(value):
-                    normalized[key] = float(value)
             row_date = row.get("date")
             if hasattr(row_date, "date"):
                 row_date = row_date.date()
+            row_date_iso = normalize_iso_date_str(row_date)
+            for key in ("open", "high", "low", "close", "volume", "amount", "pct_chg", "ma5", "ma10", "ma20", "volume_ratio"):
+                if key == "volume" and row_date_iso and row_date_iso in missing_vol_dates:
+                    normalized[key] = None
+                    continue
+                if key == "amount" and (amount_unavailable or (row_date_iso and row_date_iso in missing_amt_dates)):
+                    normalized[key] = None
+                    continue
+                value = row.get(key)
+                if pd.notna(value):
+                    numeric = float(value)
+                    if math.isfinite(numeric):
+                        if key == "volume" and numeric < 0:
+                            normalized[key] = None
+                        else:
+                            normalized[key] = numeric
             normalized["date"] = row_date.isoformat() if hasattr(row_date, "isoformat") else str(row_date)
             return normalized
 
@@ -3455,12 +3478,19 @@ class StockAnalysisPipeline:
             yesterday = normalize_row(rows[-2])
             context["yesterday"] = yesterday
             yesterday_volume = yesterday.get("volume")
-            if yesterday_volume:
-                context["volume_change_ratio"] = round(float(today.get("volume", 0)) / float(yesterday_volume), 2)
+            today_volume = today.get("volume")
+            if (
+                yesterday_volume is not None
+                and today_volume is not None
+                and yesterday_volume > 0
+                and today_volume >= 0
+            ):
+                context["volume_change_ratio"] = round(float(today_volume) / float(yesterday_volume), 2)
             yesterday_close = yesterday.get("close")
-            if yesterday_close:
+            today_close = today.get("close")
+            if yesterday_close is not None and today_close is not None and yesterday_close > 0:
                 context["price_change_ratio"] = round(
-                    (float(today.get("close", 0)) - float(yesterday_close)) / float(yesterday_close) * 100,
+                    (float(today_close) - float(yesterday_close)) / float(yesterday_close) * 100,
                     2,
                 )
             context["ma_status"] = self.db._analyze_ma_status(SimpleNamespace(**today))
