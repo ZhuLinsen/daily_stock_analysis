@@ -1970,7 +1970,7 @@ External AI clients (such as Claude Code, Cursor, Codex, and Gemini CLI) can con
 
 3. Add the server using your client's config format, pointing its working directory at the full repository checkout (use the venv Python executable path when using a virtualenv):
 
-   - **Cursor and other `mcpServers` JSON clients that honor `cwd`** (e.g., `.cursor/mcp.json`):
+   - **`mcpServers` JSON clients that explicitly support `cwd`**:
 
      ```json
      {
@@ -1984,7 +1984,7 @@ External AI clients (such as Claude Code, Cursor, Codex, and Gemini CLI) can con
      }
      ```
 
-   - **JSON clients that ignore `cwd` (such as Claude Code)**: start from the repository root, or change directory inside the command wrapper:
+   - **Global Cursor configuration (`~/.cursor/mcp.json`), Claude Code and other JSON clients that may ignore `cwd`**: change to the repository root in the command before starting Python:
 
      ```json
      {

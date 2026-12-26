@@ -2184,7 +2184,7 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 
 3. 按客户端格式写入 MCP 配置，并将工作目录指向完整仓库检出（使用虚拟环境时把 `python` 替换为对应解释器绝对路径）：
 
-   - **Cursor 等支持 `cwd` 的 `mcpServers` JSON 客户端**（如 `.cursor/mcp.json`）：
+   - **明确支持 `cwd` 的 `mcpServers` JSON 客户端**：
 
      ```json
      {
@@ -2198,7 +2198,7 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
      }
      ```
 
-   - **Claude Code 等会忽略 `cwd` 字段的 JSON 客户端**：请从仓库根目录启动，或在启动命令中先切换目录，例如：
+   - **Cursor 全局配置（`~/.cursor/mcp.json`）、Claude Code 等 JSON 客户端**：从仓库外启动时，请在命令中先切换到仓库根目录，避免客户端忽略 `cwd` 导致找不到模块。例如：
 
      ```json
      {

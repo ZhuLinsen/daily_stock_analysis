@@ -218,7 +218,7 @@ pip install "mcp>=1.0.0,<2"
 python -m src.mcp_server  # 仅在仓库根目录启动时可直接解析 src
 ```
 
-外部客户端（如 Cursor 的 `mcpServers` JSON 或 Codex 的 `config.toml` `[mcp_servers.dsa]`）从仓库外启动时，需将工作目录 `cwd` 指向完整仓库检出（忽略 `cwd` 的客户端如 Claude Code 需在命令中 `cd` 到仓库根目录）；完整可复制配置示例、安全边界、批量 `resolve_stock` 与可选 `--include-macro` 详见 [完整指南](docs/full-guide.md#只读-mcp-stdio-服务可选)（不写入插件清单）。
+从仓库外启动时，Cursor 全局配置（`~/.cursor/mcp.json`）和 Claude Code 请在启动命令中先 `cd` 到仓库根目录。Codex 在 `config.toml` 的 `[mcp_servers.dsa]` 中设置 `cwd`。完整可复制配置示例、安全边界、批量 `resolve_stock` 与可选 `--include-macro` 详见 [完整指南](docs/full-guide.md#只读-mcp-stdio-服务可选)（不写入插件清单）。
 
 本地 checkout：`codex plugin marketplace add /path/to/daily_stock_analysis`。使用技能前请先按 [完整指南](docs/full-guide.md) 部署并配置 DSA，或通过 `DSA_REPO_ROOT` / 询问用户定位已有检出后再调用分析示例（示例会 `chdir` 到检出根目录，以便与 Web 共用相对 `DATABASE_PATH` / 复盘锁）。对话内大盘复盘（`send_notification=False`）需要检出已支持该参数；仅有 v3.35.0 等旧检出时应先更新，避免 `TypeError` 或意外推送。HTTP 对接见 [OpenClaw 集成](docs/openclaw-skill-integration.md) / [Grok Bot 对接](docs/grok-bot-integration.md)（对话内个股须 `"notify": false`，大盘复盘须 `"send_notification": false`）。
 
