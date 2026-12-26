@@ -99,6 +99,14 @@ describe('ReportDiagnostics', () => {
     });
   });
 
+  it('keeps a saved report usable when the diagnostics response lacks a reason and status', async () => {
+    vi.mocked(historyApi.getDiagnostics).mockResolvedValue({} as RunDiagnosticSummary);
+    render(<ReportDiagnostics recordId={1} />);
+    await waitFor(() => expect(screen.queryByText('诊断加载中...')).not.toBeInTheDocument());
+    expect(screen.getByText('未知')).toBeInTheDocument();
+    expect(screen.getByText('暂无组件诊断')).toBeInTheDocument();
+  });
+
   it('distinguishes missing diagnostic records from missing inputs and keeps trace IDs collapsed', () => {
     render(<ReportDiagnostics
       summary={{

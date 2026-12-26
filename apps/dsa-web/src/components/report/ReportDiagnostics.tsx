@@ -286,8 +286,8 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
   const gaps = components.filter(({ status }) => status === 'unknown').length;
   const incomplete = visibleSummary.status === 'normal' && gaps > 0;
   const statusStyle = OVERALL_STATUS_STYLE[incomplete ? 'unknown' : visibleSummary.status] || OVERALL_STATUS_STYLE.unknown;
-  const statusLabel = incomplete ? text.incomplete : text.overall[visibleSummary.status] || visibleSummary.statusLabel;
-  const reason = visibleSummary.reason.trim();
+  const statusLabel = incomplete ? text.incomplete : text.overall[visibleSummary.status] || visibleSummary.statusLabel || text.overall.unknown;
+  const reason = typeof visibleSummary.reason === 'string' ? visibleSummary.reason.trim() : '';
   const showReason = reason && reason !== statusLabel && reason !== visibleSummary.statusLabel && reason !== text.overall[visibleSummary.status]
     && !components.some(({ message }) => message === reason);
   const hasCopyText = Boolean(visibleSummary.copyText && !isLoading);
