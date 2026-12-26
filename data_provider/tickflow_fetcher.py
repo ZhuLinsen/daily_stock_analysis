@@ -240,6 +240,7 @@ class TickFlowFetcher(BaseFetcher):
             )
             normalized["pct_chg"] = raw_pct_chg.fillna(0.0)
 
+        self._remember_close_gaps(normalized)
         normalized = normalized.dropna(subset=["close", "volume"]).reset_index(drop=True)
         result = normalized[["code", *STANDARD_COLUMNS]]
         result.attrs["price_adjustment"] = (
