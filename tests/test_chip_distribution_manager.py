@@ -887,3 +887,72 @@ def test_chip_diagnostic_summary_distinguishes_empty_unsupported_and_success():
     assert "无数据" in components()["chip"]["message"]
     runs.append(dict(data_type="chip", provider="MiaoxiangFetcher", success=True))
     assert "东方财富妙想 获取成功" in components()["chip"]["message"]
+
+
+def test_agent_backs_off_only_after_a_completed_miss_for_the_same_stock_and_session(monkeypatch):
+    from datetime import date
+    from src.agent.tools import data_tools
+    from src.services.history_loader import reset_frozen_target_date, set_frozen_target_date
+
+    get_chip_circuit_breaker().reset()
+    fetcher = _ChipFetcher("AkshareFetcher", 0, None)
+    manager = DataFetcherManager(fetchers=[fetcher])
+    monkeypatch.setattr(data_tools, "_get_fetcher_manager", lambda: manager)
+    day = date(2026, 12, 21)
+    token = set_frozen_target_date(day)
+    try:
+        with patch("src.config.get_config", return_value=SimpleNamespace(enable_chip_distribution=True)):
+            assert manager.get_chip_distribution("600519") is None
+            fetcher._result = ChipDistribution(code="600519", date=day.isoformat(), avg_cost=12)
+            with patch.object(data_tools, "time") as clock:
+                clock.monotonic.return_value = 159.9
+                with data_tools.agent_chip_scope(None, miss=("600519", day, 100)):
+                    assert "error" in data_tools._handle_get_chip_distribution("SH600519")
+                    assert fetcher.calls == 1
+                    data_tools._handle_get_chip_distribution("000001")
+                    assert fetcher.calls == 2
+                    clock.monotonic.return_value = 160
+                    assert data_tools._handle_get_chip_distribution("600519")["avg_cost"] == 12
+                with data_tools.agent_chip_scope(None, miss=("600519", date(2026, 12, 18), 159)):
+                    assert data_tools._handle_get_chip_distribution("600519")["avg_cost"] == 12
+                assert data_tools._handle_get_chip_distribution("600519")["avg_cost"] == 12
+                assert fetcher.calls == 5
+    finally:
+        reset_frozen_target_date(token)
+        get_chip_circuit_breaker().reset()
+
+
+def test_chip_diagnostics_show_only_the_matching_input_date_and_distinguish_skips():
+    from src.services.run_diagnostics import build_run_diagnostic_summary
+
+    fetcher = _ChipFetcher("AkshareFetcher", 0, None)
+    manager = DataFetcherManager(fetchers=[fetcher])
+    token = activate_run_diagnostic_context(trace_id="disabled")
+    try:
+        with patch("src.config.get_config", return_value=SimpleNamespace(enable_chip_distribution=False)):
+            assert manager.get_chip_distribution("600519") is None
+        diagnostics = current_diagnostic_snapshot()
+    finally:
+        reset_run_diagnostic_context(token)
+    assert fetcher.calls == 0 and not diagnostics["provider_runs"]
+    snapshot = {"diagnostics": diagnostics}
+
+    def component():
+        return build_run_diagnostic_summary(context_snapshot=snapshot)["components"]["chip"]
+
+    assert component()["status"] == "skipped" and "已关闭" in component()["message"]
+    diagnostics["chip_skips"] = {"pipeline": "Unsupported"}
+    assert "指数" in component()["message"]
+    diagnostics["chip_skips"] = {}
+    diagnostics["provider_runs"] = [
+        dict(data_type="chip", provider="TushareFetcher", success=False, error_type="PermissionDenied"),
+        dict(data_type="chip", provider="AkshareFetcher", success=True),
+    ]
+    snapshot["chip_distribution_raw"] = {"source": "akshare", "date": "20261221"}
+    assert "Tushare cyq_chips 接口权限不足" in component()["message"]
+    assert "AkShare 获取成功（交易日 2026-12-21）" in component()["message"]
+    assert component()["details"]["trade_date"] == "2026-12-21"
+    snapshot["chip_distribution_raw"]["source"] = "tushare"
+    assert "trade_date" not in component()["details"]
+    snapshot["chip_distribution_raw"] = {"source": "akshare", "date": "private-invalid-value"}
+    assert "private-invalid-value" not in str(component())

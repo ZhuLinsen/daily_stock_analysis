@@ -266,6 +266,31 @@ class ChipDistribution:
     cost_70_low: float = 0.0      # 70%筹码成本下限
     cost_70_high: float = 0.0     # 70%筹码成本上限
     concentration_70: Optional[float] = 0.0  # 70%筹码集中度
+
+    # Only the optional local model distinguishes the recent and full windows.
+    estimate_sessions: Optional[int] = None
+    recent_weight: Optional[float] = None
+    median_cost: Optional[float] = None
+    history_profit_ratio: Optional[float] = None
+    history_avg_cost: Optional[float] = None
+    recent_sessions: Optional[int] = None
+    recent_profit_ratio: Optional[float] = None
+    unresolved_weight: Optional[float] = None
+
+    def estimate_metadata(self) -> Dict[str, Any]:
+        if self.source != "local_estimate_baostock":
+            return {}
+        return {
+            "estimated": True,
+            "estimate_sessions": self.estimate_sessions,
+            "recent_weight": self.recent_weight,
+            "median_cost": self.median_cost,
+            "history_profit_ratio": self.history_profit_ratio,
+            "history_avg_cost": self.history_avg_cost,
+            "recent_sessions": self.recent_sessions,
+            "recent_profit_ratio": self.recent_profit_ratio,
+            "unresolved_weight": self.unresolved_weight,
+        }
     
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -273,6 +298,7 @@ class ChipDistribution:
             'code': self.code,
             'date': self.date,
             'source': self.source,
+            **self.estimate_metadata(),
             'profit_ratio': self.profit_ratio,
             'avg_cost': self.avg_cost,
             'cost_90_low': self.cost_90_low,
@@ -295,6 +321,9 @@ class ChipDistribution:
         
         if self.profit_ratio is None or self.concentration_90 is None:
             return "筹码数据不完整"
+
+        if self.source == "local_estimate_baostock":
+            return "本地估算，仅反映近期成交，不能据此确定实际持仓"
 
         # 获利比例分析
         if self.profit_ratio >= 0.9:

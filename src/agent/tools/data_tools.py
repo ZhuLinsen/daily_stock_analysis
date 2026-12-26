@@ -10,6 +10,7 @@ Tools:
 """
 
 import logging
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
@@ -554,13 +555,13 @@ get_daily_history_tool = ToolDefinition(
 # get_chip_distribution
 # ============================================================
 
-_prefetched_chip = ContextVar("prefetched_chip", default=None)
+_prefetched_chip = ContextVar("prefetched_chip", default=(None, None))
 
 
 @contextmanager
-def agent_chip_scope(chip):
-    """Make only this analysis's successful prefetch available to its Agent tools."""
-    token = _prefetched_chip.set(chip)
+def agent_chip_scope(chip, *, miss: Optional[Tuple[str, date, float]] = None):
+    """Scope both the prefetch and a short backoff after all providers returned no data."""
+    token = _prefetched_chip.set((chip, miss))
     try:
         yield
     finally:
@@ -572,8 +573,13 @@ def _handle_get_chip_distribution(stock_code: str) -> dict:
     from data_provider.base import normalize_stock_code
     from src.services.history_loader import get_frozen_target_date
 
-    chip = _prefetched_chip.get()
+    chip, miss = _prefetched_chip.get()
     target = get_frozen_target_date() or date.today()
+    if chip is None and miss is not None:
+        code, session, attempted_at = miss
+        if (session == target and normalize_stock_code(code) == normalize_stock_code(stock_code)
+                and 0 <= time.monotonic() - attempted_at < 60):
+            return {"error": f"No chip distribution data available for {stock_code}"}
     if (
         chip is None
         or normalize_stock_code(chip.code) != normalize_stock_code(stock_code)
@@ -588,6 +594,7 @@ def _handle_get_chip_distribution(stock_code: str) -> dict:
         "code": chip.code,
         "date": chip.date,
         "source": chip.source,
+        **(chip.estimate_metadata() if chip.source == "local_estimate_baostock" else {}),
         "profit_ratio": chip.profit_ratio,
         "avg_cost": chip.avg_cost,
         "cost_90_low": chip.cost_90_low,
@@ -603,7 +610,8 @@ get_chip_distribution_tool = ToolDefinition(
     name="get_chip_distribution",
     description="Get chip distribution analysis for a stock. Returns profit ratio, "
                 "average cost, chip concentration at 90% and 70% levels. "
-                "Useful for judging support/resistance and holding structure.",
+                "For local estimates, the primary metrics cover the full history. "
+                "Use recent_profit_ratio only for comparison and disclose the estimate.",
     parameters=[
         ToolParameter(
             name="stock_code",

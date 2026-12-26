@@ -96,6 +96,7 @@ from src.services.run_diagnostics import (
     activate_run_diagnostic_context,
     current_diagnostic_snapshot,
     get_current_diagnostic_context,
+    record_chip_skip,
     record_history_run,
     record_llm_run,
     record_llm_run_started,
@@ -846,7 +847,9 @@ class StockAnalysisPipeline:
             # Step 2: 获取筹码分布 - 使用统一入口，带熔断保护
             # 指数目标跳过筹码分布（INDEX_SKIP_MODULES 能力矩阵）
             chip_data = None
+            chip_miss = None
             if is_index and "chip_distribution" in INDEX_SKIP_MODULES:
+                record_chip_skip("pipeline", "Unsupported")
                 logger.debug(f"{log_stock_name}({code}) skipping chip distribution for index target")
             else:
                 try:
@@ -858,6 +861,9 @@ class StockAnalysisPipeline:
                             f"90%_concentration={chip_data.concentration_90:.2%}"
                         )
                     else:
+                        from src.services.history_loader import get_frozen_target_date
+
+                        chip_miss = (code, get_frozen_target_date() or date.today(), time.monotonic())
                         logger.debug(f"{log_stock_name}({code}) chip distribution fetch failed or disabled")
                 except Exception as e:
                     logger.warning(f"{log_stock_name}({code}) failed to fetch chip distribution: {e}")
@@ -1100,6 +1106,7 @@ class StockAnalysisPipeline:
                     chip_data,
                     fundamental_context,
                     trend_result,
+                    chip_miss=chip_miss,
                     volume_unverified=volume_unverified,
                     intraday_volume_context=intraday_volume_context,
                     market_phase_context=market_phase_context_dict,
@@ -1710,6 +1717,7 @@ class StockAnalysisPipeline:
             enhanced['chip'] = {
                 'date': chip_data.date,
                 'source': chip_data.source,
+                **(chip_data.estimate_metadata() if chip_data.source == "local_estimate_baostock" else {}),
                 'profit_ratio': chip_data.profit_ratio,
                 'avg_cost': chip_data.avg_cost,
                 'concentration_90': chip_data.concentration_90,
@@ -2421,6 +2429,7 @@ class StockAnalysisPipeline:
         fundamental_context: Optional[Dict[str, Any]] = None,
         trend_result: Optional[TrendAnalysisResult] = None,
         *,
+        chip_miss: Optional[Tuple[str, date, float]] = None,
         volume_unverified: bool = False,
         intraday_volume_context: Optional[Dict[str, Any]] = None,
         market_phase_context: Optional[Dict[str, Any]] = None,
@@ -2846,7 +2855,7 @@ class StockAnalysisPipeline:
                     code,
                     unverified=volume_unverified,
                     intraday_volume_context=intraday_volume_context,
-                ), agent_chip_scope(chip_data):
+                ), agent_chip_scope(chip_data, miss=chip_miss):
                     agent_result = executor.run(message, context=initial_context)
             except Exception as exc:
                 record_llm_run(

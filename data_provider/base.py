@@ -3842,6 +3842,7 @@ class DataFetcherManager:
 
         # 如果筹码分布功能被禁用，直接返回 None
         if not config.enable_chip_distribution:
+            record_chip_skip("pipeline", "Disabled")
             logger.debug(f"[chip distribution] disabled, skipping {stock_code}")
             return None
 
@@ -3849,9 +3850,24 @@ class DataFetcherManager:
         target_date = get_frozen_target_date()
 
         pending_failure: Optional[Dict[str, Any]] = None
-        # 直接遍历管理器已经按 priority 排好序的数据源列表
-        providers = self._get_fetchers_snapshot()
+        # Preserve direct source priority. Estimating from daily bars is always opt-in and last.
+        providers = sorted(self._get_fetchers_snapshot(), key=lambda f: f.name == "BaostockFetcher")
+        mx_key = getattr(config, "mx_apikey", None)
+        mx_missing = (
+            (not isinstance(mx_key, str) or not mx_key.strip())
+            and not any(provider.name == "MiaoxiangFetcher" for provider in providers)
+            and _market_tag(stock_code) == "cn"
+        )
         for fetcher in providers:
+            if fetcher.name == "BaostockFetcher":
+                if getattr(config, "enable_chip_estimate", False) is not True:
+                    continue
+                from .chip_estimate import supports_estimate
+
+                if not supports_estimate(stock_code):
+                    continue
+                if mx_missing:
+                    record_chip_skip("MiaoxiangFetcher", "NotConfigured")
             # 只处理实现了筹码分布逻辑的数据源
             if not hasattr(fetcher, 'get_chip_distribution'):
                 continue
@@ -4001,12 +4017,7 @@ class DataFetcherManager:
         if pending_failure is not None:
             record_provider_run(**pending_failure)
         raise_if_stock_cancelled()
-        mx_key = getattr(config, "mx_apikey", None)
-        if (
-            (not isinstance(mx_key, str) or not mx_key.strip())
-            and not any(provider.name == "MiaoxiangFetcher" for provider in providers)
-            and _market_tag(stock_code) == "cn"
-        ):
+        if mx_missing:
             record_chip_skip("MiaoxiangFetcher", "NotConfigured")
         logger.warning(f"[chip distribution] {stock_code} all sources failed")
         return None
