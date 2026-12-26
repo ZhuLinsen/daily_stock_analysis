@@ -6,6 +6,7 @@ import { MarketReviewReportView } from '../MarketReviewReportView';
 vi.mock('../../../api/history', () => ({
   historyApi: {
     getMarkdown: vi.fn(),
+    getShareImage: vi.fn(),
   },
 }));
 
@@ -129,5 +130,66 @@ describe('MarketReviewReportView clipboard fallback', () => {
     });
 
     expect(execCommand).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves an in-flight clipboard fallback when recordId backfills for the same live report content', async () => {
+    let rejectWrite: ((err: Error) => void) | null = null;
+    const writeText = vi.fn().mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectWrite = reject;
+        }),
+    );
+    const copiedValues: string[] = [];
+    const execCommand = vi.fn(() => {
+      const textarea = document.body.querySelector('textarea');
+      if (textarea) {
+        copiedValues.push(textarea.value);
+      }
+      return true;
+    });
+
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      writable: true,
+      value: execCommand,
+    });
+
+    const liveContent = '# 大盘复盘\n\n两市放量反弹';
+    const { rerender } = render(
+      <MarketReviewReportView
+        payload={sampleMarketReviewPayload}
+        content={liveContent}
+        recordId={undefined}
+        reportLanguage="zh"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '复制 Markdown 源码' }));
+    expect(writeText).toHaveBeenCalledWith(liveContent);
+
+    // refreshMarketReviewHistory resolves and backfills recordId=42 for the identical live report
+    rerender(
+      <MarketReviewReportView
+        payload={sampleMarketReviewPayload}
+        content={liveContent}
+        recordId={42}
+        reportLanguage="zh"
+      />,
+    );
+
+    await act(async () => {
+      rejectWrite?.(new Error('NotAllowedError'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(execCommand).toHaveBeenCalledTimes(1);
+    expect(copiedValues).toEqual([liveContent]);
+    expect(screen.getByRole('button', { name: '已复制' })).toBeInTheDocument();
   });
 });

@@ -147,10 +147,11 @@ python main.py --check-notify
 
 ## Web 一键测试
 
-Web 设置页的“通知渠道”分类提供单渠道测试入口。测试会使用当前页面草稿值合成临时配置，发送一条真实测试通知，但不会保存 `.env`，也不会修改运行时全局配置。
+Web 设置页的“通知渠道”分类提供单渠道测试入口。测试会合并当前页面草稿值合成临时配置，发送一条真实测试通知，但不会保存 `.env`，也不会修改运行时全局配置（其中企微智能机器人会复用当前服务进程已建立的长连接，不会新建临时连接）。
 
-- 测试范围：14 个静态通知渠道，不包含 `UNKNOWN` 和运行时上下文渠道。
+- 测试范围：15 个通知渠道（14 个静态渠道 + 企微智能机器人 `wecom_aibot`），不包含 `UNKNOWN` 和运行时上下文渠道。
 - 普通渠道：返回单次发送结果、耗时和通用错误码。
+- 企微智能机器人（`wecom_aibot`）：需同时提供 `WECOM_AIBOT_BOT_ID`、`WECOM_AIBOT_SECRET` 与目标会话 `WECOM_AIBOT_PUSH_CHAT_ID`（缺少任一项返回 `config_missing`）。目标会话 `WECOM_AIBOT_PUSH_CHAT_ID` 支持直接使用未保存的页面草稿值；但因同一 Bot ID 全局仅允许单条 WebSocket 长连接，连接本身只复用当前服务进程已运行的长连接客户端（需已启用并运行凭据匹配的长连接，否则返回 `client_not_running` 或 `credential_mismatch`）。
 - 自定义 Webhook：按 URL 顺序返回 attempts，展示每个 URL 的成功/失败、HTTP 状态、耗时和错误码；多个 URL 部分成功时，顶层 message 会标出成功数 / 总数。
 - 返回结果会脱敏 token、secret、password、Bearer、完整 webhook query 和疑似 path token。
 - 配置缺失或发送失败返回 `success=false`，不会影响已保存配置和默认分析流程。
@@ -318,7 +319,7 @@ Apprise 后续如要引入，应先作为可选依赖评估，而不是默认依
 python main.py --check-notify
 ```
 
-`--check-notify` 是只读诊断：不发送通知、不写 `.env`、不进入分析流程。配置好 WebUI 后，也可以在系统设置页用单渠道测试发送真实测试消息；该测试只使用页面草稿临时配置，不保存 `.env`。
+`--check-notify` 是只读诊断：不发送通知、不写 `.env`、不进入分析流程。配置好 WebUI 后，也可以在系统设置页用单渠道测试发送真实测试消息；测试合并当前页面草稿值（企微智能机器人复用当前服务已运行的长连接，目标会话仍取草稿 `WECOM_AIBOT_PUSH_CHAT_ID`），不会自动保存 `.env`。
 
 ## Docker
 
@@ -334,7 +335,7 @@ Secret 适合 token、password、webhook URL 等敏感项；Variable 适合 `WEC
 
 ## Desktop
 
-桌面端复用 Web 设置页的通知配置和单渠道测试入口。通知测试会发送真实测试消息，但只使用当前页面草稿值，不会自动保存；需要持久化时仍需点击保存配置。
+桌面端复用 Web 设置页的通知配置和单渠道测试入口。通知测试会发送真实测试消息并合并当前页面草稿值（企微智能机器人复用当前服务已运行的长连接，目标会话仍取草稿 `WECOM_AIBOT_PUSH_CHAT_ID`），不会自动保存；需要持久化时仍需点击保存配置。
 
 桌面端可通过配置导出 / 导入恢复 `.env`。回滚某个通知渠道时，清空该渠道 minimal key 并保存即可；advanced key 留存不会单独启用渠道，但建议同步清理以减少后续排障噪音。
 
