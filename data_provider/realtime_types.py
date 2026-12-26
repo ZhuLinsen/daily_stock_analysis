@@ -273,6 +273,7 @@ class ChipDistribution:
             'code': self.code,
             'date': self.date,
             'source': self.source,
+            **({"estimated": True} if self.source == "local_estimate_baostock" else {}),
             'profit_ratio': self.profit_ratio,
             'avg_cost': self.avg_cost,
             'cost_90_low': self.cost_90_low,

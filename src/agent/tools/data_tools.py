@@ -594,6 +594,7 @@ def _handle_get_chip_distribution(stock_code: str) -> dict:
         "code": chip.code,
         "date": chip.date,
         "source": chip.source,
+        **({"estimated": True} if chip.source == "local_estimate_baostock" else {}),
         "profit_ratio": chip.profit_ratio,
         "avg_cost": chip.avg_cost,
         "cost_90_low": chip.cost_90_low,

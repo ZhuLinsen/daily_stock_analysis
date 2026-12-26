@@ -1267,6 +1267,11 @@ def _chip_component(runs: List[Dict[str, Any]], skipped: Dict[str, Any]) -> Opti
     reasons = {
         "PermissionDenied": "接口权限不足",
         "PermissionCooldown": "权限不足，接口冷却中",
+        "IncompleteSessions": "交易日缺失或无法核对日历",
+        "InvalidBars": "日线或复权数据异常",
+        "InvalidTurnover": "换手率缺失或异常",
+        "InsufficientHistory": "交易样本或累计换手不足",
+        "Suspended": "目标交易日停牌",
         "ChipDateMismatch": "交易日不匹配或日期缺失",
         "ConnectionFailure": "连接中断或超时",
         "CircuitOpen": "暂时熔断，跳过请求",
@@ -1276,7 +1281,8 @@ def _chip_component(runs: List[Dict[str, Any]], skipped: Dict[str, Any]) -> Opti
         "CancelledError": "已取消",
         "ok": "获取成功",
     }
-    names = {"AkshareFetcher": "AkShare", "TushareFetcher": "Tushare", "MiaoxiangFetcher": "东方财富妙想"}
+    names = {"AkshareFetcher": "AkShare", "TushareFetcher": "Tushare", "MiaoxiangFetcher": "东方财富妙想",
+             "BaostockFetcher": "本地估算（BaoStock 日线）"}
     outcomes = {}
     # Show each source once. Never interpolate provider error text into the report.
     for run in runs:
@@ -1300,15 +1306,19 @@ def _chip_component(runs: List[Dict[str, Any]], skipped: Dict[str, Any]) -> Opti
     if supported and all(reason == "Unsupported" for reason in supported):
         return _component("chip", "筹码分布", "skipped", "当前标的不支持筹码分布")
     messages = []
-    for provider, reason in outcomes.items():
+    for provider in sorted(outcomes, key=lambda name: name == "BaostockFetcher"):
+        reason = outcomes[provider]
         label = reasons.get(str(reason), "获取失败")
         if provider == "TushareFetcher" and reason in ("PermissionDenied", "PermissionCooldown"):
             label = f"cyq_chips {label}"
         if provider == "MiaoxiangFetcher" and reason == "NotConfigured":
             label = "未配置 MX_APIKEY"
+        if provider == "BaostockFetcher" and reason == "ok":
+            messages.append(names[provider])
+            continue
         messages.append(f"{names[provider]} {label}")
     successful = [names[provider] for provider, reason in outcomes.items() if reason == "ok"]
-    status = "ok" if successful and len(outcomes) == 1 else "degraded"
+    status = "ok" if successful and len(outcomes) == 1 and "BaostockFetcher" not in outcomes else "degraded"
     if not successful:
         messages.insert(0, "未获取到可用筹码")
     return _component("chip", "筹码分布", status, "；".join(messages), {"successful_sources": successful})
@@ -1548,7 +1558,8 @@ def build_run_diagnostic_summary(
     if chip is not None:
         # Never attach a primary source's date to a later, unrelated tool lookup.
         payload = _as_dict(snapshot.get("chip_distribution_raw"))
-        source = {"akshare": "AkShare", "tushare": "Tushare", "miaoxiang": "东方财富妙想"}.get(
+        source = {"akshare": "AkShare", "tushare": "Tushare", "miaoxiang": "东方财富妙想",
+                  "local_estimate_baostock": "本地估算（BaoStock 日线）"}.get(
             str(payload.get("source") or "").lower()
         )
         if source and source in chip.details.get("successful_sources", []):
@@ -1557,7 +1568,12 @@ def build_run_diagnostic_summary(
             session = chip_session_date(payload.get("date"))
             if session:
                 chip.details.update(provider=source, trade_date=session.isoformat())
-                chip.message = chip.message.replace(f"{source} 获取成功", f"{source} 获取成功（交易日 {session.isoformat()}）")
+                estimated = payload.get("source") == "local_estimate_baostock"
+                if estimated:
+                    chip.details["analysis_input_status"] = "estimated"
+                    chip.message = chip.message.replace(source, f"本地估算（BaoStock 日线，{session.isoformat()}）")
+                else:
+                    chip.message = chip.message.replace(f"{source} 获取成功", f"{source} 获取成功（交易日 {session.isoformat()}）")
         components["chip"] = chip
 
     has_evidence = bool(snapshot or raw or diagnostics or report_saved is not None)

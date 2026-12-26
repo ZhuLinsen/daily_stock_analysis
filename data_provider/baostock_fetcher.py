@@ -765,6 +765,43 @@ class BaostockFetcher(BaseFetcher):
             logger.warning(f"Cannot determine market for stock {code}, defaulting to SZ")
             return f"sz.{code}"
     
+    def get_chip_distribution(self, stock_code: str):
+        """Last resort only. No retry or change to the standard adjusted daily feed."""
+        from datetime import date, timedelta
+
+        from src.core.trading_calendar import get_effective_trading_date, get_trading_dates
+        from src.services.history_loader import get_frozen_target_date
+        from .chip_estimate import FIELDS, estimate_chips, supports_estimate
+        from .realtime_types import chip_unavailable
+
+        target = get_frozen_target_date()
+        if not supports_estimate(stock_code):
+            return chip_unavailable("Unsupported")
+        if target is None or target > get_effective_trading_date("cn"):
+            return chip_unavailable("ChipDateMismatch")
+        # A single longer request also covers slow-turnover shares without relaxing the mass limit.
+        start = target - timedelta(days=1459)
+        raise_if_stock_cancelled()
+        with self._baostock_session() as bs:
+            cursor = bs.query_history_k_data_plus(
+                code=self._convert_stock_code(stock_code), fields=FIELDS, frequency="d",
+                start_date=start.isoformat(), end_date=target.isoformat(), adjustflag="3",
+            )
+            check_baostock_pagination_complete(cursor)
+            rows = []
+            while True:
+                raise_if_stock_cancelled()
+                if not cursor.next():
+                    break
+                rows.append(dict(zip(cursor.fields, cursor.get_row_data(), strict=True)))
+            raise_if_stock_cancelled()
+            check_baostock_pagination_complete(cursor)
+        if not rows:
+            return chip_unavailable("InsufficientHistory")
+        first = date.fromisoformat(rows[0]["date"])
+        sessions = get_trading_dates("cn", first, target) if start <= first <= target else None
+        return estimate_chips(stock_code, target, rows, sessions.date if sessions is not None else None)
+
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=30),

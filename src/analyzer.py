@@ -1110,6 +1110,14 @@ def _derive_chip_health(profit_ratio: float, concentration_90: float, language: 
     return localize_chip_health("一般", language)
 
 
+def _chip_estimate_label(chip, language):
+    data = chip if isinstance(chip, dict) else vars(chip) if hasattr(chip, "__dict__") else {}
+    if data.get("source") != "local_estimate_baostock":
+        return ""
+    label = {"en": "Local estimate", "ko": "로컬 추정치"}.get(language, "本地估算")
+    return f"{label} (BaoStock, {data.get('date')})"
+
+
 def _build_chip_structure_from_data(chip_data: Any, language: str = "zh") -> Dict[str, Any]:
     """Build chip_structure dict from ChipDistribution or dict."""
     if hasattr(chip_data, "profit_ratio"):
@@ -1193,6 +1201,12 @@ def fill_chip_structure_if_needed(result: "AnalysisResult", chip_data: Any) -> N
             chip_data,
             language=getattr(result, "report_language", "zh"),
         )
+        label = _chip_estimate_label(chip_data, getattr(result, "report_language", "zh"))
+        if label:
+            # Do not let generated prose turn an estimate into reported holdings.
+            filled["chip_health"] = f"{label} · {filled['chip_health']}"
+            dp["chip_structure"] = filled
+            return
         # Start from a copy of cs to preserve any extra keys the LLM may have added
         merged = dict(cs)
         for k in _CHIP_KEYS:
@@ -5692,6 +5706,14 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 > {chip_instruction}
 """
         
+        estimate = _chip_estimate_label(context.get("chip"), report_language)
+        if estimate:
+            instruction = (
+                "Label these metrics as estimates based on daily bars and turnover. Actual holdings are unknown."
+                if report_language in ("en", "ko") else "以上根据日线和换手率推算。引用时保留估算标识，实际持仓未知。"
+            )
+            prompt += f"> {estimate} · {instruction}\n"
+
         # 添加趋势分析结果（仅隐式内建 bull_trend 默认回退保留旧口径）
         if 'trend_analysis' in context:
             trend = _sanitize_trend_analysis_for_prompt(
