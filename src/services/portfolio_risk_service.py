@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from datetime import date, timedelta
@@ -211,6 +212,22 @@ class PortfolioRiskService:
                 })
         return positions
 
+    @staticmethod
+    def _has_later_close(row: Any) -> bool:
+        """A live snapshot can include a close beyond its server date, unlike a historical point."""
+        try:
+            payload = json.loads(row.payload or "{}")
+        except json.JSONDecodeError:
+            return True
+        positions = payload.get("positions", []) if isinstance(payload, dict) else None
+        if not isinstance(positions, list):
+            return True
+        cutoff = row.snapshot_date.isoformat()
+        return any(
+            isinstance(position, dict) and str(position.get("price_date") or "") > cutoff
+            for position in positions
+        )
+
     def _ensure_drawdown_snapshot_window(
         self,
         *,
@@ -237,6 +254,10 @@ class PortfolioRiskService:
             account_id=account_id,
             lookback_days=lookback_days,
         )
+        existing_rows = [
+            row for row in existing_rows
+            if row.snapshot_date == as_of_date or not self._has_later_close(row)
+        ]
         if account_id is not None:
             existing_dates = {row.snapshot_date for row in existing_rows if int(row.account_id) == int(account_id)}
             current_date = start_date
@@ -245,6 +266,7 @@ class PortfolioRiskService:
                     self.portfolio_service.get_portfolio_snapshot(
                         account_id=account_id,
                         as_of=current_date,
+                        snapshot_only=True,
                         cost_method=cost_method,
                         include_realtime=include_realtime,
                     )
@@ -262,6 +284,7 @@ class PortfolioRiskService:
                 self.portfolio_service.get_portfolio_snapshot(
                     account_id=None,
                     as_of=current_date,
+                    snapshot_only=True,
                     cost_method=cost_method,
                     include_realtime=include_realtime,
                 )

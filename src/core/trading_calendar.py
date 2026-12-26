@@ -276,20 +276,27 @@ def get_effective_trading_date(
     - Calendar lookup failure: fail-open to market-local natural date
     """
     market_now = get_market_now(market, current_time=current_time)
-    fallback_date = market_now.date()
+    return get_completed_trading_date(market, current_time=market_now) or market_now.date()
 
-    if not _XCALS_AVAILABLE:
-        return fallback_date
 
+def get_completed_trading_date(
+    market: Optional[str], *, current_time: datetime, as_of: Optional[date] = None,
+) -> Optional[date]:
+    """Resolve a live instant or an explicit historical market day at local day end."""
     ex = MARKET_EXCHANGE.get(market or "")
     tz_name = MARKET_TIMEZONE.get(market or "")
-    if not ex or not tz_name:
-        return fallback_date
+    if not _XCALS_AVAILABLE or not ex or not tz_name:
+        return None
 
     try:
         cal = xcals.get_calendar(ex)
-        local_date = market_now.date()
+        if as_of is not None:
+            # The caller identifies historical queries using the server day.
+            # The exchange may still be trading on that historical date.
+            return cal.date_to_session(as_of, direction="previous").date()
 
+        market_now = get_market_now(market, current_time=current_time)
+        local_date = market_now.date()
         if not cal.is_session(local_date):
             return cal.date_to_session(local_date, direction="previous").date()
 
@@ -314,18 +321,20 @@ def get_effective_trading_date(
 
         return cal.previous_session(session).date()
     except Exception as e:
-        logger.warning("trading_calendar.get_effective_trading_date fail-open: %s", e)
-        return fallback_date
+        logger.warning("Cannot resolve completed trading date for %s: %s", market, e)
+        return None
 
 
-def was_cached_before_close(code: str, bar_date: date, updated_at: Optional[datetime]) -> bool:
+def was_cached_before_close(
+    code: str, bar_date: date, updated_at: Optional[datetime], *, market: Optional[str] = None,
+) -> bool:
     """Detect legacy daily rows written before the exchange closed (DB uses local datetime.now)."""
     if not isinstance(updated_at, datetime) or not isinstance(bar_date, date):
         return False
     # Multi-day backfills are already safely beyond the latest possible UTC offset.
     if (updated_at.date() - bar_date).days > 2:
         return False
-    market = get_market_for_stock(code)
+    market = market or get_market_for_stock(code)
     if not market:
         return False
     local = get_market_now(market, current_time=updated_at.astimezone())
