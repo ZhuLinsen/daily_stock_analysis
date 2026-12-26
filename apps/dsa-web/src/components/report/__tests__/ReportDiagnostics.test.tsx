@@ -207,6 +207,24 @@ describe('ReportDiagnostics', () => {
     expect(screen.queryByText('筹码')).toBeNull();
   });
 
+  it('distinguishes local estimates from retrieved provider data', () => {
+    render(<ReportDiagnostics
+      summary={{
+        ...diagnosticSummary,
+        components: { chip: { key: 'chip', label: '筹码分布', status: 'degraded',
+          message: '本地估算（BaoStock 日线，2026-12-21）', details: { successfulSources: ['BaoStock'] } } },
+      }}
+      overview={inputs([{ key: 'chip', label: '筹码', status: 'estimated', source: 'local_estimate_baostock',
+        warnings: [], missingReasons: [] }])}
+    />);
+    fireEvent.click(screen.getByText('运行状态'));
+    expect(screen.getByText('本地估算')).toBeVisible();
+    expect(screen.getByText('已进入分析')).toBeVisible();
+    expect(screen.getByText('本地估算（BaoStock 日线，2026-12-21）')).toBeVisible();
+    expect(screen.queryByText('已获取')).toBeNull();
+    expect(screen.queryByText(/local_estimate_baostock/, { selector: 'p' })).toBeNull();
+  });
+
   it('shows provider reasons when chip data is unavailable', () => {
     const message = 'Tushare 接口权限不足，AkShare 连接中断或超时，东方财富妙想 未配置 MX_APIKEY';
     render(<ReportDiagnostics summary={{

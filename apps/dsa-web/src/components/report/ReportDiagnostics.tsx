@@ -47,7 +47,7 @@ const TEXT = {
     issues: '异常',
     gaps: '缺少记录',
     incomplete: '记录不完整',
-    chip: { recovered: '已获取', unavailable: '未获取', later: '初始输入无筹码' },
+    chip: { estimated: '本地估算', recovered: '已获取', unavailable: '未获取', later: '初始输入无筹码' },
     missingNews: '（初始输入没有新闻，后续是否补充未记录）',
     input: { available: '已进入分析', missing: '未进入分析', not_supported: '不支持此项', fetch_failed: '获取失败，未进入分析', partial: '部分输入', fallback: '备用数据', stale: '数据过期', estimated: '估算数据', unknown: '未记录输入情况' },
     advanced: '高级字段',
@@ -79,7 +79,7 @@ const TEXT = {
     issues: 'Issues',
     gaps: 'Missing records',
     incomplete: 'Incomplete records',
-    chip: { recovered: 'Retrieved', unavailable: 'Unavailable', later: 'Absent from initial inputs' },
+    chip: { estimated: 'Local estimate', recovered: 'Retrieved', unavailable: 'Unavailable', later: 'Absent from initial inputs' },
     missingNews: 'The initial input had no news. Later additions were not tracked.',
     input: { available: 'Included', missing: 'Not included', not_supported: 'Unsupported', fetch_failed: 'Fetch failed, not included', partial: 'Partial input', fallback: 'Fallback data', stale: 'Stale data', estimated: 'Estimated data', unknown: 'Input not recorded' },
     advanced: 'Advanced Fields',
@@ -111,7 +111,7 @@ const TEXT = {
     issues: '이상',
     gaps: '기록 누락',
     incomplete: '기록 불완전',
-    chip: { recovered: '수집 완료', unavailable: '수집 불가', later: '초기 입력에 없음' },
+    chip: { estimated: '로컬 추정치', recovered: '수집 완료', unavailable: '수집 불가', later: '초기 입력에 없음' },
     missingNews: '초기 입력에 뉴스가 없었으며 이후 추가 여부는 기록되지 않았습니다.',
     input: { available: '분석에 포함', missing: '분석에 미포함', not_supported: '지원 안 됨', fetch_failed: '수집 실패로 미포함', partial: '일부 입력', fallback: '대체 데이터', stale: '오래된 데이터', estimated: '추정 데이터', unknown: '입력 기록 없음' },
     advanced: '고급 필드',
@@ -453,7 +453,8 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
                 const chipSources = component.key === 'chip' ? details?.successfulSources ?? details?.successful_sources : null;
                 const chipOutcome = Array.isArray(chipSources) && component.status === 'degraded'
                   ? (chipSources.length ? text.chip.recovered : text.chip.unavailable) : null;
-                const componentLabel = chipOutcome ?? (text.component[component.status] || component.status);
+                const estimatedChip = component.key === 'chip' && (status === 'estimated' || recorded === 'estimated');
+                const componentLabel = estimatedChip ? text.chip.estimated : chipOutcome ?? (text.component[component.status] || component.status);
                 const showInput = inputKey && component.status !== 'skipped'
                   && (status || (component.status !== 'unknown' && !chipOutcome));
                 return (
@@ -465,12 +466,12 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
                           {showInput && (
                             <span className="text-xs text-secondary-text">
                               {component.key === 'chip' && status === 'missing' && (component.status === 'ok' || chipOutcome === text.chip.recovered)
-                                ? text.chip.later : inputStatus}
+                                ? text.chip.later : estimatedChip && status === 'estimated' ? text.input.available : inputStatus}
                             </span>
                           )}
                         </div>
                         <p className="mt-1 break-words text-xs leading-5 text-secondary-text">
-                          {block?.source && !component.message?.toLowerCase().includes(block.source.toLowerCase()) && `${block.source} · `}
+                          {!estimatedChip && block?.source && !component.message?.toLowerCase().includes(block.source.toLowerCase()) && `${block.source} · `}
                           {component.message}{missingNews && ` ${text.missingNews}`}
                         </p>
                       </div>
