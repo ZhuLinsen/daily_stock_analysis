@@ -1012,7 +1012,7 @@ class AlertWorkerTestCase(unittest.TestCase):
         self.assertEqual(triggers[0]["data_timestamp"], "2026-05-15T00:00:00")
         notifier.send_with_results.assert_called_once()
 
-    def _run_volume_rule(self, volumes: list[int], multiplier: float) -> dict:
+    def _run_volume_rule(self, volumes: list[float], multiplier: float, *, missing_index: int | None = None) -> dict:
         rule = self._create_rule(
             name="Volume window",
             target="600519",
@@ -1022,10 +1022,10 @@ class AlertWorkerTestCase(unittest.TestCase):
         manager = MagicMock()
         # days=20 asks the fetcher for 40 calendar days, which is ~29 sessions.
         dates = [d.date() for d in pd.bdate_range(end="2026-11-16", periods=len(volumes))]
-        manager.get_daily_data.return_value = (
-            pd.DataFrame({"date": dates, "volume": volumes}),
-            "unit-test",
-        )
+        frame = pd.DataFrame({"date": dates, "volume": volumes})
+        if missing_index is not None:
+            frame.attrs["volume_missing_dates"] = {dates[missing_index].isoformat()}
+        manager.get_daily_data.return_value = (frame, "unit-test")
 
         async def _run_inline(func, *args, **kwargs):
             return func(*args, **kwargs)
@@ -1056,6 +1056,23 @@ class AlertWorkerTestCase(unittest.TestCase):
         self.assertFalse(result["triggered"])
         self.assertEqual(result["target_results"][0]["record_status"], "degraded", result)
 
+    def test_volume_spike_missing_data_degrades_without_nonfinite_json(self) -> None:
+        for volumes, missing_index, observed in (
+            ([100] * 20 + [float("nan")], None, None),
+            ([100] * 20 + [0], -1, None),
+            ([float("nan")] * 20 + [310], None, 310),
+            ([float("nan")] + [100] * 19 + [310], None, 310),
+            ([0] + [100] * 19 + [290], 0, 290),
+        ):
+            with self.subTest(volumes=volumes, missing=missing_index):
+                result = self._run_volume_rule(volumes, 3.0, missing_index=missing_index)
+                target = result["target_results"][0]
+                self.assertEqual(target["record_status"], "degraded", result)
+                self.assertFalse(result["triggered"])
+                self.assertEqual(target["observed_value"], observed)
+                self.assertIsNone(target["threshold"])
+                json.dumps(result, allow_nan=False, default=str)
+
     def test_volume_spike_event_monitor_matches_alert_service(self) -> None:
         # The legacy EventMonitor.check_all path and the AlertService worker/API
         # dry-run path must reach the same verdict for the same daily bars.
@@ -1066,6 +1083,11 @@ class AlertWorkerTestCase(unittest.TestCase):
             "latest bar excluded from baseline": ([100] * 20 + [310], True),
             "below threshold": ([1000] * 8 + [100] * 20 + [290], False),
             "single bar": ([310], False),
+            "gap outside window": ([float("nan")] + [100] * 20 + [310], True),
+            "gap inside window": ([float("nan")] + [100] * 19 + [310], False),
+            "observed zero": ([0] + [100] * 19 + [290], True),
+            "placeholder zero": ([0] + [100] * 19 + [290], False),
+            "missing latest": ([100] * 20 + [float("inf")], False),
         }
 
         async def _run_inline(func, *args, **kwargs):
@@ -1073,14 +1095,15 @@ class AlertWorkerTestCase(unittest.TestCase):
 
         for label, (volumes, expected) in cases.items():
             with self.subTest(label):
-                service_result = self._run_volume_rule(volumes, multiplier=3.0)
+                missing_index = 0 if label == "placeholder zero" else None
+                service_result = self._run_volume_rule(volumes, multiplier=3.0, missing_index=missing_index)
 
                 manager = MagicMock()
                 dates = [d.date() for d in pd.bdate_range(end="2026-11-16", periods=len(volumes))]
-                manager.get_daily_data.return_value = (
-                    pd.DataFrame({"date": dates, "volume": volumes}),
-                    "unit-test",
-                )
+                frame = pd.DataFrame({"date": dates, "volume": volumes})
+                if missing_index is not None:
+                    frame.attrs["volume_missing_dates"] = {dates[missing_index].isoformat()}
+                manager.get_daily_data.return_value = (frame, "unit-test")
                 monitor = EventMonitor()
                 monitor.add_alert(VolumeAlert(stock_code="600519", multiplier=3.0))
                 with patch("data_provider.DataFetcherManager", return_value=manager), \
@@ -1090,8 +1113,9 @@ class AlertWorkerTestCase(unittest.TestCase):
                 self.assertEqual(service_result["triggered"], expected, service_result)
                 self.assertEqual(bool(monitor_triggered), expected, label)
                 if expected:
-                    self.assertIn("3.1x avg", service_result["message"])
-                    self.assertIn("3.1× avg", monitor_triggered[0].message)
+                    ratio = volumes[-1] / (sum(volumes[-21:-1]) / 20)
+                    self.assertIn(f"{ratio:.1f}x avg", service_result["message"])
+                    self.assertIn(f"{ratio:.1f}× avg", monitor_triggered[0].message)
 
     def test_volume_spike_history_deduplicates_same_daily_signal(self) -> None:
         rule = self._create_rule(
