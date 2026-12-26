@@ -4779,20 +4779,19 @@ class SearchService:
             ]
         
         search_days = self._effective_news_window_days()
-        target_per_dimension = 3
-        provider_max_results = self._provider_request_size(target_per_dimension)
+        # Keep the existing six-candidate request and retain every admitted result.
+        provider_max_results = 6
 
         logger.info(
             (
                 "Starting multi-dimensional intel search: %s(%s), window: last %s day(s) "
-                "(profile=%s, NEWS_MAX_AGE_DAYS=%s), target=%s, provider_request=%s"
+                "(profile=%s, NEWS_MAX_AGE_DAYS=%s), provider_request=%s"
             ),
             stock_name,
             stock_code,
             search_days,
             self.news_strategy_profile,
             self.news_max_age_days,
-            target_per_dimension,
             provider_max_results,
         )
         
@@ -4878,10 +4877,6 @@ class SearchService:
                 filtered_response,
                 max_results=provider_max_results,
             )
-            filtered_response = self._limit_search_response(
-                filtered_response,
-                max_results=target_per_dimension,
-            )
             # Persist a safe outcome per dimension, including failures with no results.
             count = len(filtered_response.results or [])
             failure = None if response.success else provider_failure_reason(response.error_message)
@@ -4936,6 +4931,7 @@ class SearchService:
             'industry': '🏭 行业分析',
         }
 
+        seen_titles = set()
         for dim_name in display_order:
             if dim_name not in intel_results:
                 continue
@@ -4947,8 +4943,15 @@ class SearchService:
             
             lines.append(f"\n{dim_desc} (来源: {resp.provider}):")
             if resp.success and resp.results:
-                # 增加显示条数
-                for i, r in enumerate(resp.results[:4], 1):
+                i = 0
+                for r in resp.results:
+                    title = SearchService._dedup_title_key(r.title)
+                    key = (title, str(r.published_date)) if title else None
+                    if key and key in seen_titles:
+                        continue
+                    if key:
+                        seen_titles.add(key)
+                    i += 1
                     if r.published_date:
                         pub_date = SearchService._normalize_news_publish_date(r.published_date)
                         if pub_date is not None:
@@ -4966,10 +4969,10 @@ class SearchService:
                             date_str = f" [{r.published_date} · 日期未知·勿作短期催化]"
                     else:
                         date_str = " [日期未知·勿作短期催化]"
-                    lines.append(f"  {i}. {r.title}{date_str}")
-                    # 如果摘要太短，可能信息量不足
-                    snippet = r.snippet[:150] if len(r.snippet) > 20 else r.snippet
-                    lines.append(f"     {snippet}...")
+                    headline = " ".join((r.title or "").split())[:160]
+                    lines.append(f"  {i}. {headline}{date_str}")
+                    snippet = " ".join((r.snippet or "").split())
+                    lines.append("     " + snippet[:320] + ("…" if len(snippet) > 320 else ""))
                     if r.relevance_category or r.relevance_reasons:
                         relevance_parts = []
                         if r.relevance_category:
@@ -4979,6 +4982,8 @@ class SearchService:
                         if r.relevance_reasons:
                             relevance_parts.append(f"依据: {'；'.join(r.relevance_reasons[:3])}")
                         lines.append(f"     关联度: {'; '.join(relevance_parts)}")
+                if not i:
+                    lines.append("  与前述新闻重复，已合并")
             elif resp.success:
                 lines.append("  未找到相关信息")
             else:

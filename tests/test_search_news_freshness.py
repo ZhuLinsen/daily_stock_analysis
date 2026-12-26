@@ -1986,6 +1986,21 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
                 self.assertEqual(params["search_lang"], expected_lang)
                 self.assertEqual(params["country"], expected_country)
 
+    def test_six_admitted_articles_survive_through_prompt_without_extra_requests(self):
+        today = datetime.now().date().isoformat()
+        service, search = self._create_service_with_mock_provider(news_max_age_days=3, news_strategy_profile="short")
+        items = [_result(f"贵州茅台公告{i}", today, snippet="a" * 170 + "tail") for i in range(6)]
+        search.return_value = _response(items)
+        with patch("src.search_service.time.sleep"):
+            result = service.search_comprehensive_intel("600519", "贵州茅台", max_searches=1)
+        self.assertEqual(search.call_count, 1)
+        self.assertEqual(search.call_args.kwargs["max_results"], 6)
+        self.assertEqual(len(result["latest_news"].results), 6)
+        result["announcements"] = _response(items)
+        report = service.format_intel_report(result, "贵州茅台")
+        self.assertEqual(report.count("tail"), 6)
+        self.assertEqual(report.count("贵州茅台公告5"), 1)
+
     def test_search_comprehensive_intel_splits_strict_and_non_strict_filters(self) -> None:
         """Latest news stays strict while market analysis keeps undated results."""
         today = datetime.now().date()
@@ -2015,7 +2030,7 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
             [3, service.ANALYTICAL_INTEL_LOOKBACK_DAYS],
         )
         for call in mock_search.call_args_list:
-            self.assertEqual(call[1]["max_results"], 6)  # target 3 -> overfetch 6
+            self.assertEqual(call[1]["max_results"], 6)  # unchanged API candidate budget
 
         self.assertEqual([item.title for item in intel["latest_news"].results], ["fresh"])
         self.assertEqual(

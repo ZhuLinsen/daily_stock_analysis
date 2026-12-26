@@ -1980,7 +1980,7 @@ class HistoryService:
             # Preserve unknown for historical reports that never recorded them.
             stage = raw_result.get("agent_news_status")
             if isinstance(stage, str) and stage in {
-                "tool_results", "opinion_in_prompt", "no_opinion_in_prompt",
+                "tool_results", "opinion_in_prompt", "no_opinion_in_prompt", "summaries_in_prompt",
                 "skipped", "timeout", "fetch_failed", "empty",
             }:
                 result.agent_news_status = stage

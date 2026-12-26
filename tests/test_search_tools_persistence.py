@@ -94,7 +94,7 @@ class SearchToolsPersistenceTest(unittest.TestCase):
 
         self.assertTrue(result["success"])
         service.search_stock_news.assert_called_once_with(
-            "", "红利低波100", max_results=5
+            "", "红利低波100", max_results=10
         )
         db.save_news_intel.assert_called_once_with(
             code="csi930955",

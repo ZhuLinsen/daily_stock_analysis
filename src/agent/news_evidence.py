@@ -16,11 +16,13 @@ pipeline 可见。请勿把它换成保存不可变值的 ContextVar，那样父
 
 from __future__ import annotations
 
+import json
 import logging
+from datetime import date
 import threading
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +41,11 @@ class CapturedNewsResponse:
 class NewsEvidenceAccumulator:
     """线程安全地累计 Agent 本次分析实际消费的新闻条数与搜索结果。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, matches: Optional[Callable[[CapturedNewsResponse], bool]] = None,
+                 window_days: int = 3) -> None:
+        self._matches = matches
+        self._window_days = window_days if type(window_days) is int and window_days > 0 else 3
+        self._summaries_in_prompt = False
         self._lock = threading.Lock()
         self._total = 0
         self._stage_hits = 0
@@ -122,11 +128,52 @@ class NewsEvidenceAccumulator:
                 item is candidate for item in opinions for candidate in self._news_opinions
             )
 
+    def decision_news(self) -> str:
+        """Give the final model dated evidence even if no specialist opinion survived."""
+        from src.search_service import SearchService
+
+        if self._matches is None:
+            return ""
+        today = date.today()
+        selected = {}
+        for captured in self.captured_responses:
+            if not self._matches(captured):
+                continue
+            for item in captured.response.results:
+                published = SearchService._normalize_news_publish_date(getattr(item, "published_date", None))
+                if published is None or not 0 <= (today - published).days < self._window_days:
+                    continue
+                title = " ".join(str(getattr(item, "title", "") or "").split())[:140]
+                snippet = " ".join(str(getattr(item, "snippet", "") or "").split())[:280]
+                if not title or not snippet:
+                    continue
+                key = (published, SearchService._dedup_title_key(title))
+                if key in selected and len(snippet) <= len(selected[key]["summary"]):
+                    continue
+                selected[key] = {
+                    "date": published.isoformat(), "title": title, "summary": snippet,
+                    "source": str(getattr(item, "source", "") or "")[:64],
+                }
+        # Limit repeated searches. Keep the date and source attached to every excerpt.
+        rows = []
+        size = 0
+        for entry in selected.values():
+            row = json.dumps(entry, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+            if size + len(row) > 12000:
+                break
+            rows.append(row)
+            size += len(row) + 1
+        with self._lock:
+            self._summaries_in_prompt = bool(rows)
+        return "\n".join(rows)
+
     def analysis_status(self, tool_calls_log: List[dict]) -> str:
         """Return only bounded state, without persisting any opinion or article text."""
         with self._lock:
             if self._in_decision:
                 return "opinion_in_prompt"
+            if self._summaries_in_prompt:
+                return "summaries_in_prompt"
             if self._total > self._stage_hits:
                 return "tool_results"
             if self._stage_hits:
@@ -183,9 +230,10 @@ _CURRENT_ACCUMULATOR: ContextVar[Optional[NewsEvidenceAccumulator]] = ContextVar
 )
 
 
-def activate_news_evidence_scope() -> Token:
+def activate_news_evidence_scope(*, matches: Optional[Callable[[CapturedNewsResponse], bool]] = None,
+                                 window_days: int = 3) -> Token:
     """开启一次 Agent 运行的证据作用域，返回重置令牌。"""
-    return _CURRENT_ACCUMULATOR.set(NewsEvidenceAccumulator())
+    return _CURRENT_ACCUMULATOR.set(NewsEvidenceAccumulator(matches=matches, window_days=window_days))
 
 
 def set_news_evidence_accumulator(accumulator: Optional[NewsEvidenceAccumulator]) -> Token:
