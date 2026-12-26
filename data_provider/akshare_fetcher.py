@@ -1974,9 +1974,18 @@ class AkshareFetcher(BaseFetcher):
             logger.info(f"[API Response] ak.stock_cyq_em succeeded: {len(df)} days, elapsed {api_elapsed:.2f}s")
             logger.debug(f"[API Response] Chip distribution columns: {list(df.columns)}")
             
-            # 取最新一天的数据
+            from src.services.history_loader import get_frozen_target_date
+            from .realtime_types import chip_session_date
+
+            target_date = get_frozen_target_date()
+            if target_date is not None:
+                if '日期' not in df:
+                    return chip_unavailable("ChipDateMismatch")
+                df = df[df['日期'].map(chip_session_date) == target_date]
+                if df.empty:
+                    return chip_unavailable("ChipDateMismatch")
             latest = df.iloc[-1]
-            
+
             # 使用 realtime_types.py 中的统一转换函数
             chip = ChipDistribution(
                 code=stock_code,

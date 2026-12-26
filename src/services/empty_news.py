@@ -109,6 +109,7 @@ def _disclosure_for_state(
     known: bool,
     evidence_present: bool,
     language: str,
+    agent_status: Optional[str] = None,
 ) -> Optional[str]:
     try:
         not_configured, zero_results = _DISCLOSURES[language]
@@ -120,9 +121,22 @@ def _disclosure_for_state(
     # 证据存在就不提示，无论它来自哪一路来源；计数只解释「没有证据」的原因。
     if evidence_present:
         return None
+    if agent_status == "no_opinion_in_prompt" and news_result_count:
+        return {
+            "zh": "⚠️ 找到了新闻，但生成最终结论的 AI 没有收到相关分析结果。",
+            "en": "⚠️ The search found news, but the AI that wrote the conclusion did not receive the related analysis.",
+            "ko": "⚠️ 뉴스를 찾았지만 최종 결론을 작성한 AI가 관련 분석 결과를 받지 못했습니다.",
+        }[language]
     if news_result_count is None:
         return not_configured
     if news_result_count == 0:
+        if isinstance(agent_status, str) and agent_status in ("skipped", "timeout", "fetch_failed"):
+            return {
+                "skipped": {"zh": "本次 Agent 未执行新闻检索。", "en": "The agent did not run a news search.",
+                            "ko": "에이전트가 뉴스 검색을 실행하지 않았습니다."},
+                "timeout": {"zh": "新闻检索超时。", "en": "News search timed out.", "ko": "뉴스 검색 시간이 초과되었습니다."},
+                "fetch_failed": {"zh": "新闻检索失败。", "en": "News search failed.", "ko": "뉴스 검색에 실패했습니다."},
+            }[agent_status][language]
         return zero_results
     return None
 
@@ -146,6 +160,7 @@ def empty_news_disclosure(result: Any, language: str = "zh") -> Optional[str]:
         news_result_count,
         known=known,
         evidence_present=evidence_present,
+        agent_status=result.get("agent_news_status") if isinstance(result, Mapping) else getattr(result, "agent_news_status", None),
         language=language,
     )
 
@@ -161,6 +176,7 @@ def empty_news_disclosure_from_stored(
         news_result_count,
         known=known,
         evidence_present=persisted_news_evidence_present(raw_result, news_result_count),
+        agent_status=raw_result.get("agent_news_status") if isinstance(raw_result, Mapping) else None,
         language=language,
     )
 

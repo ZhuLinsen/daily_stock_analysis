@@ -240,6 +240,7 @@ class TickFlowFetcher(BaseFetcher):
             )
             normalized["pct_chg"] = raw_pct_chg.fillna(0.0)
 
+        self._remember_close_gaps(normalized)
         normalized = normalized.dropna(subset=["close", "volume"]).reset_index(drop=True)
         result = normalized[["code", *STANDARD_COLUMNS]]
         result.attrs["price_adjustment"] = (
@@ -627,7 +628,9 @@ class TickFlowFetcher(BaseFetcher):
             return 0
 
         if end_date is None:
-            end_date = datetime.now().strftime("%Y-%m-%d")
+            from src.core.trading_calendar import get_effective_trading_date
+
+            end_date = get_effective_trading_date("cn").strftime("%Y-%m-%d")
         if start_date is None:
             lookback_days = min(requested_days * 2, _MAX_DAILY_PREFETCH_LOOKBACK_DAYS)
             start_dt = datetime.strptime(end_date, "%Y-%m-%d") - timedelta(days=lookback_days)

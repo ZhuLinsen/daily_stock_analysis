@@ -1,0 +1,188 @@
+name: Human review declaration
+
+on:
+  workflow_run:
+    workflows: [Human review signal]
+    types: [requested]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 2 * * *'
+
+permissions:
+  pull-requests: read
+
+jobs:
+  targets:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    permissions:
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      heads: ${{ steps.list.outputs.result }}
+    steps:
+      - uses: actions/github-script@v8
+        id: list
+        with:
+          retries: 3
+          script: |
+            // A signal is an untrusted hint. Never consume PR artifacts, code or a verdict.
+            // Fork runs can have an empty pull_requests array. Resolve against live heads.
+            let hints;
+            if (context.eventName === 'workflow_run') {
+              const run = context.payload.workflow_run;
+              if (run?.event !== 'pull_request') return [];
+              hints = new Set([run.head_sha]);
+              const match = /^Review ([a-f0-9]{40}) from ([a-f0-9]{40}|none)$/.exec(run.display_title || '');
+              if (match) {
+                hints.add(match[1]);
+                hints.add(match[2]);
+              }
+            }
+            const pulls = await github.paginate(github.rest.pulls.list, {
+              ...context.repo, state: 'open', base: 'main', per_page: 100,
+            });
+            const heads = new Set(pulls.map(pr => pr.head.sha));
+            return [...heads].filter(sha => !hints || hints.has(sha));
+
+  declaration:
+    needs: targets
+    if: needs.targets.outputs.heads != '[]'
+    permissions:
+      pull-requests: write
+      statuses: write
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        sha: ${{ fromJSON(needs.targets.outputs.heads) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: human-review-${{ matrix.sha }}
+      cancel-in-progress: false
+    steps:
+      # Use only API metadata and the workflow from the trusted base. Never
+      # check out a PR or interpolate contributor text into executable code.
+      - uses: actions/github-script@v8
+        env:
+          REVIEW_SHA: ${{ matrix.sha }}
+        with:
+          retries: 3
+          script: |
+            function confirmed(body) {
+              const declarations = [];
+              let fence = null;
+              let htmlEnd = null;
+              for (const line of (body || '').split(/\r?\n/)) {
+                if (fence) {
+                  const end = line.replace(/^ {0,3}/, '').trimEnd();
+                  if (end.length >= fence.length && [...end].every(c => c === fence[0])) fence = null;
+                  continue;
+                }
+                if (htmlEnd) {
+                  if (htmlEnd.test(line)) htmlEnd = null;
+                  continue;
+                }
+                const start = line.match(/^ {0,3}(\x60{3,}|~{3,})/);
+                // A backtick fence cannot have a backtick in its info string.
+                if (start && (start[1][0] === '~' || !line.slice(start[0].length).includes('\x60'))) {
+                  fence = start[1];
+                  continue;
+                }
+                const block = line.match(/^ {0,3}<(pre|script|style|textarea)(?:\s|>|$)/i);
+                if (block || /^ {0,3}<!--/.test(line)) {
+                  htmlEnd = block ? new RegExp('</' + block[1] + '>', 'i') : /-->/;
+                  if (htmlEnd.test(line)) htmlEnd = null;
+                  continue;
+                }
+                const task = line.match(/^ {0,3}[-*+] \[([ xX])\]\s+(.+)$/);
+                if (!task) continue;
+                const label = task[2].replace(/[*_\x60]/g, '').trim();
+                if (/^真人核验(?:（必填(?:\s*\/\s*Required)?）)?\s*[:：]\s*我已逐行阅读并理解本次全部 git diff/i.test(label)
+                    || /^真人已逐行阅读并理解全部 diff，能独立解释改动并承担维护责任。/i.test(label)
+                    || /^Human review(?: \(required\))?\s*[:：]\s*I have read and understood every line of the final git diff/i.test(label)
+                    || /^The human author has reviewed the complete diff, verified the key behavior and accepted maintenance responsibility\.?$/i.test(label)
+                    || /^I read and understood the full diff, verified the key behavior, and take responsibility for the contribution\.?$/i.test(label)) {
+                  declarations.push(task[1].toLowerCase() === 'x');
+                }
+              }
+              return declarations.length === 1 && declarations[0];
+            }
+
+            const repo = context.repo;
+            const sha = process.env.REVIEW_SHA;
+            const publish = (sha, state, description) => github.rest.repos.createCommitStatus({
+              ...repo, sha, state, description, context: 'human-review',
+              target_url: context.serverUrl + '/' + repo.owner + '/' + repo.repo + '/blob/main/.github/PULL_REQUEST_TEMPLATE.md',
+            });
+            // Publish only for live PR heads, never the default branch workflow SHA.
+            // ZhuLinsen's immutable GitHub user ID. Never exempt an editor,
+            // a workflow actor, a commit author, or other repository members.
+            const eligible = pr => pr.user?.id === 42829555 || confirmed(pr.body);
+            const openForHead = async () => {
+              const pulls = await github.paginate(github.rest.pulls.list, {
+                ...repo, state: 'open', base: 'main', per_page: 100,
+              });
+              return pulls.filter(pr => pr.head.sha === sha);
+            };
+            const publishFor = async pulls => {
+              if (!pulls.length) return;
+              const ok = pulls.every(eligible);
+              await publish(sha, ok ? 'success' : 'failure',
+                ok ? 'Human review requirement satisfied' : '请勾选真人核验，缺失满 7 天将关闭 / Check Human review within 7 days');
+            };
+            const sameHead = await openForHead();
+            if (sameHead.length && context.payload.workflow_run?.head_sha === sha) {
+              await publish(sha, 'pending', 'Checking the current human review declaration');
+            }
+            await publishFor(sameHead);
+
+            // A separate clock per PR, even when the commit status is shared.
+            // Only a scheduled run can close PRs. Never age from creation or updated_at.
+            const label = 'needs-human-review';
+            const grace = 7 * 24 * 60 * 60 * 1000;
+            const issues = github.rest.issues;
+            const hasLabel = pr => pr.labels.some(item => item.name === label);
+            let refresh = false;
+            try {
+              for (const pr of sameHead) {
+                const params = { ...repo, issue_number: pr.number };
+                if (eligible(pr)) {
+                  if (hasLabel(pr)) await issues.removeLabel({ ...params, name: label });
+                  continue;
+                }
+                if (!hasLabel(pr)) {
+                  await issues.addLabels({ ...params, labels: [label] });
+                  continue;
+                }
+                if (context.eventName !== 'schedule') continue;
+                const history = await github.paginate(issues.listEvents, { ...params, per_page: 100 });
+                let since = 0;
+                for (const item of history) {
+                  if (item.event === 'reopened' || item.event === 'base_ref_changed') since = 0;
+                  if (item.label?.name !== label) continue;
+                  if (item.event === 'unlabeled') since = 0;
+                  if (item.event === 'labeled') {
+                    since = item.actor?.login === 'github-actions[bot]' ? Date.parse(item.created_at) : 0;
+                  }
+                }
+                if (!since) {
+                  // A manually added label or a reopen cannot inherit an old deadline.
+                  await issues.removeLabel({ ...params, name: label });
+                  await issues.addLabels({ ...params, labels: [label] });
+                  continue;
+                }
+                if (Date.now() - since < grace) continue;
+                const key = { ...repo, pull_number: pr.number };
+                refresh = true;
+                const { data: current } = await github.rest.pulls.get(key);
+                if (current.state !== 'open' || current.base.ref !== 'main' || current.head.sha !== sha ||
+                    current.updated_at !== pr.updated_at || !hasLabel(current) || eligible(current)) continue;
+                await github.rest.pulls.update({ ...key, state: 'closed' });
+              }
+            } finally {
+              // A token-driven close may not trigger a closed event. Also refresh
+              // if the final live check found a changed PR or a later label edit failed.
+              if (refresh) await publishFor(await openForHead());
+            }

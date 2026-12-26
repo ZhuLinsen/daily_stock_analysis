@@ -241,10 +241,13 @@ class EnglishAnalyzeMessagesTestCase(unittest.TestCase):
         def _capture(prompt, generation_config, **kwargs):
             captured["user"] = prompt
             captured["system"] = kwargs.get("system_prompt")
-            raise RuntimeError("stop after capturing messages")
+            return '{"sentiment_score": 50, "analysis_summary":"OK"}', "ollama/qwen3:14b", {}
 
         with patch.object(analyzer, "_call_litellm", side_effect=_capture):
-            analyzer.analyze(_rich_context(), news_context="AAPL headline")
+            result = analyzer.analyze(_rich_context(), news_context="AAPL headline")
+
+        self.assertIn("AAPL headline", captured["user"])
+        self.assertTrue(result.to_dict()["news_context_in_prompt"])
 
         self.assertEqual(_cjk_chars(captured["system"]), "")
         self.assertEqual(_cjk_chars(captured["user"]), "")

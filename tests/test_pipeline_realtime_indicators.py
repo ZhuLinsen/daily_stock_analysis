@@ -590,6 +590,16 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
         )
         self.assertEqual(enhanced["today"]["close"], 15.0)
 
+    def test_chip_context_preserves_fallback_source_and_trading_date(self) -> None:
+        from data_provider.realtime_types import ChipDistribution
+
+        chip = ChipDistribution(code="600519", date="2026-12-21", source="miaoxiang", avg_cost=11)
+        enhanced = self.pipeline._enhance_context(
+            {"code": chip.code, "today": {"close": 15.0}}, None, chip, None, "贵州茅台"
+        )
+        self.assertEqual(enhanced["chip"]["source"], chip.source)
+        self.assertEqual(enhanced["chip"]["date"], chip.date)
+
     def test_today_not_overridden_when_realtime_missing(self) -> None:
         context = {"code": "600519", "today": {"close": 15.0}}
         trend = TrendAnalysisResult(code="600519", ma5=15.0, ma10=14.8, ma20=14.5)

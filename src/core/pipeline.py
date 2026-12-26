@@ -96,6 +96,7 @@ from src.services.run_diagnostics import (
     activate_run_diagnostic_context,
     current_diagnostic_snapshot,
     get_current_diagnostic_context,
+    record_chip_skip,
     record_history_run,
     record_llm_run,
     record_llm_run_started,
@@ -846,7 +847,9 @@ class StockAnalysisPipeline:
             # Step 2: 获取筹码分布 - 使用统一入口，带熔断保护
             # 指数目标跳过筹码分布（INDEX_SKIP_MODULES 能力矩阵）
             chip_data = None
+            chip_miss = None
             if is_index and "chip_distribution" in INDEX_SKIP_MODULES:
+                record_chip_skip("pipeline", "Unsupported")
                 logger.debug(f"{log_stock_name}({code}) skipping chip distribution for index target")
             else:
                 try:
@@ -858,6 +861,9 @@ class StockAnalysisPipeline:
                             f"90%_concentration={chip_data.concentration_90:.2%}"
                         )
                     else:
+                        from src.services.history_loader import get_frozen_target_date
+
+                        chip_miss = (code, get_frozen_target_date() or date.today(), time.monotonic())
                         logger.debug(f"{log_stock_name}({code}) chip distribution fetch failed or disabled")
                 except Exception as e:
                     logger.warning(f"{log_stock_name}({code}) failed to fetch chip distribution: {e}")
@@ -1100,6 +1106,7 @@ class StockAnalysisPipeline:
                     chip_data,
                     fundamental_context,
                     trend_result,
+                    chip_miss=chip_miss,
                     volume_unverified=volume_unverified,
                     intraday_volume_context=intraday_volume_context,
                     market_phase_context=market_phase_context_dict,
@@ -1708,6 +1715,9 @@ class StockAnalysisPipeline:
         if chip_data:
             current_price = getattr(realtime_quote, 'price', 0) if realtime_quote else 0
             enhanced['chip'] = {
+                'date': chip_data.date,
+                'source': chip_data.source,
+                **(chip_data.estimate_metadata() if chip_data.source == "local_estimate_baostock" else {}),
                 'profit_ratio': chip_data.profit_ratio,
                 'avg_cost': chip_data.avg_cost,
                 'concentration_90': chip_data.concentration_90,
@@ -2419,6 +2429,7 @@ class StockAnalysisPipeline:
         fundamental_context: Optional[Dict[str, Any]] = None,
         trend_result: Optional[TrendAnalysisResult] = None,
         *,
+        chip_miss: Optional[Tuple[str, date, float]] = None,
         volume_unverified: bool = False,
         intraday_volume_context: Optional[Dict[str, Any]] = None,
         market_phase_context: Optional[Dict[str, Any]] = None,
@@ -2831,7 +2842,12 @@ class StockAnalysisPipeline:
             # Agent 自己调用搜索工具取证，所以披露计数只能来自这些工具的真实返回；
             # 分析结束后补打的 search_stock_news() 与 Agent 消费的证据无关。
             # 累加器对象在这里持有引用，reset 之后仍可安全读取。
-            news_evidence_token = activate_news_evidence_scope()
+            news_evidence_token = activate_news_evidence_scope(
+                matches=lambda item: self._captured_news_matches_subject(
+                    item, code=code, analysis_target=analysis_target,
+                ),
+                window_days=getattr(self.config, "get_effective_news_window_days", lambda: 3)(),
+            )
             news_evidence = get_current_news_evidence()
             try:
                 if _is_current_stock_cancelled():
@@ -2844,7 +2860,7 @@ class StockAnalysisPipeline:
                     code,
                     unverified=volume_unverified,
                     intraday_volume_context=intraday_volume_context,
-                ), agent_chip_scope(chip_data):
+                ), agent_chip_scope(chip_data, miss=chip_miss):
                     agent_result = executor.run(message, context=initial_context)
             except Exception as exc:
                 record_llm_run(
@@ -2886,8 +2902,13 @@ class StockAnalysisPipeline:
                 # 与普通路径同样按来源逐个登记：Agent 运行期自己搜到的条数、注入的
                 # 社交情绪、注入的本地资讯池。这条路径不经过 format_intel_report()，
                 # 但仍不传拼好的整段，避免以后有人往里加会造占位文本的来源。
+                result.agent_news_status = None
+                if result.news_result_count is not None:
+                    result.agent_news_status = news_evidence.analysis_status(
+                        getattr(agent_result, "tool_calls_log", None) or []
+                    )
                 result.news_evidence_present = news_evidence_present(
-                    result.news_result_count,
+                    result.agent_news_status in ("tool_results", "opinion_in_prompt", "summaries_in_prompt"),
                     social_evidence_context,
                     persisted_intelligence_context,
                 )
@@ -3424,6 +3445,17 @@ class StockAnalysisPipeline:
         if df is None or df.empty:
             return None
 
+        from data_provider.base import (
+            extract_volume_missing_dates,
+            normalize_iso_date_set,
+            normalize_iso_date_str,
+        )
+
+        attrs = dict(getattr(df, "attrs", {}))
+        missing_vol_dates = extract_volume_missing_dates(df)
+        amount_unavailable = bool(attrs.get("amount_unavailable"))
+        missing_amt_dates = normalize_iso_date_set(attrs.get("amount_missing_dates"))
+
         frame = df.copy()
         frame.columns = [str(column).lower() for column in frame.columns]
         if "date" in frame.columns:
@@ -3435,13 +3467,25 @@ class StockAnalysisPipeline:
 
         def normalize_row(row: Dict[str, Any]) -> Dict[str, Any]:
             normalized: Dict[str, Any] = {"code": row.get("code") or code}
-            for key in ("open", "high", "low", "close", "volume", "amount", "pct_chg", "ma5", "ma10", "ma20", "volume_ratio"):
-                value = row.get(key)
-                if pd.notna(value):
-                    normalized[key] = float(value)
             row_date = row.get("date")
             if hasattr(row_date, "date"):
                 row_date = row_date.date()
+            row_date_iso = normalize_iso_date_str(row_date)
+            for key in ("open", "high", "low", "close", "volume", "amount", "pct_chg", "ma5", "ma10", "ma20", "volume_ratio"):
+                if key == "volume" and row_date_iso and row_date_iso in missing_vol_dates:
+                    normalized[key] = None
+                    continue
+                if key == "amount" and (amount_unavailable or (row_date_iso and row_date_iso in missing_amt_dates)):
+                    normalized[key] = None
+                    continue
+                value = row.get(key)
+                if pd.notna(value):
+                    numeric = float(value)
+                    if math.isfinite(numeric):
+                        if key == "volume" and numeric < 0:
+                            normalized[key] = None
+                        else:
+                            normalized[key] = numeric
             normalized["date"] = row_date.isoformat() if hasattr(row_date, "isoformat") else str(row_date)
             return normalized
 
@@ -3455,12 +3499,19 @@ class StockAnalysisPipeline:
             yesterday = normalize_row(rows[-2])
             context["yesterday"] = yesterday
             yesterday_volume = yesterday.get("volume")
-            if yesterday_volume:
-                context["volume_change_ratio"] = round(float(today.get("volume", 0)) / float(yesterday_volume), 2)
+            today_volume = today.get("volume")
+            if (
+                yesterday_volume is not None
+                and today_volume is not None
+                and yesterday_volume > 0
+                and today_volume >= 0
+            ):
+                context["volume_change_ratio"] = round(float(today_volume) / float(yesterday_volume), 2)
             yesterday_close = yesterday.get("close")
-            if yesterday_close:
+            today_close = today.get("close")
+            if yesterday_close is not None and today_close is not None and yesterday_close > 0:
                 context["price_change_ratio"] = round(
-                    (float(today.get("close", 0)) - float(yesterday_close)) / float(yesterday_close) * 100,
+                    (float(today_close) - float(yesterday_close)) / float(yesterday_close) * 100,
                     2,
                 )
             context["ma_status"] = self.db._analyze_ma_status(SimpleNamespace(**today))
@@ -5731,11 +5782,24 @@ class StockAnalysisPipeline:
             reset_run_diagnostic_context(diag_token)
             reset_frozen_target_date(token)
     
-    def _prefetch_batch_data(self, stock_codes: List[str], dry_run: bool) -> None:
+    def _prefetch_batch_data(
+        self,
+        stock_codes: List[str],
+        dry_run: bool,
+        *,
+        reference_time: Optional[datetime] = None,
+    ) -> None:
         # Small lists are cheaper to fetch individually.
         if len(stock_codes) >= 5:
+            prefetch_kwargs: Dict[str, Any] = {"days": 30}
+            if reference_time is not None:
+                prefetch_kwargs["end_date"] = get_effective_trading_date(
+                    "cn", current_time=reference_time
+                ).strftime("%Y-%m-%d")
             with _worker_stage("batch", "prefetch_history"):
-                daily_prefetch_count = self.fetcher_manager.prefetch_daily_klines(stock_codes, days=30)
+                daily_prefetch_count = self.fetcher_manager.prefetch_daily_klines(
+                    stock_codes, **prefetch_kwargs
+                )
             if daily_prefetch_count > 0:
                 logger.info(
                     "[prefetch] component=daily_kline_prefetch action=complete "
@@ -5877,12 +5941,20 @@ class StockAnalysisPipeline:
             if not serial_schedule and (len(stock_codes) >= 5 or not dry_run):
                 if isinstance(executor, _DaemonThreadStockExecutor):
                     prefetch = executor.submit_prefetch(
-                        lambda _: self._prefetch_batch_data(stock_codes, dry_run)
+                        lambda _: self._prefetch_batch_data(
+                            stock_codes,
+                            dry_run,
+                            reference_time=resume_reference_time,
+                        )
                     )
                     if prefetch is not None:
                         prefetch.result()
                 else:
-                    self._prefetch_batch_data(stock_codes, dry_run)
+                    self._prefetch_batch_data(
+                        stock_codes,
+                        dry_run,
+                        reference_time=resume_reference_time,
+                    )
 
             future_to_code = {}
             for idx, code in enumerate(stock_codes):

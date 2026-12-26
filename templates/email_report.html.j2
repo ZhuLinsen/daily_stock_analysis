@@ -1,3 +1,4 @@
+{% set price_style = "font-size:16px;font-weight:700;line-height:1.25;margin-bottom:3px;word-break:break-word;overflow-wrap:anywhere" -%}
 <!DOCTYPE html>
 <html lang="{{ html_lang }}">
 <head>
@@ -12,6 +13,7 @@
 body{margin:0;padding:12px 8px;background:#f1f5f9;color:#1e293b;font:14px/1.55 {% if webview %}system-ui,sans-serif{% else %}-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Segoe UI',Helvetica,Arial,sans-serif{% endif %};-webkit-text-size-adjust:100%}
 table{border-collapse:collapse}
 .w{width:100%}
+{% if webview %}.sniper-price{ {{ price_style }} }{% endif %}
 .fix{width:100%;table-layout:fixed}
 .card{background:#fff;color:#1e293b}
 {% if not webview %}
@@ -226,22 +228,20 @@ body{padding:8px 4px!important}
 </td></tr>
 </table>
 {% endif %}
-{% if s.sniper_pairs %}
+{% if s.sniper_rows %}
 <div class="sec">{{ ui.battle_levels }}</div>
-<table role="presentation" class="fix" cellpadding="0" cellspacing="0" style="margin-bottom:12px">
-{% for pair in s.sniper_pairs %}
+<table role="presentation" class="fix" cellpadding="0" cellspacing="0" style="margin-bottom:12px;overflow-wrap:anywhere">
+{% for row in s.sniper_rows %}
 <tr>
-{% for lv in pair %}
-<td class="{% if loop.first %}c50l{% else %}c50r{% endif %}">
-{% if lv %}
+{% for lv in row if lv %}
+<td {% if loop.length == 1 %}colspan="2" style="padding:3px 0"{% else %}class="{% if loop.first %}c50l{% else %}c50r{% endif %}"{% endif %}>
 <table role="presentation" class="w tint {{ tone_class(lv.tone) }}" cellpadding="0" cellspacing="0" style="border:{{ sniper_border(lv.tone) }};border-radius:8px">
 <tr><td style="padding:9px 10px">
 <div style="font-size:11.5px;font-weight:700;margin-bottom:3px">{{ lv.label }}</div>
-<div class="sniper-price num" style="font-size:16px;font-weight:700;line-height:1.25;margin-bottom:3px;word-break:keep-all">{{ lv.price }}</div>
+<div class="sniper-price num"{% if not webview %} style="{{ price_style }}"{% endif %}>{{ lv.price }}</div>
 {% if lv.note %}<div class="muted" style="font-size:11.5px;line-height:1.4;word-break:break-word">{{ lv.note }}</div>{% endif %}
 </td></tr>
 </table>
-{% endif %}
 </td>
 {% endfor %}
 </tr>
@@ -252,7 +252,7 @@ body{padding:8px 4px!important}
 <div class="sec">{{ ui.position_discipline }}</div>
 <table role="presentation" class="box" cellpadding="0" cellspacing="0">
 <tr><td class="bt" style="padding:10px 12px">
-{% if s.position_size %}<div style="margin-bottom:6px"><strong>{{ ui.suggested_position }}：</strong><span class="pill tint blue">{{ s.position_size }}</span></div>{% endif %}
+{% if s.position_size %}<div style="margin-bottom:6px"><strong>{{ ui.suggested_position }}：</strong><span class="tint blue" style="font-weight:700;overflow-wrap:anywhere">{{ s.position_size }}</span></div>{% endif %}
 {% if s.entry_plan %}<div style="margin-bottom:4px"><strong>{{ ui.entry_plan }}：</strong>{{ s.entry_plan }}</div>{% endif %}
 {% if s.risk_control %}<div style="margin-bottom:4px"><strong class="red">{{ ui.risk_control }}：</strong>{{ s.risk_control }}</div>{% endif %}
 {% if s.position_no %}<div style="margin-bottom:4px"><strong>{{ ui.no_position }}：</strong>{{ s.position_no }}</div>{% endif %}

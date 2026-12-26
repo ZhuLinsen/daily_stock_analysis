@@ -20,6 +20,8 @@ from src.search_service import BochaSearchProvider, SearchResponse, SearchResult
 from scripts.check_english_logs import CJK_RE
 from src.services.run_diagnostics import (
     activate_run_diagnostic_context,
+    build_run_diagnostic_summary,
+    provider_failure_reason,
     current_diagnostic_snapshot,
     reset_run_diagnostic_context,
 )
@@ -239,6 +241,80 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
         self.assertFalse(provider_runs[0]["success"])
         self.assertTrue(provider_runs[1]["success"])
         self.assertEqual(provider_runs[1]["record_count"], 1)
+
+    def test_news_diagnostics_separate_delivery_from_followup_search(self) -> None:
+        snapshot = {
+            "analysis_context_pack_overview": {"blocks": [{"key": "news", "status": "missing"}]},
+            "diagnostics": {"provider_runs": [{
+                "data_type": "news_search", "operation": "search_stock_news",
+                "success": False, "provider": "PostRun", "error_message_sanitized": "quota exceeded",
+            }]},
+        }
+        for count in (0, 3):
+            raw = {"news_result_count": count, "data_sources": "agent:example"}
+            news = build_run_diagnostic_summary(context_snapshot=snapshot, raw_result=raw)["components"]["news"]
+            self.assertEqual(news["details"]["record_count"], count)
+            self.assertNotIn("未进入本次分析", news["message"])
+            self.assertNotIn("PostRun", news["message"])
+            self.assertNotIn("额度", news["message"])
+        raw["news_evidence_present"] = False
+        news = build_run_diagnostic_summary(context_snapshot=snapshot, raw_result=raw)["components"]["news"]
+        self.assertEqual(news["status"], "degraded")
+        self.assertRegex(news["message"], "未传入本次分析|未进入本次分析输入")
+        raw = {"news_result_count": 0, "news_evidence_present": True}
+        news = build_run_diagnostic_summary(context_snapshot=snapshot, raw_result=raw)["components"]["news"]
+        self.assertIn("已有其他新闻", news["message"])
+
+    def test_prompt_diagnostics_require_actual_evidence_and_an_explicit_marker(self) -> None:
+        for count, evidence, included, expected in (
+            (3, True, True, "摘要写入分析提示词"),
+            (3, True, False, "未写入分析提示词"),
+            (0, True, True, "其他资讯已写入分析提示词"),
+            (0, False, True, "新闻"),
+            (3, True, None, "3 条"),
+        ):
+            raw = {"news_result_count": count, "news_evidence_present": evidence, "news_context_in_prompt": included}
+            message = build_run_diagnostic_summary(raw_result=raw)["components"]["news"]["message"]
+            self.assertIn(expected, message)
+            if not evidence or included is None:
+                self.assertNotIn("已写入", message)
+                self.assertNotIn("已将", message)
+
+    def test_provider_failures_do_not_guess_account_balance(self) -> None:
+        for error, expected in (
+            ("HTTP 429", "限流"), ("rate limit exceeded", "限流"), ("HTTP 403", "权限"),
+            ("403: quota exceeded", "额度已用尽"), ("insufficient balance", "余额不足"),
+            ("HTTP 401", "密钥"), ("TimeoutError", "超时"),
+        ):
+            self.assertIn(expected, provider_failure_reason(error))
+        self.assertIsNone(provider_failure_reason("quota policy"))
+        runs = [
+            {"data_type": "daily_data", "provider": "P1", "success": False, "error_type": "TimeoutError"},
+            {"data_type": "daily_data", "provider": "P2", "success": True},
+        ]
+        summary = build_run_diagnostic_summary(context_snapshot={"diagnostics": {"provider_runs": runs}})
+        self.assertIn("P1 请求超时", summary["components"]["daily_data"]["message"])
+        self.assertIn("P2", summary["components"]["daily_data"]["message"])
+
+    def test_comprehensive_search_persists_safe_provider_cause_in_summary(self) -> None:
+        service = SearchService(bocha_keys=["dummy_key"], searxng_public_instances_enabled=False)
+        response = SearchResponse("q", [], "Bocha", False, "HTTP 403: quota exceeded private_payload")
+        service._providers = [SimpleNamespace(is_available=True, name="Bocha", search=MagicMock(return_value=response))]
+        token = activate_run_diagnostic_context(
+            trace_id="trace", task_id="task", query_id="query", stock_code="600519", trigger_source="api",
+        )
+        try:
+            with patch("src.search_service.time.sleep"):
+                service.search_comprehensive_intel("600519", "贵州茅台", max_searches=2)
+            diagnostics = current_diagnostic_snapshot()
+        finally:
+            reset_run_diagnostic_context(token)
+        summary = build_run_diagnostic_summary(context_snapshot={"diagnostics": diagnostics, "news_result_count": 0})
+        self.assertEqual(len(diagnostics["provider_runs"]), 2)
+        self.assertEqual(summary["components"]["news"]["message"].count("Bocha 额度已用尽"), 1)
+        self.assertIn("Bocha 额度已用尽", summary["copy_text"])
+        self.assertNotIn("private_payload", str(diagnostics))
+        self.assertNotIn("private_payload", str(summary))
 
     def test_search_stock_news_tries_next_provider_when_chinese_context_is_english_only(self) -> None:
         """Chinese-preferred queries should not stop on English-only provider results."""
@@ -1910,6 +1986,21 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
                 self.assertEqual(params["search_lang"], expected_lang)
                 self.assertEqual(params["country"], expected_country)
 
+    def test_six_admitted_articles_survive_through_prompt_without_extra_requests(self):
+        today = datetime.now().date().isoformat()
+        service, search = self._create_service_with_mock_provider(news_max_age_days=3, news_strategy_profile="short")
+        items = [_result(f"贵州茅台公告{i}", today, snippet="a" * 170 + "tail") for i in range(6)]
+        search.return_value = _response(items)
+        with patch("src.search_service.time.sleep"):
+            result = service.search_comprehensive_intel("600519", "贵州茅台", max_searches=1)
+        self.assertEqual(search.call_count, 1)
+        self.assertEqual(search.call_args.kwargs["max_results"], 6)
+        self.assertEqual(len(result["latest_news"].results), 6)
+        result["announcements"] = _response(items)
+        report = service.format_intel_report(result, "贵州茅台")
+        self.assertEqual(report.count("tail"), 6)
+        self.assertEqual(report.count("贵州茅台公告5"), 1)
+
     def test_search_comprehensive_intel_splits_strict_and_non_strict_filters(self) -> None:
         """Latest news stays strict while market analysis keeps undated results."""
         today = datetime.now().date()
@@ -1939,7 +2030,7 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
             [3, service.ANALYTICAL_INTEL_LOOKBACK_DAYS],
         )
         for call in mock_search.call_args_list:
-            self.assertEqual(call[1]["max_results"], 6)  # target 3 -> overfetch 6
+            self.assertEqual(call[1]["max_results"], 6)  # unchanged API candidate budget
 
         self.assertEqual([item.title for item in intel["latest_news"].results], ["fresh"])
         self.assertEqual(
@@ -2745,10 +2836,10 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
             resp_403 = provider.search("Apple AAPL news", max_results=3, days=3)
 
         self.assertFalse(resp_403.success)
-        self.assertTrue(resp_403.error_message.startswith("余额不足:"))
+        self.assertEqual(provider_failure_reason(resp_403.error_message), "额度已用尽")
         for msg in (record.getMessage() for record in cap_403.records):
             self.assertIsNone(CJK_RE.search(msg), f"Unexpected CJK text in Bocha 403 log: {msg}")
-        self.assertTrue(any("Insufficient balance/quota" in r.getMessage() for r in cap_403.records))
+        self.assertTrue(any("HTTP 403" in r.getMessage() for r in cap_403.records))
 
         bad_json_response = SimpleNamespace(
             status_code=200,

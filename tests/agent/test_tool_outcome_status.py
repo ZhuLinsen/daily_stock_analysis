@@ -89,7 +89,7 @@ def test_real_tool_failures_remain_failed_when_cached_and_do_not_abort_the_loop(
     assert len(done_events) == 3
     assert all(event["success"] is False for event in done_events)
     manager.get_realtime_quote.assert_called_once_with("AAPL")
-    service.search_stock_news.assert_called_once_with("AAPL", "Apple", max_results=5)
+    service.search_stock_news.assert_called_once_with("AAPL", "Apple", max_results=10)
     tool_messages = [message for message in result.messages if message["role"] == "tool"]
     assert [message["tool_call_id"] for message in tool_messages] == ["quote1", "news1", "quote2"]
     assert tool_messages[0]["content"] == tool_messages[2]["content"]
@@ -149,3 +149,24 @@ def test_real_news_search_with_no_results_is_successful():
     assert payload["success"] is True
     assert payload["results_count"] == 0
     assert payload["results"] == []
+
+
+def test_model_receives_one_report_while_raw_search_details_are_preserved():
+    from src.agent.runner import _compact_news_for_model
+
+    payload = {"report": "dated analysis", "dimensions": {"latest_news": {"results": [{"title": "abc"}]}}}
+    registry = ToolRegistry()
+    registry.register(ToolDefinition(name="search_comprehensive_intel", description="Fixture",
+                                     parameters=[], handler=lambda: payload))
+    call = ToolCall(id="intel", name="search_comprehensive_intel", arguments={})
+    result = _execute_tools([call], registry, 1, None, [])[0]
+    assert json.loads(result["result_str"]) == payload
+    assert json.loads(result["model_result_str"]) == {"report": "dated analysis"}
+    untouched = json.dumps({**payload, "report": ""})
+    assert _compact_news_for_model(call.name, untouched) == untouched
+    assert _compact_news_for_model("other", result["result_str"]) == result["result_str"]
+    article = {"title": "a", "snippet": "b" * 700, "url": "https://example.com/news"}
+    raw = json.dumps({"results": [article]})
+    projected = json.loads(_compact_news_for_model("search_stock_news", raw))
+    assert len(projected["results"][0]["snippet"]) == 320
+    assert projected["results"][0]["url"] == article["url"]

@@ -1578,6 +1578,7 @@ class TestPipelineRouting(unittest.TestCase):
             from src.enums import ReportType
             pipeline = StockAnalysisPipeline(config=mock_cfg)
 
+            pipeline.fetcher_manager.get_chip_distribution.return_value = None
             # Mock _analyze_with_agent to verify it gets called
             pipeline._analyze_with_agent = MagicMock(return_value=None)
 
@@ -1585,6 +1586,7 @@ class TestPipelineRouting(unittest.TestCase):
 
             pipeline._analyze_with_agent.assert_called_once()
             call_args = pipeline._analyze_with_agent.call_args
+            self.assertEqual(call_args.kwargs["chip_miss"][0], "600519")
             # Positional args: code, report_type, query_id, stock_name, realtime_quote, chip_data, fundamental_context, trend_result
             self.assertEqual(call_args[0][0], "600519")
             self.assertEqual(call_args[0][1], ReportType.SIMPLE)

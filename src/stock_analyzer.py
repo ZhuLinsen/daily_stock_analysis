@@ -851,7 +851,6 @@ class StockTrendAnalyzer:
         if len(df) < 5:
             return
 
-        latest = df.iloc[-1]
         prior_df = df.iloc[:-1]
         if any(
             col in prior_df.columns
@@ -868,10 +867,21 @@ class StockTrendAnalyzer:
             result.volume_ratio_5d = None
             result.volume_trend = "量比暂无数据"
             return
-        vol_5d_avg = prior_df['volume'].tail(5).mean()
+
+        from data_provider.base import effective_volume_series
+
+        eff_vol = effective_volume_series(df)
+        latest_vol = eff_vol.iloc[-1]
+        prior_eff_vol = eff_vol.loc[prior_df.index].tail(5)
+        if pd.isna(latest_vol) or bool(prior_eff_vol.isna().any()):
+            result.volume_ratio_5d = None
+            result.volume_trend = "量比暂无数据"
+            return
+
+        vol_5d_avg = float(prior_eff_vol.mean())
         
         # An undefined ratio must not fall through as a zero-volume pullback.
-        ratio = float(latest['volume']) / float(vol_5d_avg) if vol_5d_avg > 0 and math.isfinite(vol_5d_avg) else None
+        ratio = float(latest_vol) / vol_5d_avg if vol_5d_avg > 0 and math.isfinite(vol_5d_avg) else None
         if ratio is None or not math.isfinite(ratio):
             result.volume_ratio_5d = None
             result.volume_trend = "量比暂无数据"
@@ -1119,7 +1129,7 @@ class StockTrendAnalyzer:
             risks.append(
                 f"❌ 乖离率过高({bias:.1f}%>{effective_threshold:.1f}%)，严禁追高！"
             )
-        elif bias > base_threshold and is_strong_trend:
+        elif bias >= base_threshold and is_strong_trend:
             score += 10
             reasons.append(
                 f"⚡ 强势趋势中乖离率偏高({bias:.1f}%)，可轻仓追踪"

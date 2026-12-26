@@ -35,6 +35,7 @@ def test_slim_env_example_and_full_reference_exist() -> None:
     assert "SEARXNG_BASE_URLS" in env_reference
     assert "HITHINK_FINANCE_API_KEY=" in env_reference
     assert "MARKET_SENTIMENT_NARRATIVE_ENABLED=false" in env_reference
+    assert "ENABLE_CHIP_ESTIMATE=false" in env_reference
 
 
 def test_dead_config_fields_removed_from_dataclass() -> None:
@@ -169,6 +170,7 @@ def test_daily_analysis_workflow_supports_dsa_env_file() -> None:
     env = analyze_step["env"]
     assert env["DSA_ENV_FILE"] == "${{ secrets.DSA_ENV_FILE || vars.DSA_ENV_FILE }}"
     assert env["GEMINI_REQUEST_DELAY"] == "${{ vars.GEMINI_REQUEST_DELAY || secrets.GEMINI_REQUEST_DELAY }}"
+    assert env["ENABLE_CHIP_ESTIMATE"] == "${{ vars.ENABLE_CHIP_ESTIMATE || secrets.ENABLE_CHIP_ESTIMATE }}"
     assert "vars.LOG_LEVEL" in env["LOG_LEVEL"]
     assert "DSA_ENV_FILE" in analyze_step["run"]
 
@@ -226,14 +228,14 @@ cfg = Config._load_from_env()
 keys = (
     "STOCK_LIST", "MAX_WORKERS", "REPORT_TYPE", "LOG_LEVEL", "GEMINI_MODEL",
     "CUSTOM_WEBHOOK_BODY_TEMPLATE", "REALTIME_SOURCE_PRIORITY", "NOTIFICATION_COOLDOWN_SECONDS",
-    "GEMINI_REQUEST_DELAY", "SCHEDULE_ENABLED",
+    "GEMINI_REQUEST_DELAY", "ENABLE_CHIP_ESTIMATE", "SCHEDULE_ENABLED",
 )
 print(json.dumps([os.environ.get(k, "") for k in keys] + [cfg.schedule_enabled]))
 PY
 """
     file_config = (
         'STOCK_LIST=AAPL\nMAX_WORKERS=4\nREPORT_TYPE=full\nLOG_LEVEL=DEBUG\n'
-        'GEMINI_MODEL="sample model"\nGEMINI_REQUEST_DELAY=5\nSCHEDULE_ENABLED=true\n'
+        'GEMINI_MODEL="sample model"\nGEMINI_REQUEST_DELAY=5\nENABLE_CHIP_ESTIMATE=true\nSCHEDULE_ENABLED=true\n'
         'REALTIME_SOURCE_PRIORITY=tushare,tencent\nNOTIFICATION_COOLDOWN_SECONDS=45\n'
         'OPENAI_API_KEY=$(touch unexpected)\n'
     )
@@ -249,10 +251,10 @@ PY
     defaults, default_lines = resolve()
     assert not any(line.startswith("::add-mask::") for line in default_lines)
     assert defaults[:4] == ["600519", "1", "simple", "INFO"]
-    assert defaults[6:] == ["", "0", "3.0", "false", False]
+    assert defaults[6:] == ["", "0", "3.0", "false", "false", False]
     from_file, _ = resolve(DSA_ENV_FILE=file_config)
     assert from_file[:5] == ["AAPL", "4", "full", "DEBUG", "sample model"]
-    assert from_file[6:] == ["tushare,tencent", "45", "5", "false", False]
+    assert from_file[6:] == ["tushare,tencent", "45", "5", "true", "false", False]
     references = (
         'REPORT_TYPE=full\nGEMINI_MODEL=${REPORT_TYPE}-sample\n'
         'CUSTOM_WEBHOOK_BODY_TEMPLATE={"content":$${content_json}}\n'
@@ -267,10 +269,10 @@ PY
         DSA_ENV_FILE=file_config, STOCK_LIST="MSFT", STOCK_LIST_CONFIG="TSLA",
         MAX_WORKERS="2", LOG_LEVEL="ERROR",
         REALTIME_SOURCE_PRIORITY="tencent", NOTIFICATION_COOLDOWN_SECONDS="0",
-        GEMINI_REQUEST_DELAY="1.5",
+        GEMINI_REQUEST_DELAY="1.5", ENABLE_CHIP_ESTIMATE="false",
     )
     assert explicit[:4] == ["TSLA", "2", "full", "ERROR"]
-    assert explicit[6:] == ["tencent", "0", "1.5", "false", False]
+    assert explicit[6:] == ["tencent", "0", "1.5", "false", "false", False]
 
 
 def test_actions_forces_one_shot_run_and_keeps_litellm_yaml_out_of_artifacts(tmp_path):

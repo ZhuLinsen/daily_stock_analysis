@@ -45,6 +45,7 @@ logger = logging.getLogger(__name__)
 
 FEISHU_DOMAIN = "https://open.feishu.cn"
 LARK_DOMAIN = "https://open.larksuite.com"
+_APP_MAX_REQUEST_BYTES = 30_000
 
 _LARK_SDK_LOCK = threading.Lock()
 _LARK_STREAM_CACHE: Dict[str, Any] = {}
@@ -224,7 +225,12 @@ class _StopGuardedSDKLoop:
         return getattr(self._loop, name)
 
 from bot.models import BotMessage, BotResponse, ChatType
-from src.formatters import format_feishu_markdown, chunk_content_by_max_bytes
+from src.formatters import (
+    FeishuMarkdownNode,
+    PAGE_MARKER_PREFIX,
+    format_feishu_markdown_blocks,
+    format_feishu_markdown_tree,
+)
 from src.config import get_config
 
 
@@ -371,9 +377,8 @@ class FeishuReplyClient:
             extract_card_v2_fallback_markdown,
         )
 
-        app_max_request_bytes = 30_000
         max_bytes = getattr(self, "_max_bytes", 20000)
-        card_budget = max(2_000, min(max_bytes, app_max_request_bytes) - 4_000)
+        card_budget = max(2_000, min(max_bytes, _APP_MAX_REQUEST_BYTES) - 4_000)
 
         def _prepare(web_url: str) -> Optional[list[tuple[dict, str]]]:
             try:
@@ -393,7 +398,7 @@ class FeishuReplyClient:
                 return None
             prepared = [(card, json.dumps(card, ensure_ascii=False)) for card in cards]
             if any(
-                self._app_card_wire_bytes(payload, chat_id) > app_max_request_bytes
+                self._app_card_wire_bytes(payload, chat_id) > _APP_MAX_REQUEST_BYTES
                 for _, payload in prepared
             ):
                 return None
@@ -448,6 +453,15 @@ class FeishuReplyClient:
                 time.sleep(1)
         return all_ok
 
+    @staticmethod
+    def _interactive_card_json(content: str, at_user: bool, user_id: Optional[str]) -> str:
+        if at_user and user_id:
+            content = f'<at user_id="{user_id}"></at> {content}'
+        return json.dumps({
+            "config": {"wide_screen_mode": True},
+            "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": content}}],
+        }, ensure_ascii=False)
+
     def _send_interactive_card(self, content: str, message_id: Optional[str] = None,
                                chat_id: Optional[str] = None,
                                receive_id_type: str = "chat_id",
@@ -467,26 +481,7 @@ class FeishuReplyClient:
             是否发送成功
         """
         try:
-            # 如果需要 @用户，在内容前添加 @ 标记
-            final_content = content
-            if at_user and user_id:
-                final_content = f"<at user_id=\"{user_id}\"></at> {content}"
-
-            # 构建交互卡片 payload
-            card_data = {
-                "config": {"wide_screen_mode": True},
-                "elements": [
-                    {
-                        "tag": "div",
-                        "text": {
-                            "tag": "lark_md",
-                            "content": final_content
-                        }
-                    }
-                ]
-            }
-
-            content_json = json.dumps(card_data)
+            content_json = self._interactive_card_json(content, at_user, user_id)
 
             if message_id:
                 # 回复消息
@@ -550,28 +545,10 @@ class FeishuReplyClient:
         Returns:
             是否发送成功
         """
-        # 将文本转换为飞书 Markdown 格式
-        formatted_text = format_feishu_markdown(text)
-
-        # 检查是否需要分段发送
-        content_bytes = len(formatted_text.encode('utf-8'))
-        if content_bytes > self._max_bytes:
-            logger.info(
-                f"[Feishu Stream] Reply message content too long ({content_bytes} bytes), sending in chunks"
-            )
-            return self._send_to_chat_chunked(
-                formatted_text,
-                lambda chunk: self._send_interactive_card(
-                    chunk,
-                    message_id=message_id,
-                    at_user=at_user,
-                    user_id=user_id,
-                ),
-            )
-
-        # 单条消息，使用交互卡片
-        return self._send_interactive_card(
-            formatted_text, message_id=message_id, at_user=at_user, user_id=user_id
+        return self._send_text_pages(
+            text, lambda chunk: self._send_interactive_card(
+                chunk, message_id=message_id, at_user=at_user, user_id=user_id,
+            ), at_user=at_user, user_id=user_id,
         )
 
     def send_to_chat(self, chat_id: str, text: str,
@@ -599,45 +576,288 @@ class FeishuReplyClient:
             if v2_result is not None:
                 return v2_result
 
-        # 将文本转换为飞书 Markdown 格式
-        formatted_text = format_feishu_markdown(text)
+        return self._send_text_pages(
+            text, lambda chunk: self._send_interactive_card(
+                chunk, chat_id=chat_id, receive_id_type=receive_id_type,
+            ), chat_id=chat_id,
+        )
 
-        # 检查是否需要分段发送
-        content_bytes = len(formatted_text.encode('utf-8'))
-        if content_bytes > self._max_bytes:
-            logger.info(
-                f"[Feishu Stream] Outbound message content too long ({content_bytes} bytes), sending in chunks"
+    @staticmethod
+    def _join_blocks(items: list[tuple[str, str]], start: int, end: int) -> str:
+        parts = [items[start][1]]
+        for idx in range(start + 1, end):
+            sep, block = items[idx]
+            parts.append(sep)
+            parts.append(block)
+        return "".join(parts)
+
+    @staticmethod
+    def _split_oversized_line(
+        line: str,
+        page_num: int,
+        fits_for_page: Callable[[str, int], bool],
+        max_step: int,
+    ) -> Optional[list[str]]:
+        parts: list[str] = []
+        start = 0
+        total = len(line)
+        current_page = page_num
+        while start < total:
+            lo, hi = start, min(total, start + max_step)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if fits_for_page(line[start:mid], current_page):
+                    lo = mid
+                else:
+                    hi = mid - 1
+            if lo <= start:
+                return None
+            piece = line[start:lo]
+            if piece.strip():
+                parts.append(piece)
+                current_page += 1
+            start = lo
+        return parts
+
+    @staticmethod
+    def _join_stack_prefix(
+        stack: list[FeishuMarkdownNode],
+        count: int,
+        *,
+        include_first_sep: bool,
+    ) -> str:
+        top_idx = len(stack) - 1
+        first = stack[top_idx]
+        parts = [f"{first.sep}{first.text}" if include_first_sep else first.text]
+        for offset in range(1, count):
+            node = stack[top_idx - offset]
+            parts.append(node.sep)
+            parts.append(node.text)
+        return "".join(parts)
+
+    @staticmethod
+    def _split_leaf_lines(block: str, first_sep: str = "") -> list[FeishuMarkdownNode]:
+        line_nodes: list[FeishuMarkdownNode] = []
+        pending_sep = ""
+        for sub_line in block.split("\n"):
+            if not sub_line.strip():
+                if line_nodes:
+                    pending_sep += "\n"
+                continue
+            sep = (pending_sep + "\n") if line_nodes else first_sep
+            line_nodes.append(FeishuMarkdownNode(sep=sep, text=sub_line, children=()))
+            pending_sep = ""
+        return line_nodes
+
+    @classmethod
+    def _max_fitting_prefix_count(
+        cls,
+        stack: list[FeishuMarkdownNode],
+        page_num: int,
+        fits_for_page: Callable[[str, int], bool],
+        *,
+        prefix_text: Optional[str] = None,
+    ) -> int:
+        total = len(stack)
+        include_first_sep = prefix_text is not None
+
+        def _candidate(count: int) -> str:
+            joined = cls._join_stack_prefix(stack, count, include_first_sep=include_first_sep)
+            return f"{prefix_text}{joined}" if prefix_text is not None else joined
+
+        lo = 1
+        step = 1
+        while lo + step <= total and fits_for_page(_candidate(lo + step), page_num):
+            lo += step
+            step *= 2
+        hi = min(total, lo + step - 1) if lo + step <= total else total
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fits_for_page(_candidate(mid), page_num):
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    @classmethod
+    def _pack_nodes(
+        cls,
+        nodes: list[FeishuMarkdownNode],
+        fits_for_page: Callable[[str, int], bool],
+        max_step: int,
+        *,
+        start_page: int = 1,
+        base_fits: Optional[Callable[[str], bool]] = None,
+    ) -> Optional[list[str]]:
+        chunks: list[str] = []
+        stack: list[FeishuMarkdownNode] = list(reversed(nodes))
+        cur_text: Optional[str] = None
+
+        while stack:
+            page_num = start_page + len(chunks)
+            head = stack[-1]
+
+            if cur_text is None:
+                if fits_for_page(head.text, page_num):
+                    count = cls._max_fitting_prefix_count(stack, page_num, fits_for_page)
+                    cur_text = cls._join_stack_prefix(stack, count, include_first_sep=False)
+                    del stack[len(stack) - count :]
+                    continue
+
+                # Never split a section, wide-table record, closed fence, or line that fits
+                # intact on a single card without page markers — back off to unmarked pages.
+                if base_fits is not None and base_fits(head.text):
+                    return None
+
+                if head.children:
+                    stack.pop()
+                    stack.extend(reversed(head.children))
+                    continue
+
+                stack.pop()
+                if "\n" in head.text:
+                    sub_nodes = cls._split_leaf_lines(head.text)
+                    if not sub_nodes:
+                        continue
+                    sub_chunks = cls._pack_nodes(
+                        sub_nodes,
+                        fits_for_page,
+                        max_step,
+                        start_page=page_num,
+                        base_fits=base_fits,
+                    )
+                    if sub_chunks is None:
+                        return None
+                    chunks.extend(sub_chunks)
+                else:
+                    line_chunks = cls._split_oversized_line(
+                        head.text, page_num, fits_for_page, max_step,
+                    )
+                    if line_chunks is None:
+                        return None
+                    chunks.extend(line_chunks)
+                continue
+
+            if fits_for_page(f"{cur_text}{head.sep}{head.text}", page_num):
+                count = cls._max_fitting_prefix_count(
+                    stack, page_num, fits_for_page, prefix_text=cur_text,
+                )
+                added = cls._join_stack_prefix(stack, count, include_first_sep=True)
+                cur_text = f"{cur_text}{added}"
+                del stack[len(stack) - count :]
+                continue
+
+            head_fits_next_page = fits_for_page(head.text, page_num + 1) or (
+                base_fits is not None and base_fits(head.text)
             )
-            return self._send_to_chat_chunked(
-                formatted_text,
-                lambda chunk: self._send_interactive_card(
-                    chunk,
-                    chat_id=chat_id,
-                    receive_id_type=receive_id_type,
-                ),
+            if not head_fits_next_page and head.children:
+                stack.pop()
+                stack.extend(reversed(head.children))
+                continue
+
+            chunks.append(cur_text)
+            cur_text = None
+
+        if cur_text is not None:
+            chunks.append(cur_text)
+        return chunks
+
+    @classmethod
+    def _pack_items(
+        cls,
+        items: list[tuple[str, str]],
+        fits_for_page: Callable[[str, int], bool],
+        max_step: int,
+        *,
+        start_page: int = 1,
+        base_fits: Optional[Callable[[str], bool]] = None,
+    ) -> Optional[list[str]]:
+        leaf_nodes = [FeishuMarkdownNode(sep=sep, text=block, children=()) for sep, block in items]
+        return cls._pack_nodes(
+            leaf_nodes,
+            fits_for_page,
+            max_step,
+            start_page=start_page,
+            base_fits=base_fits,
+        )
+
+    def _send_text_pages(
+        self, text: str, send_func: Callable[[str], bool], *,
+        chat_id: str = "", at_user: bool = False, user_id: Optional[str] = None,
+    ) -> bool:
+        """先转换整张表，再按分隔线/标题层级/微卡片记录与行分页，同时校验正文与转义后的请求体。"""
+        nodes = format_feishu_markdown_tree(text)
+        if not nodes:
+            return False
+        content = nodes[0].text + "".join(f"{node.sep}{node.text}" for node in nodes[1:])
+
+        def fits(chunk: str) -> bool:
+            if len(chunk.encode("utf-8")) > self._max_bytes:
+                return False
+            card = self._interactive_card_json(chunk, at_user, user_id)
+            return self._app_card_wire_bytes(card, chat_id) <= _APP_MAX_REQUEST_BYTES
+
+        if fits(content):
+            return send_func(content)
+
+        max_step = min(self._max_bytes, _APP_MAX_REQUEST_BYTES)
+        chunks: Optional[list[str]] = None
+        total_digits = 1
+        for _ in range(5):
+            total_placeholder = "9" * total_digits
+
+            def fits_marked(
+                chunk: str,
+                page_num: int,
+                placeholder: str = total_placeholder,
+            ) -> bool:
+                return fits(f"{chunk}{PAGE_MARKER_PREFIX} {page_num}/{placeholder}")
+
+            candidate_chunks = self._pack_nodes(
+                nodes,
+                fits_marked,
+                max_step,
+                base_fits=fits,
             )
+            if not candidate_chunks:
+                chunks = None
+                break
+            needed_digits = len(str(len(candidate_chunks)))
+            if needed_digits <= total_digits:
+                marked = [
+                    f"{chunk}{PAGE_MARKER_PREFIX} {i}/{len(candidate_chunks)}"
+                    for i, chunk in enumerate(candidate_chunks, 1)
+                ]
+                if len(candidate_chunks) > 1 and all(fits(page) for page in marked):
+                    chunks = marked
+                else:
+                    chunks = candidate_chunks
+                break
+            total_digits = needed_digits
 
-        # 单条消息，使用交互卡片
-        return self._send_interactive_card(formatted_text, chat_id=chat_id, receive_id_type=receive_id_type)
+        if chunks is None:
+            chunks = self._pack_nodes(
+                nodes,
+                lambda chunk, _page_num: fits(chunk),
+                max_step,
+            )
+            if not chunks:
+                logger.error("[Feishu Stream] Card budget cannot fit one character")
+                return False
+            if len(chunks) > 1:
+                marked = [
+                    f"{chunk}{PAGE_MARKER_PREFIX} {i}/{len(chunks)}"
+                    for i, chunk in enumerate(chunks, 1)
+                ]
+                if all(fits(page) for page in marked):
+                    chunks = marked
 
-    def _send_to_chat_chunked(self, content: str, send_func: Callable[[str], bool]) -> bool:
-        """
-        分批发送消息（支持交互卡片和分段发送）
-
-        Args:
-            content: 消息文本
-            send_func: 发送单个分片的函数，返回是否发送成功
-
-        Returns:
-            是否全部发送成功
-        """
-        chunks = chunk_content_by_max_bytes(content, self._max_bytes, add_page_marker=True)
         success_count = 0
         for i, chunk in enumerate(chunks):
             if send_func(chunk):
                 success_count += 1
             else:
-                logger.error(f"[Feishu Stream] Failed to send message: {chunk}")
+                logger.error("[Feishu Stream] Failed to send page %s/%s", i + 1, len(chunks))
             if i < len(chunks) - 1:
                 time.sleep(1)
         return success_count == len(chunks)
