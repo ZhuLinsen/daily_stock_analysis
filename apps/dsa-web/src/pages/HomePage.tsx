@@ -93,6 +93,7 @@ const DUPLICATE_BANNER_AUTO_DISMISS_MS = 5000;
 const BATCH_ANALYSIS_CHUNK_SIZE = 50;
 const TODAY_ANALYSIS_PAGE_SIZE = 100;
 const WATCHLIST_HISTORY_LOOKUP_CONCURRENCY = 4;
+const WATCHLIST_HISTORY_BATCH_SIZE = 100;
 const TASK_PANEL_COLLAPSED_STORAGE_KEY = 'dsa.home.taskPanelCollapsed';
 const SERVER_LOCAL_DATE_TIME_PATTERN = /^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
 const FALLBACK_EXCHANGE_QUALIFIED_CODE_RE = /^(?:(?:sh|sz)\.?\d{5,6}|ss\.\d{6}|\d{5,6}\.(?:sh|ss|sz)|(?:sh\d{6}\.sh|ss\d{6}\.ss|sz\d{6}\.sz)|(?:csi\d{6}|\d{6}\.csi))$/i;
@@ -396,26 +397,27 @@ async function lookupWatchlistHistory(
   let nextIndex = 0;
 
   const runWorker = async () => {
-    while (!isCanceled()) {
-      const index = nextIndex;
-      if (index >= codes.length) {
-        return;
-      }
-      nextIndex += 1;
-      const code = codes[index];
+    while (!isCanceled() && nextIndex < codes.length) {
+      const start = nextIndex;
+      nextIndex += WATCHLIST_HISTORY_BATCH_SIZE;
+      const batch = codes.slice(start, nextIndex);
       try {
-        const response = await historyApi.getList(
-          { stockCode: code, limit: 1 },
-          { signal },
-        );
-        results[index] = { code, item: response.items[0] ?? null, failed: false };
+        const items = codes.length === 1
+          ? [(await historyApi.getList({ stockCode: codes[0], limit: 1 }, { signal })).items[0] ?? null]
+          : await historyApi.getLatestBatch(batch, { signal });
+        batch.forEach((code, i) => {
+          results[start + i] = { code, item: items[i], failed: false };
+        });
       } catch {
-        results[index] = { code, item: null, failed: true };
+        batch.forEach((code, i) => {
+          results[start + i] = { code, item: null, failed: true };
+        });
       }
     }
   };
 
-  const workerCount = Math.min(WATCHLIST_HISTORY_LOOKUP_CONCURRENCY, codes.length);
+  const batchCount = Math.ceil(codes.length / WATCHLIST_HISTORY_BATCH_SIZE);
+  const workerCount = Math.min(WATCHLIST_HISTORY_LOOKUP_CONCURRENCY, batchCount);
   await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
   return results.filter((entry): entry is WatchlistHistoryLookupResult => entry !== undefined);
 }
@@ -618,6 +620,7 @@ const HomePage: React.FC = () => {
     settledKeys: new Set(),
     failedKeys: new Set(),
   });
+  const [pendingWatchlistRefreshes, setPendingWatchlistRefreshes] = useState(0);
   const [watchlistHistoryRetryVersion, setWatchlistHistoryRetryVersion] = useState(0);
   const [todayHistoryItems, setTodayHistoryItems] = useState<StockBarItem[]>([]);
   const [isLoadingTodayAnalysisItems, setIsLoadingTodayAnalysisItems] = useState(false);
@@ -1237,7 +1240,10 @@ const HomePage: React.FC = () => {
   // into the stock bucket and cross-link with the same-code stock. The lookup
   // stays off until the registry is loaded (or an explicit fallback happened),
   // at which point the existing fail-open semantics apply.
-  const canLookupWatchlistHistory = isStockIndexReady && !isLoadingStockBar && isStockBarInitialLoadSettled;
+  const canLookupWatchlistHistory = isStockIndexReady
+    && !isLoadingStockBar
+    && isStockBarInitialLoadSettled
+    && pendingWatchlistRefreshes === 0;
 
   const watchlistMissingHistoryEntries = useMemo(
     () => (
@@ -1342,11 +1348,15 @@ const HomePage: React.FC = () => {
   }, [cancelPendingDeepLink, clearMarketReviewState, selectHistoryItem]);
 
   const handleRefreshWatchlist = useCallback(async () => {
-    await Promise.all([
-      refreshWatchlist(),
-      refreshStockBar(),
-    ]);
-    setWatchlistHistoryRetryVersion((version) => version + 1);
+    // Either response can arrive first. Do not start a lookup against half-refreshed
+    // inputs: aborting it later does not cancel the server's database work.
+    setPendingWatchlistRefreshes((count) => count + 1);
+    try {
+      await Promise.all([refreshWatchlist(), refreshStockBar()]);
+      setWatchlistHistoryRetryVersion((version) => version + 1);
+    } finally {
+      setPendingWatchlistRefreshes((count) => count - 1);
+    }
   }, [refreshStockBar, refreshWatchlist]);
 
   // issue #1661（维护者 spec 2）：按日回看为只读视图，「删除该股票全部历史」

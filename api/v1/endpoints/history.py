@@ -11,10 +11,11 @@
 
 import logging
 from datetime import date as date_type
-from typing import Any, Mapping, Optional
+from typing import Annotated, Any, List, Mapping, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Depends, Body
 from fastapi.responses import HTMLResponse, Response
+from pydantic import StringConstraints
 
 from api.deps import get_database_manager
 from api.v1.schemas.history import (
@@ -222,6 +223,22 @@ def _coalesce_int(*values: Any) -> Optional[int]:
 
 def _extract_guardrail_reason(raw_result: Any) -> Optional[str]:
     return extract_decision_guardrail_reason(raw_result)
+
+
+@router.post(
+    "/latest",
+    response_model=List[Optional[HistoryItem]],
+    summary="批量查询自选股的最新分析摘要",
+    description="按 stock_codes 的输入顺序返回，每项对应一个代码，没有历史时该项为 null。",
+)
+def get_latest_watchlist_history(
+    stock_codes: List[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]] = Body(
+        ..., embed=True, min_length=1, max_length=100,
+    ),
+    db_manager: DatabaseManager = Depends(get_database_manager),
+) -> List[Optional[HistoryItem]]:
+    items = HistoryService(db_manager).get_latest_for_watchlist(stock_codes)
+    return [HistoryItem(**item) if item is not None else None for item in items]
 
 
 @router.get(
