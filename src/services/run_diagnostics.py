@@ -1231,16 +1231,24 @@ def _reconcile_news_history(
     label = component.label
     if not known:
         if agent:
-            return _component("news", label, "unknown", "未记录分析期间的新闻检索情况，无法确认是否收到新闻")
+            return _component("news", label, "unknown", "这份报告未记录分析期间是否检索了新闻")
         return component
     evidence = raw.get("news_evidence_present")
+    included = raw.get("news_context_in_prompt") if not agent else None
     if count is None:
+        if included is True and evidence is True:
+            return _component("news", label, "ok", "未配置实时检索，其他资讯已写入分析提示词")
         if evidence is True:
             return _component("news", label, "ok", "未配置实时检索，分析已有其他新闻资料")
         return _component("news", label, "not_configured", "未配置新闻检索渠道")
     if isinstance(count, bool) or not isinstance(count, int) or count < 0:
         return _component("news", label, "unknown", "未记录有效的新闻检索条数")
     details = {"record_count": count}
+    if included is True and evidence is True:
+        text = f"检索到 {count} 条新闻，已将筛选后的摘要写入分析提示词" if count else "实时检索无结果，其他资讯已写入分析提示词"
+        return _component("news", label, "ok", text, details)
+    if count and included is False:
+        return _component("news", label, "degraded", f"检索到 {count} 条新闻，但新闻内容未写入分析提示词", details)
     if count == 0 and evidence is True and component.status in {"unknown", "degraded"}:
         return _component("news", label, "ok", "实时检索计数为 0，分析已有其他新闻资料", details)
     if count == component.details.get("record_count") and not (
@@ -1251,7 +1259,7 @@ def _reconcile_news_history(
         return _component("news", label, "degraded", "分析期间未获取到可用新闻，未记录具体检索状态", details)
     if evidence is False:
         return _component("news", label, "degraded", f"检索到 {count} 条新闻，但未传入本次分析", details)
-    return _component("news", label, "ok", f"分析期间检索到 {count} 条新闻，未单独记录最终送达情况", details)
+    return _component("news", label, "ok", f"分析期间检索到 {count} 条新闻", details)
 
 
 def _source_failures(runs: List[Dict[str, Any]]) -> str:
@@ -1619,14 +1627,15 @@ def build_run_diagnostic_summary(
     if news_runs:
         news = components["news"]
         reasons = _source_failures(news_runs)
-        if news.details.get("record_count") == 0 and not raw.get("news_search_status"):
+        if (news.details.get("record_count") == 0 and not raw.get("news_search_status")
+                and raw.get("news_evidence_present") is not True):
             outcome = None
             if all(run.get("success") is False for run in news_runs):
                 outcome = "分析期间未获取到可用新闻"
             elif not any(run.get("record_count") for run in news_runs):
                 outcome = "检索后没有符合条件的新闻"
             if outcome:
-                news.message = outcome + ("，分析已有其他新闻资料" if raw.get("news_evidence_present") is True else "")
+                news.message = outcome
         if reasons:
             news.message = f"{reasons}。{news.message}"
     chip = _chip_component(provider_runs, _as_dict(diagnostics.get("chip_skips")))

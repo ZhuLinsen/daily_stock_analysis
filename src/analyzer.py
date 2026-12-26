@@ -2281,6 +2281,9 @@ class AnalysisResult:
     # 资讯池，这些同样进入模型输入却不产生搜索命中。只看计数会把这类分析误报成
     # 「未纳入新闻面证据」。
     news_evidence_present: bool = False
+    # True only for a rendered news section in the standard request. The section
+    # may contain placeholders, so diagnostics must also check actual evidence.
+    news_context_in_prompt: Optional[bool] = field(default=None, init=False)
     data_sources: str = ""  # 数据来源说明
     success: bool = True
     error_message: Optional[str] = None
@@ -2357,6 +2360,8 @@ class AnalysisResult:
         normalized_patterns = normalize_candlestick_patterns(self.candlestick_patterns)
         if normalized_patterns:
             payload['candlestick_patterns'] = normalized_patterns
+        if self.news_context_in_prompt is not None:
+            payload['news_context_in_prompt'] = self.news_context_in_prompt
         return payload
 
     def get_core_conclusion(self) -> str:
@@ -5067,6 +5072,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 result = self._parse_response(response_text, code, name)
                 result.raw_response = response_text
                 result.search_performed = bool(news_context)
+                result.news_context_in_prompt = bool(news_context and news_context in current_prompt)
                 result.market_snapshot = self._build_market_snapshot(context)
                 result.model_used = model_used
                 result.report_language = report_language

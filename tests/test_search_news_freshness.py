@@ -265,6 +265,21 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
         news = build_run_diagnostic_summary(context_snapshot=snapshot, raw_result=raw)["components"]["news"]
         self.assertIn("已有其他新闻", news["message"])
 
+    def test_prompt_diagnostics_require_actual_evidence_and_an_explicit_marker(self) -> None:
+        for count, evidence, included, expected in (
+            (3, True, True, "摘要写入分析提示词"),
+            (3, True, False, "未写入分析提示词"),
+            (0, True, True, "其他资讯已写入分析提示词"),
+            (0, False, True, "新闻"),
+            (3, True, None, "3 条"),
+        ):
+            raw = {"news_result_count": count, "news_evidence_present": evidence, "news_context_in_prompt": included}
+            message = build_run_diagnostic_summary(raw_result=raw)["components"]["news"]["message"]
+            self.assertIn(expected, message)
+            if not evidence or included is None:
+                self.assertNotIn("已写入", message)
+                self.assertNotIn("已将", message)
+
     def test_provider_failures_do_not_guess_account_balance(self) -> None:
         for error, expected in (
             ("HTTP 429", "限流"), ("rate limit exceeded", "限流"), ("HTTP 403", "权限"),
