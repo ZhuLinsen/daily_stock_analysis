@@ -12,6 +12,7 @@ cards, Feishu Card 2.0, Telegram HTML) all show the same semantics.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -214,6 +215,13 @@ class DashboardReportViewModel:
 FundamentalsFn = Callable[[Any, Mapping[str, str]], Tuple[Sequence[MetricVM], Sequence[MetricVM], Sequence[str]]]
 
 _EMPTY = {"", "-", "—", "N/A", "n/a", "None", "null"}
+# Only split trailing conditions after an explicit price. MA20 and 20日均线
+# are indicators, so keep their full instructions in the primary text.
+_LEVEL_PRICE_RE = re.compile(
+    r"(?:第[一二三四五\d]+目标|目标价?|止损价?|买入价?)?\s*"
+    r"[¥￥$]?\d+(?:\.\d+)?(?:\s*[-~～至–—]\s*[¥￥$]?\d+(?:\.\d+)?)?"
+    r"\s*(?:元|美元|港元)?(?:以上|以下|附近)?"
+)
 _SNIPER_KEYS = (
     ("ideal_buy", "ideal_buy_label", "buy"),
     ("secondary_buy", "secondary_buy_label", "secondary"),
@@ -299,7 +307,7 @@ def split_level_note(value: str) -> Tuple[str, str]:
             if i == len(text) - 1:
                 return price, inner
             # Keep punctuation and all later conditions, including additional targets.
-            if any(c.isdigit() for c in price):
+            if _LEVEL_PRICE_RE.fullmatch(price):
                 return price, text[start:]
             break
     return value, ""

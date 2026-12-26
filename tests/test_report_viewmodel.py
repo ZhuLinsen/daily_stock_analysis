@@ -95,7 +95,11 @@ class TestStockViewModel(unittest.TestCase):
         ):
             self.assertEqual(split_level_note(price + note), (price, note))
         self.assertEqual(split_level_note("18.50（支撑（MA20）附近）"), ("18.50", "支撑（MA20）附近"))
-        for raw in ("18.50（未闭合", "等待（确认）后再看", "（暂无）"):
+        for raw in (
+            "18.50（未闭合", "等待（确认）后再看", "（暂无）",
+            "MA20（动态支撑）跌破后以18.50元止损", "跌破 EMA120（确认）后看15元",
+            "20日均线（动态支撑）跌破后以18.50元止损",
+        ):
             self.assertEqual(split_level_note(raw), (raw, ""))
 
     def test_core_fields_are_display_ready(self) -> None:

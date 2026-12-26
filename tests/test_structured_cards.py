@@ -350,6 +350,38 @@ def test_long_execution_levels_preserve_conditions_across_channels():
     assert f"**{price}**" in feishu and f"<font color='grey'>{conditions}</font>" in feishu
 
 
+def test_wecom_long_stop_note_keeps_each_color_span_balanced():
+    stock = _sample_stock()
+    price, note = split_level_note("18.50元（收盘确认）" + "调整仓位" * 110)
+    levels = (replace(stock.sniper_levels[2], price=price, note=note),)
+    vm = _sample_dashboard(include_market=False, stocks=(replace(stock, sniper_levels=levels),))
+    chunks = render_wecom_markdown_chunks(vm, max_bytes=512)
+    for chunk in chunks:
+        assert len(chunk.encode("utf-8")) <= 512
+        assert chunk.count("<font ") == chunk.count("</font>")
+    plain = re.sub(r"</?font[^>]*>", "", "".join(chunks))
+    assert price in plain and note in plain
+
+
+def test_pushplus_html_only_card_fits_before_and_after_long_level_wrapping():
+    from src.notification_sender.pushplus_sender import PUSHPLUS_HTML_CARD_MAX_BYTES
+
+    stock = _sample_stock()
+    extra = "a" * 1719
+    first = stock.sniper_levels[0]
+    levels = (replace(first, note=first.note + extra), *stock.sniper_levels[1:])
+    vm = _sample_dashboard(include_market=False, stocks=(replace(stock, sniper_levels=levels),))
+    sender = PushplusSender(SimpleNamespace(pushplus_token="tok", pushplus_topic=None, pushplus_max_bytes=20000))
+    with patch("src.notification_sender.pushplus_sender.requests.post") as post:
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"code": 200}
+        assert sender.send_to_pushplus("", viewmodel=vm)
+    post.assert_called_once()
+    payload = post.call_args.kwargs["json"]
+    assert payload["template"] == "html" and extra in payload["content"]
+    assert len(payload["content"].encode("utf-8")) <= PUSHPLUS_HTML_CARD_MAX_BYTES
+
+
 def test_email_short_levels_pair_and_unpaired_or_verbose_levels_use_full_width():
     stock = _sample_stock()
     for levels, full_rows in (

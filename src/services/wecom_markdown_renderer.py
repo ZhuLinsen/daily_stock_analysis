@@ -14,7 +14,7 @@ module chunking (1 message for Market Review, 1 message per stock, strictly
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterator, List
 
 from src.formatters import extract_market_review_summary_lines, slice_at_max_bytes
 
@@ -148,6 +148,15 @@ def _color_for_action(tone: str) -> str:
     return "comment"
 
 
+def _section_lines(section: str, max_bytes: int) -> Iterator[str]:
+    """Separate adjacent price and note spans before splitting oversized lines."""
+    for line in section.splitlines():
+        if _utf8_bytes(line) > max_bytes:
+            yield from re.split(r'(?<=</font>) +(?=<font color=")', line)
+        else:
+            yield line
+
+
 def _pack_sections_by_bytes(sections: List[str], max_bytes: int, *, sep: str = "\n\n") -> List[str]:
     """Pack semantic sections into WeCom messages strictly ``<= max_bytes`` UTF-8."""
     chunks: List[str] = []
@@ -172,7 +181,7 @@ def _pack_sections_by_bytes(sections: List[str], max_bytes: int, *, sep: str = "
             # Split oversized section cleanly by line
             line_buf: List[str] = []
             line_bytes = 0
-            for ln in sec.splitlines():
+            for ln in _section_lines(sec, max_bytes):
                 ln_b = _utf8_bytes(ln)
                 if ln_b > max_bytes:
                     # Losslessly split extreme single line on UTF-8 char boundaries
