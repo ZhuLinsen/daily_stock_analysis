@@ -1701,6 +1701,8 @@ python main.py --debug
 
 个股分析链路（标准生成、`AGENT_ARCH=single` 的 `AgentExecutor` 与 `AGENT_ARCH=multi` 的 Agent 路径）在生成报告前会读取该股票近 30 天内最近 3 条已保存的分析历史，仅把结构化字段（日期、评分、白名单枚举动作、买入参考价、止损位、目标位）作为「历史分析参考」注入提示词，并排除本轮 `query_id`。旧 LLM 自由文本不会进入提示词；历史查询复用历史列表的代码别名规则（含指数新旧代码、A 股交易所前后缀与港股裸码/显式代码），并保留 ETF 的原始价位精度；索引注册表不可用时显式代码只匹配原始存储拼写。历史仅作连续性参考、不构成买卖依据；提示词不要求且在报告正文中禁止模型描述与历史建议的变化，避免与后续风控改写建议产生冲突。`AGENT_ARCH=multi` 下若开启 `AGENT_MEMORY_ENABLED`，`BaseAgent` 仍会消费 `AgentMemory` 的决策信号复盘；此时不再重复注入旧的同股历史列表，避免与结构化历史参考重复。策略问股/自由对话路径本次不接入该段落。无历史记录或读取失败时该段落自动省略，不新增配置项、不改数据库结构。
 
+在单 Agent 或多 Agent 个股分析中，开启 `AGENT_MEMORY_ENABLED=true` 会为同一批历史记录补充已完成的回测结果。系统核对记录 ID、股票代码、分析日期和 `BACKTEST_ENGINE_VERSION`，按百分比列出已有的 5 日、20 日收益。仅当 `BACKTEST_EVAL_WINDOW_DAYS` 对应的回测方向与显示的动作一致时，才标注该窗口的方向判断是否命中。查不到匹配结果时仍保留原摘要。此功能只读取已有回测，默认关闭，标准生成路径保持原样。
+
 ### 建议动作 Taxonomy（#1390 P0）
 
 个股报告在保留 `operation_advice` 自由文本的同时，新增可选 `action` / `action_label` 字段，作为 Web 历史列表、同股历史、StockBar 和回测结果行的结构化展示辅助。`decision_type` 仍保持旧的 `buy|hold|sell` 三态统计口径；`action` 为空时不会改写既有 `decision_type` 推断链。
@@ -2072,8 +2074,6 @@ A: 检查是否启用了 Actions，以及 cron 表达式是否正确（注意是
 更多问题请 [提交 Issue](https://github.com/ZhuLinsen/daily_stock_analysis/issues)
 
 ## Agent 工具数据缓存与持久化
-
-多 Agent 开启 `AGENT_MEMORY_ENABLED=true` 后，历史摘要仅针对最近 3 条历史分析附上当前 `BACKTEST_ENGINE_VERSION` 已完成的 5 日和 20 日收益（且仅在回测股票代码及分析日期与对应记录匹配时关联）。只有 `BACKTEST_EVAL_WINDOW_DAYS` 指定窗口的回测方向与展示信号一致时，摘要才给出方向对错并注明窗口。缺少对应结果时保留历史信号，不借用其他版本、期限或股票的判定。
 
 - `get_daily_history` 会先尝试复用本地 `stock_daily` 日线缓存；缓存新鲜且至少覆盖首页默认的 30 条记录时，不再重复请求外部数据源。
 - 日线缓存区分真实零成交和缺失成交量。缺失日仍保留价格，依赖该日成交量的完整窗口指标显示为不可用。SQLite 启动时为 `stock_daily` 补充可空的 `volume_provenance` 和 `ohlc_provenance` 列，旧数据不回填。历史占位零值无法自动还原，需重新获取对应日线。回退到旧版时可保留这两列。

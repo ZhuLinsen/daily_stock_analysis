@@ -2,13 +2,9 @@
 """
 AgentMemory — persistent structured memory for agent learning.
 
-Provides:
-1. **Analysis memory** — stores past analysis results with outcomes,
-   enabling agents to learn from their own track record.
-2. **Confidence calibration** — adjusts agent confidence based on
-   historical accuracy (only after sufficient sample count).
-3. **Skill performance tracking** — per-skill win-rate and
-   signal accuracy for auto-weighting.
+Reads previous stock analyses, completed backtests and decision reviews.
+Confidence calibration stays neutral without observed confidence samples.
+Live skill weighting is handled by SkillOpinionWeightService.
 
 Storage uses the existing SQLAlchemy database layer
 (``AnalysisHistory`` + ``BacktestResult`` tables) rather than
@@ -16,7 +12,7 @@ introducing a new store.
 
 .. note::
    Memory features are gated behind ``AGENT_MEMORY_ENABLED=true``.
-   When disabled, all methods return neutral/default values.
+   The analysis pipeline also uses the shared lookup only when enabled.
 """
 
 from __future__ import annotations
@@ -24,6 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -60,6 +57,52 @@ class AnalysisMemoryEntry:
     was_correct: Optional[bool] = None
     evaluation_days: Optional[int] = None
     engine_version: Optional[str] = None
+
+
+@dataclass
+class HistoryBacktest:
+    """Completed windows for one history row, before checking the displayed signal."""
+    engine_version: str
+    outcome_5d: Optional[float] = None
+    outcome_20d: Optional[float] = None
+    direction_expected: Optional[str] = None
+    was_correct: Optional[bool] = None
+    evaluation_days: Optional[int] = None
+
+    def for_signal(self, signal: Optional[str]) -> Dict[str, Any]:
+        from src.report_language import localize_operation_advice
+
+        fields: Dict[str, Any] = {}
+        if self.outcome_5d is not None:
+            fields["outcome_5d"] = self.outcome_5d
+        if self.outcome_20d is not None:
+            fields["outcome_20d"] = self.outcome_20d
+        expected = {
+            "Buy": "up", "Strong Buy": "up", "add": "up", "Sell": "down", "Strong Sell": "down",
+            "Reduce": "down", "Hold": "not_down", "Watch": "flat",
+        }.get(localize_operation_advice(signal, "en"))
+        if expected and expected == self.direction_expected and self.was_correct is not None:
+            fields.update(was_correct=self.was_correct, evaluation_days=self.evaluation_days)
+        if fields:
+            fields["engine_version"] = self.engine_version
+        return fields
+
+
+def backtest_prompt_fields(
+    *, outcome_5d: Optional[float] = None, outcome_20d: Optional[float] = None,
+    engine_version: Optional[str] = None, was_correct: Optional[bool] = None,
+    evaluation_days: Optional[int] = None,
+) -> List[str]:
+    """Keep the structured and legacy prompts explicit about return units and verdict window."""
+    parts = []
+    for window, value in ((5, outcome_5d), (20, outcome_20d)):
+        if value is not None:
+            parts.append(f"outcome_{window}d={value}%")
+    if engine_version:
+        parts.append(f"backtest_engine={engine_version}")
+    if was_correct is not None and evaluation_days:
+        parts.append(f"was_correct={was_correct} (window={evaluation_days}d)")
+    return parts
 
 
 @dataclass
@@ -146,10 +189,9 @@ class AgentMemory:
 
         try:
             from src.storage import get_db
-            from src.report_language import localize_operation_advice
             db = get_db()
             records = db.get_analysis_history(code=stock_code, limit=limit)
-            outcomes_by_history_id = self._load_backtest_outcomes(db, records)
+            outcomes_by_history_id = self.load_backtest_outcomes(db, records)
             entries = []
             for r in records:
                 raw_result: Dict[str, Any] = {}
@@ -168,27 +210,15 @@ class AgentMemory:
                 if price_at_analysis is None:
                     price_at_analysis = 0.0
 
-                record_id = getattr(r, "id", None)
-                outcome = outcomes_by_history_id.get(int(record_id), {}) if isinstance(record_id, int) else {}
-
-                # Only attach a verdict when the stored direction actually
-                # evaluates the signal shown in the prompt.
-                expected = {
-                    "Buy": "up", "Strong Buy": "up", "Sell": "down", "Strong Sell": "down",
-                    "Reduce": "down", "Hold": "not_down", "Watch": "flat",
-                }.get(localize_operation_advice(signal, "en"))
-                matches = expected is not None and expected == outcome.get("direction_expected")
+                outcome = outcomes_by_history_id.get(getattr(r, "id", None))
+                score = getattr(r, "sentiment_score", None)
                 entries.append(AnalysisMemoryEntry(
                     stock_code=stock_code,
                     date=(r.created_at.date().isoformat() if getattr(r, "created_at", None) else ""),
                     signal=signal or "hold",
-                    sentiment_score=getattr(r, "sentiment_score", 50) or 50,
+                    sentiment_score=score if score is not None else 50,
                     price_at_analysis=float(price_at_analysis or 0.0),
-                    outcome_5d=outcome.get("outcome_5d"),
-                    outcome_20d=outcome.get("outcome_20d"),
-                    was_correct=outcome.get("was_correct") if matches else None,
-                    evaluation_days=outcome.get("evaluation_days") if matches else None,
-                    engine_version=outcome.get("engine_version"),
+                    **(outcome.for_signal(signal) if outcome else {}),
                 ))
             return entries
         except Exception as exc:
@@ -196,7 +226,7 @@ class AgentMemory:
             return []
 
     @staticmethod
-    def _load_backtest_outcomes(db: Any, records: List[Any]) -> Dict[int, Dict[str, Any]]:
+    def load_backtest_outcomes(db: Any, records: List[Any]) -> Dict[int, HistoryBacktest]:
         """Batch-load completed backtest outcomes keyed by ``analysis_history_id``."""
         if not records or not hasattr(db, "session_scope"):
             return {}
@@ -231,6 +261,9 @@ class AgentMemory:
             config = get_config()
             version = config.backtest_engine_version
             days = config.backtest_eval_window_days
+            # A configured version is a label, never free text in a model prompt.
+            if not re.fullmatch(r"[A-Za-z0-9_.+-]{1,32}", version) or not isinstance(days, int) or days <= 0:
+                return {}
             with db.session_scope() as session:
                 rows = session.execute(
                     select(
@@ -250,14 +283,14 @@ class AgentMemory:
                     )
                 ).all()
         except Exception as exc:
-            logger.debug("[AgentMemory] _load_backtest_outcomes failed: %s", exc)
+            logger.debug("[AgentMemory] load_backtest_outcomes failed: %s", exc)
             return {}
 
         # Unique per history id, window and engine. Require matching stock code
-        # (and analysis_date when present) so orphaned rows from reused ids are
+        # and a verifiable analysis date so orphaned rows from reused ids are
         # ignored. Never substitute another window's verdict or infer direction
         # correctness from position P&L.
-        results: Dict[int, Dict[str, Any]] = {}
+        results: Dict[int, HistoryBacktest] = {}
         for hid, bt_code, bt_date, window, ret_pct, correct, expected in rows:
             identity = expected_by_id.get(hid)
             if identity is None:
@@ -265,15 +298,19 @@ class AgentMemory:
             record_code, expected_date = identity
             if bt_code != record_code:
                 continue
-            if bt_date is not None and expected_date is not None and bt_date != expected_date:
+            if bt_date is None or bt_date != expected_date:
                 continue
-            if ret_pct is None or not math.isfinite(ret_pct):
+            if not isinstance(ret_pct, (float, int)) or not math.isfinite(ret_pct):
                 continue
-            entry = results.setdefault(hid, {"engine_version": version})
-            if window in (5, 20):
-                entry[f"outcome_{window}d"] = float(ret_pct)
+            entry = results.setdefault(hid, HistoryBacktest(engine_version=version))
+            if window == 5:
+                entry.outcome_5d = float(ret_pct)
+            elif window == 20:
+                entry.outcome_20d = float(ret_pct)
             if window == days and isinstance(correct, bool):
-                entry.update(was_correct=correct, evaluation_days=days, direction_expected=expected)
+                entry.was_correct = correct
+                entry.evaluation_days = days
+                entry.direction_expected = expected
         return results
 
     # -----------------------------------------------------------------
