@@ -1335,6 +1335,26 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         ],
         "warning_codes": ["cloud_deployments_may_disable"],
     },
+    "ENABLE_CHIP_ESTIMATE": {
+        "title": "Estimate chip distribution locally",
+        "description": "Requires chip distribution. If direct sources fail, query BaoStock daily bars and turnover for mainland Shanghai and Shenzhen shares. Estimates are labelled separately.",
+        "category": "data_source",
+        "data_type": "boolean",
+        "ui_control": "switch",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "false",
+        "options": [],
+        "validation": {},
+        "display_order": 9,
+        "help_key": "settings.data_source.ENABLE_CHIP_ESTIMATE",
+        "examples": ["ENABLE_CHIP_ESTIMATE=true"],
+        "docs": [{
+            "label": "完整指南：数据源配置",
+            "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/full-guide.md#数据源配置",
+        }],
+    },
     "NEWS_MAX_AGE_DAYS": {
         "title": "News Max Age (Days)",
         "description": "Maximum age of news in days. Older articles are excluded from analysis context.",
@@ -5475,7 +5495,7 @@ def _infer_category(key: str) -> str:
             "NEWS_",
             "BIAS_",
         )
-    ) or key in ("ENABLE_REALTIME_QUOTE", "ENABLE_CHIP_DISTRIBUTION"):
+    ) or key in ("ENABLE_REALTIME_QUOTE", "ENABLE_CHIP_DISTRIBUTION", "ENABLE_CHIP_ESTIMATE"):
         return "data_source"
     if key.startswith((
         "WECHAT",

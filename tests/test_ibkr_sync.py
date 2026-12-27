@@ -648,6 +648,29 @@ class IbkrSameDayLedgerConflictTest(unittest.TestCase):
         rows = service.repo.list_trades(account_id, date(2026, 1, 10))
         self.assertEqual([row.trade_uid for row in rows], ["opening", "300", "closing"])
 
+    def test_backfill_keeps_legacy_split_remainder_for_valid_later_close(self) -> None:
+        service, account_id = self._ledger()
+        key = dict(account_id=account_id, symbol="AAPL", market="us", currency="USD")
+        for day in (2, 6):
+            service.record_trade(
+                **key, trade_date=date(2026, 1, day), side="buy", quantity=1, price=100, trade_uid=f"buy-{day}",
+            )
+        service.record_corporate_action(
+            **key, effective_date=date(2026, 1, 8), action_type="split_adjustment", split_ratio=2,
+        )
+        service.record_trade(
+            **key, trade_date=date(2026, 1, 10), side="sell", quantity=2.00000002, price=50, trade_uid="close",
+        )
+        summary = self._sync(_trade("AAPL", "SELL", "partial", trade_date="20260105", quantity="-0.99999999"))
+        self.assertEqual(summary["errors"], [])
+        self.assertEqual(summary["trades_inserted"], 1)
+        self.assertEqual(summary["trades_skipped_unbalanced"], 0)
+        for method in ("fifo", "avg"):
+            snapshot = service.get_portfolio_snapshot(
+                account_id=account_id, as_of=date(2026, 1, 10), cost_method=method, read_only=True,
+            )
+            self.assertEqual(snapshot["accounts"][0]["positions"], [])
+
     def test_backfill_accepts_later_imported_buy_that_keeps_existing_sale_valid(self) -> None:
         service, account_id = self._ledger()
         self._add_open_and_later_close(service, account_id)

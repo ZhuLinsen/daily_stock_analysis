@@ -34,6 +34,7 @@ export function useHomeDashboardState() {
       isLoadingReport: state.isLoadingReport,
       isHistoryTrendOpen: state.isHistoryTrendOpen,
       stockHistoryItems: state.stockHistoryItems,
+      stockHistoryPage1Items: state.stockHistoryPage1Items,
       stockHistoryTotal: state.stockHistoryTotal,
       stockHistoryHasMore: state.stockHistoryHasMore,
       isLoadingStockHistory: state.isLoadingStockHistory,
