@@ -10,6 +10,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, timedelta
+from fractions import Fraction
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from sqlalchemy.exc import IntegrityError
@@ -34,6 +35,7 @@ except Exception:  # pragma: no cover - optional dependency path
 
 EPS = 1e-8
 SHORTFALL_REL_TOL = 1e-12
+_QUANTITY_EPS = Fraction(str(EPS))
 VALID_MARKETS = {"cn", "hk", "us", "jp", "kr", "tw", "au"}
 PARTIAL_VALUATION_MARKETS = {"jp", "kr", "tw", "au"}
 VALID_COST_METHODS = {"fifo", "avg"}
@@ -109,8 +111,18 @@ class PortfolioOversellError(ValueError):
 
 @dataclass
 class _AvgState:
-    quantity: float = 0.0
-    total_cost: float = 0.0
+    quantity: Fraction = Fraction(0)
+    total_cost: Fraction = Fraction(0)
+    legacy_quantity: float = 0.0
+
+    def buy(self, quantity: float, cost: Fraction = Fraction(0)) -> None:
+        self.quantity += Fraction(str(quantity))
+        self.legacy_quantity += quantity
+        self.total_cost += cost
+
+    def split(self, ratio: float) -> None:
+        self.quantity *= Fraction(str(ratio))
+        self.legacy_quantity *= ratio
 
 
 @dataclass(frozen=True)
@@ -814,6 +826,7 @@ class PortfolioService:
         cost_method: str = "fifo",
         include_realtime: bool = True,
         read_only: bool = False,
+        unrounded_prices: bool = False,
     ) -> Dict[str, Any]:
         """Replay holdings; read-only callers skip live quotes and snapshot writes."""
         as_of_date = as_of or date.today()
@@ -867,7 +880,6 @@ class PortfolioService:
                     valuation_currency=account.base_currency,
                 )
 
-            accounts_payload.append(account_snapshot["public"])
             aggregate["limitations"] = _merge_portfolio_limitations(
                 aggregate["limitations"],
                 account_snapshot["public"].get("limitations", []),
@@ -886,6 +898,11 @@ class PortfolioService:
                 as_of_date=as_of_date,
             )
             account_snapshot["public"]["total_market_value_aggregate"] = round(mv_cny, 6)
+            # Only risk calculations need prices before public snapshot and cache rounding.
+            payload = account_snapshot["public"]
+            if unrounded_prices:
+                payload = {**payload, "positions": account_snapshot["raw_positions"]}
+            accounts_payload.append(payload)
             eq_cny, stale_eq, _ = self._convert_amount(
                 amount=account_snapshot["total_equity"],
                 from_currency=account.base_currency,
@@ -1019,7 +1036,7 @@ class PortfolioService:
         currency: str,
         as_of_date: date,
         strict_symbol: bool = False,
-    ) -> float:
+    ) -> Fraction:
         key = self._position_key(symbol, market, currency, strict=strict_symbol)
         _, avg_state = self._replay_position_quantities(
             account_id=account_id,
@@ -1027,7 +1044,7 @@ class PortfolioService:
             as_of_date=as_of_date,
             session=session,
         )
-        return float(avg_state.quantity)
+        return avg_state.quantity
 
     def _resolve_event_currency_in_session(
         self,
@@ -1064,6 +1081,7 @@ class PortfolioService:
             return default_currency
 
         strict_symbol = event_kind == "sell"
+        required = Fraction(str(required_quantity))
         default_qty = self._held_quantity_in_session(
             session=session,
             account_id=account_id,
@@ -1074,9 +1092,9 @@ class PortfolioService:
             strict_symbol=strict_symbol,
         )
         if event_kind == "sell":
-            if default_qty + EPS >= required_quantity:
+            if default_qty > 0 and default_qty + _QUANTITY_EPS >= required:
                 return default_currency
-        elif default_qty > EPS:
+        elif default_qty > 0:
             return default_currency
 
         legacy_qty = self._held_quantity_in_session(
@@ -1089,9 +1107,9 @@ class PortfolioService:
             strict_symbol=strict_symbol,
         )
         if event_kind == "sell":
-            if legacy_qty > EPS and (default_qty <= EPS or legacy_qty + EPS >= required_quantity):
+            if legacy_qty > 0 and (default_qty <= 0 or legacy_qty + _QUANTITY_EPS >= required):
                 return AGGREGATE_CURRENCY
-        elif legacy_qty > EPS:
+        elif legacy_qty > 0:
             return AGGREGATE_CURRENCY
 
         return default_currency
@@ -1230,9 +1248,8 @@ class PortfolioService:
                     raise ValueError(f"Invalid split_ratio for {key[0]}")
                 if not self._is_effective_split_ratio(split_ratio):
                     continue
-                for lot in fifo_lots:
-                    lot["remaining_quantity"] *= split_ratio
-                avg_state.quantity *= split_ratio
+                self._split_fifo_lots(fifo_lots, split_ratio)
+                avg_state.split(split_ratio)
                 continue
 
             qty = float(event.quantity or 0.0)
@@ -1240,8 +1257,10 @@ class PortfolioService:
                 raise ValueError(f"Invalid trade quantity for {key[0]}")
             side = (event.side or "").strip().lower()
             if side == "buy":
-                fifo_lots.append({"remaining_quantity": qty, "unit_cost": 0.0})
-                avg_state.quantity += qty
+                fifo_lots.append({
+                    "remaining_quantity": Fraction(str(qty)), "legacy_quantity": qty, "unit_cost": Fraction(0),
+                })
+                avg_state.buy(qty)
                 continue
             if side != "sell":
                 raise ValueError(f"Unsupported trade side: {event.side}")
@@ -1259,7 +1278,11 @@ class PortfolioService:
                 fifo_exc = exc
                 next_fifo = []
 
-            avg_copy = _AvgState(quantity=avg_state.quantity, total_cost=avg_state.total_cost)
+            avg_copy = _AvgState(
+                quantity=avg_state.quantity,
+                total_cost=avg_state.total_cost,
+                legacy_quantity=avg_state.legacy_quantity,
+            )
             avg_exc: Optional[PortfolioOversellError] = None
             try:
                 self._consume_avg_position(avg_copy, qty, key[0], event_date)
@@ -1371,23 +1394,26 @@ class PortfolioService:
                 side = (event.side or "").lower().strip()
                 if side == "buy":
                     cash_balances[key[2]] -= (gross + fee + tax)
+                    # Keep ratios exact through partial sales and splits, including
+                    # recurring unit costs such as 8/3. Convert only for display/storage.
+                    bought = Fraction(str(qty))
+                    purchase_cost = bought * Fraction(str(price)) + Fraction(str(fee)) + Fraction(str(tax))
                     if cost_method == "fifo":
-                        unit_cost = (gross + fee + tax) / qty
+                        unit_cost = purchase_cost / bought
                         fifo_lots[key].append(
                             {
                                 "symbol": key[0],
                                 "market": key[1],
                                 "currency": key[2],
                                 "open_date": event_date,
-                                "remaining_quantity": qty,
+                                "remaining_quantity": bought,
+                                "legacy_quantity": qty,
                                 "unit_cost": unit_cost,
                                 "source_trade_id": event.id,
                             }
                         )
                     else:
-                        state = avg_state[key]
-                        state.quantity += qty
-                        state.total_cost += (gross + fee + tax)
+                        avg_state[key].buy(qty, purchase_cost)
                 elif side == "sell":
                     cash_balances[key[2]] += (gross - fee - tax)
                     proceeds_net = gross - fee - tax
@@ -1451,7 +1477,7 @@ class PortfolioService:
                         fifo_lots=fifo_lots,
                         avg_state=avg_state,
                     )
-                    if qty_held > EPS:
+                    if qty_held > 0:
                         cash_balances[key[2]] += qty_held * per_share
                 elif action_type == "split_adjustment":
                     split_ratio = float(event.split_ratio or 0.0)
@@ -1460,16 +1486,13 @@ class PortfolioService:
                     if not self._is_effective_split_ratio(split_ratio):
                         continue
                     if cost_method == "fifo":
-                        for lot in fifo_lots[key]:
-                            lot["remaining_quantity"] *= split_ratio
-                            lot["unit_cost"] /= split_ratio
+                        self._split_fifo_lots(fifo_lots[key], split_ratio)
                     else:
-                        state = avg_state[key]
-                        state.quantity *= split_ratio
+                        avg_state[key].split(split_ratio)
                 else:
                     raise ValueError(f"Unsupported corporate action type: {event.action_type}")
 
-        position_rows, lot_rows, market_value_base, total_cost_base, stale_pos = self._build_positions(
+        raw_positions, lot_rows, market_value_base, total_cost_base, stale_pos = self._build_positions(
             account=account,
             as_of_date=as_of_date,
             cost_method=cost_method,
@@ -1477,6 +1500,19 @@ class PortfolioService:
             avg_state=avg_state,
             include_realtime=include_realtime,
         )
+        position_rows = []
+        for pos in raw_positions:
+            avg_val = float(pos["avg_cost"])
+            price_val = float(pos["last_price"])
+            rounded_avg = round(avg_val, 8)
+            rounded_price = round(price_val, 8)
+            position_rows.append(
+                {
+                    **pos,
+                    "avg_cost": rounded_avg if (avg_val <= 0 or rounded_avg > 0) else avg_val,
+                    "last_price": rounded_price if (price_val <= 0 or rounded_price > 0) else price_val,
+                }
+            )
         fx_stale = fx_stale or stale_pos
 
         total_cash_base = 0.0
@@ -1527,6 +1563,7 @@ class PortfolioService:
         return {
             "public": account_payload,
             "payload": account_payload,
+            "raw_positions": raw_positions,
             "positions_cache": position_rows,
             "lots_cache": lot_rows,
             "total_cash": float(total_cash_base),
@@ -1566,14 +1603,10 @@ class PortfolioService:
             for key in sorted(keys):
                 symbol, _, _ = key
                 if cost_method == "fifo":
-                    qty = sum(
-                        float(lot["remaining_quantity"])
-                        for lot in fifo_lots[key]
-                        if lot["remaining_quantity"] > EPS
-                    )
+                    active = sum(lot["remaining_quantity"] for lot in fifo_lots[key]) >= _QUANTITY_EPS
                 else:
-                    qty = float(avg_state[key].quantity)
-                if qty > EPS:
+                    active = avg_state[key].quantity >= _QUANTITY_EPS
+                if active:
                     active_symbols.append(symbol)
         realtime_prices = (
             self._prefetch_realtime_position_prices(active_symbols)
@@ -1585,20 +1618,26 @@ class PortfolioService:
             symbol, market, currency = key
 
             if cost_method == "fifo":
-                active_lots = [lot for lot in fifo_lots[key] if lot["remaining_quantity"] > EPS]
-                qty = sum(float(lot["remaining_quantity"]) for lot in active_lots)
-                if qty <= EPS:
+                active_lots = fifo_lots[key]
+                quantity = Fraction(0)
+                cost = Fraction(0)
+                for lot in active_lots:
+                    remaining = lot["remaining_quantity"]
+                    quantity += remaining
+                    cost += remaining * lot["unit_cost"]
+                if quantity < _QUANTITY_EPS:
                     continue
-                total_cost = sum(float(lot["remaining_quantity"]) * float(lot["unit_cost"]) for lot in active_lots)
-                avg_cost = total_cost / qty
-                lot_rows.extend(active_lots)
+                qty = float(quantity)
+                total_cost = float(cost)
+                avg_cost = cost / quantity
+                lot_rows.extend({k: v for k, v in lot.items() if k != "legacy_quantity"} for lot in active_lots)
             else:
                 state = avg_state[key]
                 qty = float(state.quantity)
                 total_cost = float(state.total_cost)
-                if qty <= EPS:
+                if state.quantity < _QUANTITY_EPS:
                     continue
-                avg_cost = total_cost / qty
+                avg_cost = state.total_cost / state.quantity
                 lot_rows.append(
                     {
                         "symbol": symbol,
@@ -1645,26 +1684,15 @@ class PortfolioService:
             if abs(cost_base) > EPS:
                 unrealized_pct = unrealized_base / cost_base * 100.0
 
-            rounded_avg_cost = round(avg_cost, 8)
-            if avg_cost > 0 and rounded_avg_cost <= 0:
-                rounded_avg_cost = avg_cost
-            rounded_total_cost = round(total_cost, 8)
-            if total_cost > 0 and rounded_total_cost <= 0:
-                rounded_total_cost = total_cost
-
-            rounded_last_price = round(float(last_price), 8)
-            if float(last_price) > 0 and rounded_last_price <= 0:
-                rounded_last_price = float(last_price)
-
             position_rows.append(
                 {
                     "symbol": symbol,
                     "market": market,
                     "currency": currency,
                     "quantity": round(qty, 8),
-                    "avg_cost": rounded_avg_cost,
-                    "total_cost": rounded_total_cost,
-                    "last_price": rounded_last_price,
+                    "avg_cost": avg_cost,
+                    "total_cost": round(total_cost, 8),
+                    "last_price": float(last_price),
                     "market_value_base": round(market_base, 8),
                     "unrealized_pnl_base": round(unrealized_base, 8),
                     "unrealized_pnl_pct": round(unrealized_pct, 8) if unrealized_pct is not None else None,
@@ -1676,8 +1704,6 @@ class PortfolioService:
                     "price_available": price_info.is_available,
                     "data_quality": "partial" if limitations else "ok",
                     "limitations": limitations,
-                    "_raw_avg_cost": avg_cost,
-                    "_raw_last_price": float(last_price),
                 }
             )
 
@@ -1921,30 +1947,57 @@ class PortfolioService:
         return values
 
     @staticmethod
+    def _split_fifo_lots(lots: List[Dict[str, Any]], split_ratio: float) -> None:
+        ratio = Fraction(str(split_ratio))
+        for lot in lots:
+            lot["remaining_quantity"] *= ratio
+            lot["legacy_quantity"] *= split_ratio
+            lot["unit_cost"] /= ratio
+
+    @staticmethod
+    def _remaining_after_sale(balance: Fraction, legacy_balance: float) -> Fraction:
+        # Only a tie depends on the old ledger. Reconstructing the float from
+        # the exact balance would lose rounding from earlier buys, splits and sales.
+        if balance == _QUANTITY_EPS:
+            return balance if legacy_balance > EPS else Fraction(0)
+        return balance if balance > _QUANTITY_EPS else Fraction(0)
+
+    @staticmethod
     def _consume_fifo_lots(
         lots: List[Dict[str, Any]],
         quantity: float,
         symbol: str,
         trade_date: Optional[date] = None,
     ) -> float:
-        remaining = quantity
-        cost_basis = 0.0
-        while remaining > EPS:
+        # Keep fractional lot balances exact for subsequent weighted-cost calculations.
+        requested = Fraction(str(quantity))
+        remaining = requested
+        legacy_remaining = quantity
+        cost_basis = Fraction(0)
+        while remaining > 0:
             if not lots:
+                if remaining < requested and remaining <= _QUANTITY_EPS:
+                    break
                 raise PortfolioOversellError(
                     symbol=symbol,
                     trade_date=trade_date,
                     requested_quantity=quantity,
-                    available_quantity=quantity - remaining,
+                    available_quantity=float(requested - remaining),
                 )
             head = lots[0]
-            take = min(remaining, float(head["remaining_quantity"]))
-            cost_basis += take * float(head["unit_cost"])
-            head["remaining_quantity"] = float(head["remaining_quantity"]) - take
+            take = min(remaining, head["remaining_quantity"])
+            cost_basis += take * head["unit_cost"]
+            if legacy_remaining > EPS:
+                legacy_take = min(legacy_remaining, head["legacy_quantity"])
+                head["legacy_quantity"] -= legacy_take
+                legacy_remaining -= legacy_take
+            head["remaining_quantity"] = PortfolioService._remaining_after_sale(
+                head["remaining_quantity"] - take, head["legacy_quantity"],
+            )
             remaining -= take
-            if head["remaining_quantity"] <= EPS:
+            if not head["remaining_quantity"]:
                 lots.pop(0)
-        return cost_basis
+        return float(cost_basis)
 
     @staticmethod
     def _consume_avg_position(
@@ -1953,28 +2006,22 @@ class PortfolioService:
         symbol: str,
         trade_date: Optional[date] = None,
     ) -> float:
-        if state.quantity + EPS < quantity:
+        requested = Fraction(str(quantity))
+        if not state.quantity or requested > state.quantity + _QUANTITY_EPS:
             raise PortfolioOversellError(
                 symbol=symbol,
                 trade_date=trade_date,
                 requested_quantity=quantity,
-                available_quantity=state.quantity,
+                available_quantity=float(state.quantity),
             )
-        if state.quantity <= EPS:
-            raise PortfolioOversellError(
-                symbol=symbol,
-                trade_date=trade_date,
-                requested_quantity=quantity,
-                available_quantity=0.0,
-            )
-        avg_cost = state.total_cost / state.quantity
-        cost_basis = avg_cost * quantity
-        state.quantity -= quantity
-        state.total_cost -= cost_basis
-        if state.quantity <= EPS:
-            state.quantity = 0.0
-            state.total_cost = 0.0
-        return cost_basis
+        sold = min(requested, state.quantity)
+        cost_basis = state.total_cost * sold / state.quantity
+        state.legacy_quantity -= quantity
+        state.quantity = PortfolioService._remaining_after_sale(state.quantity - sold, state.legacy_quantity)
+        if not state.quantity:
+            state.legacy_quantity = 0.0
+        state.total_cost = state.total_cost - cost_basis if state.quantity else Fraction(0)
+        return float(cost_basis)
 
     @staticmethod
     def _held_quantity(
@@ -1985,7 +2032,7 @@ class PortfolioService:
         avg_state: Dict[Tuple[str, str, str], _AvgState],
     ) -> float:
         if cost_method == "fifo":
-            return sum(float(lot["remaining_quantity"]) for lot in fifo_lots.get(key, []))
+            return float(sum(lot["remaining_quantity"] for lot in fifo_lots.get(key, [])))
         return float(avg_state.get(key, _AvgState()).quantity)
 
     def _select_best_fx_quote(

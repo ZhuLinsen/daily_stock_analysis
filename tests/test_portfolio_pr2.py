@@ -34,6 +34,45 @@ def _reset_auth_globals() -> None:
     auth._rate_limit = {}
 
 
+class PortfolioStopLossTestCase(unittest.TestCase):
+    def test_stop_loss_precision_at_both_thresholds(self) -> None:
+        thresholds = {"stop_loss_alert_pct": 10.0, "stop_loss_near_ratio": 0.8}
+        for price, near, triggered in [
+            (9.29201, 0, 0),
+            (9.292, 1, 0),
+            (9.09001, 1, 0),
+            (9.0900000001, 1, 0),  # Displays as 10%, but still below the threshold.
+            (9.09, 1, 1),
+            (9.08, 1, 1),
+        ]:
+            with self.subTest(price=price):
+                position = {"avg_cost": 10.10, "last_price": price}
+                snapshot = {"accounts": [{"positions": [position]}]}
+                result = PortfolioRiskService._build_stop_loss(snapshot, thresholds)
+                self.assertEqual(result["near_alert"], bool(near))
+                self.assertEqual(result["near_count"], near)
+                self.assertEqual(result["triggered_count"], triggered)
+
+    def test_stop_loss_precision_counts_all_accounts_before_truncation(self) -> None:
+        snapshot = {"accounts": [
+            {"account_id": 1, "positions": []},
+            {"account_id": 2, "positions": [
+                {"symbol": "ZERO", "avg_cost": 0, "last_price": 0},
+                {"symbol": "FIRST", "avg_cost": 10.10, "last_price": 9.09},
+            ]},
+            {"account_id": 3, "positions": [
+                {"symbol": f"S{i}", "avg_cost": 10.10, "last_price": 9.09} for i in range(20)
+            ]},
+        ]}
+        result = PortfolioRiskService._build_stop_loss(
+            snapshot, {"stop_loss_alert_pct": 10.0, "stop_loss_near_ratio": 0.8}
+        )
+        self.assertEqual(result["near_count"], 21)
+        self.assertEqual(result["triggered_count"], 21)
+        self.assertEqual(len(result["items"]), 20)
+        self.assertEqual({item["account_id"] for item in result["items"]}, {2, 3})
+
+
 class PortfolioPr2TestCase(unittest.TestCase):
     """End-to-end style tests for PR2 import, dedup, risk and fx behavior."""
 
@@ -1704,6 +1743,63 @@ class StopLossMissingPriceTestCase(unittest.TestCase):
         self.assertEqual(stop_loss["evaluated_count"], 1)
         self.assertEqual(stop_loss["unavailable_count"], 0)
         self.assertEqual(stop_loss["items"], [])
+
+    def test_exact_stop_loss_threshold_with_float_tail_triggers_for_fifo_and_avg(self) -> None:
+        from src.services.portfolio_alerts import PortfolioRiskAlert, evaluate_portfolio_risk_alert
+
+        aid = self.service.create_account(name="ExactThreshold", broker="Demo", market="us", base_currency="USD")["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="AAPL",
+            trade_date=date(2026, 1, 1),
+            side="buy",
+            quantity=3,
+            price=7.10,
+            market="us",
+            currency="USD",
+        )
+        df_exact = pd.DataFrame(
+            [{"date": date(2026, 1, 2), "open": 6.39, "high": 6.39, "low": 6.39, "close": 6.39, "volume": 100.0, "amount": 639.0, "pct_chg": -10.0}]
+        )
+        self.db.save_daily_data(df_exact, code="AAPL", data_source="test")
+
+        for method in ("fifo", "avg"):
+            with patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]):
+                report = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 2), cost_method=method)
+            stop_loss = report["stop_loss"]
+            self.assertTrue(stop_loss["near_alert"], method)
+            self.assertEqual(stop_loss["triggered_count"], 1, method)
+            self.assertEqual(stop_loss["evaluated_count"], 1, method)
+            self.assertEqual(stop_loss["unavailable_count"], 0, method)
+            self.assertEqual(stop_loss["items"][0]["loss_pct"], 10.0, method)
+            self.assertTrue(stop_loss["items"][0]["is_triggered"], method)
+
+            alert_res = evaluate_portfolio_risk_alert(
+                PortfolioRiskAlert(
+                    target_scope="portfolio_account",
+                    target=str(aid),
+                    alert_type="portfolio_stop_loss",
+                    parameters={"mode": "breach"},
+                    metadata={"persisted_rule_id": 101, "effective_target": f"account:{aid}"},
+                ),
+                risk_service=self.risk_service,
+            )
+            self.assertTrue(alert_res["triggered"], method)
+            self.assertEqual(alert_res["observed_value"], 10.0, method)
+
+        df_below = pd.DataFrame(
+            [{"date": date(2026, 1, 3), "open": 6.391, "high": 6.391, "low": 6.391, "close": 6.391, "volume": 100.0, "amount": 639.1, "pct_chg": 0.02}]
+        )
+        self.db.save_daily_data(df_below, code="AAPL", data_source="test")
+
+        for method in ("fifo", "avg"):
+            with patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]):
+                report = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 3), cost_method=method)
+            stop_loss = report["stop_loss"]
+            self.assertTrue(stop_loss["near_alert"], method)
+            self.assertEqual(stop_loss["triggered_count"], 0, method)
+            self.assertFalse(stop_loss["items"][0]["is_triggered"], method)
+            self.assertLess(stop_loss["items"][0]["loss_pct"], 10.0, method)
 
     def test_all_missing_quotes_reports_zero_evaluated_and_unavailable_symbols(self) -> None:
         aid = self.service.create_account(name="NoQuotes", broker="Demo", market="cn", base_currency="CNY")["id"]

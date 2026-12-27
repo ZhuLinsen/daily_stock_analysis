@@ -446,10 +446,12 @@ def _evaluate_stop_loss(rule: PortfolioRiskAlert, report: Dict[str, Any]) -> Dic
 
     if mode == "breach":
         affected = [item for item in items if bool(item.get("is_triggered"))]
-        triggered = bool(affected)
+        count = int(stop_loss.get("triggered_count", len(affected)))
+        triggered = count > 0
     else:
         affected = items
-        triggered = bool(stop_loss.get("near_alert")) and bool(affected)
+        count = int(stop_loss.get("near_count", len(affected)))
+        triggered = bool(stop_loss.get("near_alert")) and count > 0
 
     observed = max((float(item.get("loss_pct") or 0.0) for item in affected), default=0.0)
     diagnostics = _base_diagnostics(report, top_items=affected[:5])
@@ -465,7 +467,7 @@ def _evaluate_stop_loss(rule: PortfolioRiskAlert, report: Dict[str, Any]) -> Dic
         diagnostics["data_available"] = False
         diagnostics["price_stale"] = True
     message = (
-        f"{_display_account(report)} stop-loss {mode}: {len(affected)} affected symbols"
+        f"{_display_account(report)} stop-loss {mode}: {count} affected symbols"
         if triggered
         else f"{_display_account(report)} stop-loss {mode}: no affected symbols"
     )

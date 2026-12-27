@@ -61,9 +61,9 @@ if (-not (Test-PythonCode -Python $pythonBin -Code "import futu")) {
   throw 'futu is not importable after installing requirements.'
 }
 
-Write-Host 'Checking fin_primitives availability...'
-if (-not (Test-PythonCode -Python $pythonBin -Code "import fin_primitives")) {
-  throw 'fin_primitives is not importable after installing requirements.'
+Write-Host 'Checking talib availability...'
+if (-not (Test-PythonCode -Python $pythonBin -Code "import talib")) {
+  throw 'talib is not importable after installing requirements.'
 }
 
 Write-Host 'Checking MiniRacer JavaScript runtime...'
@@ -88,7 +88,7 @@ $hiddenImports = @(
   'multipart',
   'multipart.multipart',
   'json_repair',
-  'fin_primitives',
+  'talib',
   # Transitive runtime dependency of tavily-python (Issue #537)
   'tiktoken',
   'tiktoken_ext',
@@ -147,7 +147,7 @@ $pyInstallerArgs = @(
   '--collect-data', 'akshare',
   '--collect-data', 'fxmacrodata_public',
   '--collect-all', 'py_mini_racer',
-  '--collect-all', 'fin_primitives',
+  '--collect-binaries', 'talib',
   '--collect-all', 'src.services.screening',
   '--collect-all', 'futu',
   '--exclude-module', 'litellm',
@@ -176,7 +176,7 @@ if (-not (Test-Path $packagedEntry)) {
 }
 $previousProbe = $env:DSA_PACKAGED_IMPORT_PROBE
 try {
-  foreach ($module in @('src.services.screening.pipeline', 'futu', 'py_mini_racer', 'src.agent.factory', 'fin_primitives')) {
+  foreach ($module in @('src.services.screening.pipeline', 'futu', 'py_mini_racer', 'src.agent.factory', 'talib')) {
     $env:DSA_PACKAGED_IMPORT_PROBE = $module
     $probeProcess = Start-Process -FilePath $packagedEntry -Wait -PassThru -WindowStyle Hidden
     if ($probeProcess.ExitCode -ne 0) {

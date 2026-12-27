@@ -13,7 +13,10 @@ DSA 遵循**“零配置可试跑，按需增量增强”**原则。默认已内
 | **AI 模型 Key（任选其一）** | 支持 Gemini / DeepSeek / Claude / OpenAI 兼容网关 / 本地 Ollama | `GEMINI_API_KEY=...` 或 `DEEPSEEK_API_KEY=...` |
 
 :::tip[原生多协议传输与中转站模型 ID 说明]
-DSA 内置零 `litellm` SDK 依赖的**原生 4 协议 HTTPX + SSE 传输引擎**（覆盖 OpenAI Chat / Responses、Anthropic Messages、Google Gemini REST，以及原生 Azure / Cohere / Vertex AI），上述支持范围内的旧 `LITELLM_MODEL`、`LITELLM_FALLBACK_MODELS` 与 `LITELLM_CONFIG` YAML 可继续沿用（直连 AWS Bedrock / SageMaker 等未内置 provider 会拒绝直连并返回 `unsupported_provider_requires_gateway`，需改经 OpenAI 兼容网关接入，详见 [原生 HTTPX 传输架构](/docs/configuration/llm-native-transport/)）：
+DSA 的**原生 HTTPX 传输引擎**支持 OpenAI Chat / Responses、Anthropic Messages、Google Gemini REST，以及 Azure、Cohere、Vertex AI 和 Amazon Bedrock，无需安装 `litellm` SDK。已支持的 `LITELLM_MODEL`、`LITELLM_FALLBACK_MODELS` 与 `LITELLM_CONFIG` YAML 配置可继续沿用。
+
+- **Amazon Bedrock** — 直连 Runtime 或 Mantle 时，设置 `AWS_REGION` 和 `AWS_BEARER_TOKEN_BEDROCK`。使用 IAM 或流式调用 InvokeModel、Converse 时需先安装 `botocore>=1.39`。使用 IAM SigV4 时请留空 API 密钥并设置 `BEDROCK_USE_AWS_CREDENTIALS=true`。
+- **Amazon SageMaker** — 直连 `sagemaker/` 会返回 `unsupported_provider_requires_gateway`。请通过 `LLM_CHANNELS=custom` 接入 OpenAI 兼容网关。
 - **DeepSeek 官方接口**：直接配置 `DEEPSEEK_API_KEY=...` 即可默认使用 `deepseek/deepseek-flash`（首选 `deepseek-flash`，旧别名 `deepseek/deepseek-v4-flash` 仅作临时兼容，详见 [DeepSeek 官方更新日志](https://api-docs.deepseek.com/updates/)）；如需切换到 Pro 或多模型，请使用渠道模式（`LLM_CHANNELS=deepseek` + `LLM_DEEPSEEK_API_KEY=...` + `LLM_DEEPSEEK_MODELS=deepseek-flash,deepseek-v4-pro`），或显式指定 `LITELLM_MODEL=deepseek/deepseek-flash` / `LITELLM_MODEL=deepseek/deepseek-v4-pro`。
 - **第三方 OpenAI 兼容中转站**：同时设置 `OPENAI_BASE_URL`（通常以 `/v1` 结尾）、`OPENAI_API_KEY` 与 `OPENAI_MODEL` 即可直接填入原始模型 ID（包括带斜杠的 `OPENAI_MODEL=Qwen/Qwen3-32B`、`OPENAI_MODEL=anthropic/claude-sonnet-4-6`，**无需手动加 `openai/` 前缀**；仅当上游模型 ID 本身以 `openai/` 开头如 `openai/gpt-4o` 时写为 `openai/openai/gpt-4o`；既有 `LITELLM_MODEL=openai/Qwen/Qwen3-32B` 等旧写法继续兼容）。
 

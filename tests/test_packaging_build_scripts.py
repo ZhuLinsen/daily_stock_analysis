@@ -105,17 +105,17 @@ def test_backend_build_collects_fxmacrodata_data_and_probes_tool_registry(filena
 
 
 @pytest.mark.parametrize("filename", ["build-backend.ps1", "build-backend-macos.sh"])
-def test_backend_build_collects_and_probes_fin_primitives(filename: str) -> None:
+def test_backend_build_collects_and_probes_talib(filename: str) -> None:
     script = _read_text(REPO_ROOT / "scripts" / filename)
-    assert "import fin_primitives" in script
-    assert "--collect-all" in script
-    assert "fin_primitives" in script
+    assert "import talib" in script
+    assert "--collect-binaries" in script
+    assert "talib" in script
     if filename.endswith(".ps1"):
-        assert "'--collect-all', 'fin_primitives'" in script
-        assert "'fin_primitives'" in script
+        assert "'--collect-binaries', 'talib'" in script
+        assert "'talib'" in script
     else:
-        assert 'cmd+=("--collect-all" "fin_primitives")' in script
-        assert 'DSA_PACKAGED_IMPORT_PROBE="fin_primitives"' in script
+        assert 'cmd+=("--collect-binaries" "talib")' in script
+        assert 'DSA_PACKAGED_IMPORT_PROBE="talib"' in script
 
 
 def _run_packaged_probe(monkeypatch, module, probe_name="py_mini_racer") -> None:

@@ -239,6 +239,12 @@ class TestPayloadContract:
         fetcher = _fetcher_with_response(monkeypatch, self.LIVE_SHAPE)
         chip = fetcher.get_chip_distribution("001205")
         assert chip.avg_cost == pytest.approx(13.91)
+        assert chip.concentration_90 is None
+        assert chip.concentration_70 is None
+        assert chip.get_chip_status(14) == "筹码数据不完整"
+        from data_provider.base import _is_meaningful_chip_distribution
+
+        assert not _is_meaningful_chip_distribution(chip)
 
     def test_empty_table_list_fails_open_with_data_fetch_error(self, monkeypatch):
         fetcher = _fetcher_with_response(monkeypatch, {"status": 0, "data": {"dataTableDTOList": []}})

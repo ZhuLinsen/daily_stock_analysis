@@ -240,31 +240,17 @@ def check_data_fetch(stock_code: str = "600519"):
 
 def check_llm():
     """测试 LLM 调用"""
-    print_header("4. LLM (Gemini) 调用测试")
-    
+    print_header("4. LLM 调用测试")
+
     from src.analyzer import GeminiAnalyzer
     from src.config import get_config
     import time
-    
+
     config = get_config()
-    
     print_section("模型配置")
-    print(f"  主模型: {config.gemini_model}")
-    print(f"  备选模型: {config.gemini_model_fallback}")
-    
-    # 检查网络连接
-    print_section("网络连接检查")
-    try:
-        import socket
-        socket.setdefaulttimeout(10)
-        socket.socket(socket.AF_INET, socket.SOCK_STREAM).connect(("generativelanguage.googleapis.com", 443))
-        print(f"  ✓ 可以连接到 Google API 服务器")
-    except Exception as e:
-        print(f"  ✗ 无法连接到 Google API 服务器: {e}")
-        print(f"  提示: 请检查网络连接或配置代理")
-        print(f"  提示: 可以设置环境变量 HTTPS_PROXY=http://your-proxy:port")
-        return False
-    
+    print(f"  主模型: {config.litellm_model or config.gemini_model}")
+    print(f"  备选模型: {', '.join(config.litellm_fallback_models) or '无'}")
+
     analyzer = GeminiAnalyzer()
     
     print_section("模型初始化")
@@ -298,16 +284,16 @@ def check_llm():
     
     print_section("发送测试请求")
     print(f"  测试股票: 贵州茅台 (600519)")
-    print(f"  正在调用 Gemini API（超时: 60秒）...")
-    
+    print("  正在调用已配置的模型…")
+
     start_time = time.time()
     
     try:
         result = analyzer.analyze(test_context)
         
         elapsed = time.time() - start_time
-        print(f"\n  ✓ API 调用成功 (耗时: {elapsed:.2f}秒)")
-        
+        print(f"\n  调用完成 (耗时: {elapsed:.2f}秒)")
+
         print_section("分析结果")
         print(f"  情绪评分: {result.sentiment_score}/100")
         print(f"  趋势预测: {result.trend_prediction}")
@@ -330,14 +316,12 @@ def check_llm():
         error_str = str(e).lower()
         if 'timeout' in error_str or 'unavailable' in error_str:
             print(f"\n  诊断: 网络超时，可能原因:")
-            print(f"    1. 网络不通（需要代理访问 Google）")
-            print(f"    2. API 服务暂时不可用")
-            print(f"    3. 请求量过大被限流")
+            print("    请检查模型端点的网络连接、代理和限流设置。")
         elif 'invalid' in error_str or 'api key' in error_str:
             print(f"\n  诊断: API Key 可能无效")
         elif 'model' in error_str:
-            print(f"\n  诊断: 模型名称可能不正确，尝试修改 .env 中的 GEMINI_MODEL")
-        
+            print("    提示: 请检查 LITELLM_MODEL 和渠道设置。")
+
         return False
 
 
@@ -498,8 +482,7 @@ def main():
     if args.fetch:
         check_data_fetch()
     
-    if args.llm:
-        check_llm()
+    llm_ok = check_llm() if args.llm and not args.all else True
     
     if args.notify:
         check_notification()
@@ -508,10 +491,10 @@ def main():
         check_config()
         view_database()
         check_data_fetch()
-        check_llm()
+        llm_ok = check_llm()
         check_notification()
-    
-    return 0
+
+    return 0 if llm_ok else 1
 
 
 if __name__ == "__main__":

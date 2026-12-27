@@ -888,3 +888,34 @@ def test_atomic_cache_and_ledger_clear_on_recovery_and_provider_timeout_retry():
     assert calls["count"] == 2
     assert [e["success"] for e in result.tool_calls_log] == [False, True]
     assert result.tool_failures[0].resolved is True
+
+
+def test_registered_handler_key_error_is_reported_as_provider_failure():
+    def _broken_handler(stock_code: str):
+        raise KeyError("missing provider field")
+
+    registry = ToolRegistry()
+    _register_stock_tool(registry, "get_realtime_quote", _broken_handler)
+    adapter = Mock()
+    adapter.call_with_tools.side_effect = [
+        LLMResponse(
+            tool_calls=[ToolCall(id="c1", name="get_realtime_quote", arguments={"stock_code": "600519"})],
+            usage={},
+        ),
+        LLMResponse(content="Handled provider failure.", usage={}),
+    ]
+
+    result = run_agent_loop(
+        messages=[{"role": "user", "content": "quote 600519"}],
+        tool_registry=registry,
+        llm_adapter=adapter,
+        max_steps=2,
+    )
+
+    assert result.success is True
+    assert len(result.failure_records) == 1
+    failure = result.failure_records[0]
+    assert failure.error_type == ToolErrorType.PROVIDER_FAILURE
+    assert failure.retry_budget == 1
+    assert failure.sanitized_reason == "Provider request failed"
+    assert failure.trusted_model_hint_code == TrustedModelHintCode.DO_NOT_INFER_INTRADAY_TREND

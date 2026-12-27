@@ -3840,6 +3840,252 @@ class BacktestServiceTestCase(unittest.TestCase):
         self.assertAlmostEqual(v11_gap.simulated_exit_price, 95.0)
         self.assertAlmostEqual(v11_gap.simulated_return_pct, -5.0)
 
+    def test_results_expose_snapshot_identity_distinguishing_reused_sqlite_pk(self) -> None:
+        from src.services.history_service import HistoryService
+
+        with self.db.get_session() as session:
+            history_v1 = AnalysisHistory(
+                query_id="q_pk_reuse_v1",
+                code="600519",
+                name="贵州茅台",
+                report_type="detailed",
+                sentiment_score=85,
+                operation_advice="买入",
+                trend_prediction="看多",
+                analysis_summary="original evaluated snapshot",
+                created_at=datetime(2024, 3, 1, 15, 30, 12, 123456),
+                context_snapshot=_phase_snapshot(
+                    date(2024, 3, 1),
+                    phase="postmarket",
+                    market="cn",
+                    effective_date=date(2024, 3, 1),
+                ),
+            )
+            session.add(history_v1)
+            session.add_all([
+                StockDaily(code="600519", date=date(2024, 3, 1), open=100.0, high=101.0, low=99.0, close=100.0),
+                StockDaily(code="600519", date=date(2024, 3, 4), open=102.0, high=105.0, low=101.0, close=104.0),
+            ])
+            session.commit()
+            original_id = history_v1.id
+
+        service = BacktestService(self.db)
+        history_service = HistoryService(self.db)
+        stats = service.run_backtest(code="600519", force=True, eval_window_days=1, min_age_days=0, limit=10)
+        self.assertGreaterEqual(stats["completed"], 1)
+
+        unfiltered = service.get_recent_evaluations(code="600519", eval_window_days=1, page=1, limit=20)
+        phase_filtered = service.get_recent_evaluations(
+            code="600519",
+            eval_window_days=1,
+            page=1,
+            limit=20,
+            analysis_phase="postmarket",
+        )
+        matched_unfiltered = next(item for item in unfiltered["items"] if item["analysis_history_id"] == original_id)
+        matched_phase = next(item for item in phase_filtered["items"] if item["analysis_history_id"] == original_id)
+        detail_v1 = history_service.resolve_and_get_detail(str(original_id))
+        assert detail_v1 is not None
+
+        self.assertEqual(matched_unfiltered["analysis_query_id"], "q_pk_reuse_v1")
+        self.assertEqual(matched_unfiltered["analysis_created_at"], detail_v1["created_at"])
+        self.assertEqual(matched_phase["analysis_query_id"], "q_pk_reuse_v1")
+        self.assertEqual(matched_phase["analysis_created_at"], detail_v1["created_at"])
+
+        # Delete max PK row and insert a new analysis for the SAME stock (SQLite reuses original_id)
+        deleted = self.db.delete_analysis_history_records([original_id])
+        self.assertEqual(deleted, 1)
+        with self.db.get_session() as session:
+            history_v2 = AnalysisHistory(
+                query_id="q_pk_reuse_v2",
+                code="600519",
+                name="贵州茅台",
+                report_type="detailed",
+                sentiment_score=40,
+                operation_advice="卖出",
+                trend_prediction="看空",
+                analysis_summary="replacement report reusing same SQLite PK",
+                created_at=datetime(2024, 3, 2, 15, 30, 12, 654321),
+            )
+            session.add(history_v2)
+            session.commit()
+            reused_id = history_v2.id
+
+        self.assertEqual(reused_id, original_id)
+        detail_v2 = history_service.resolve_and_get_detail(str(reused_id))
+        assert detail_v2 is not None
+        self.assertNotEqual(detail_v2["query_id"], matched_unfiltered["analysis_query_id"])
+        self.assertNotEqual(detail_v2["created_at"], matched_unfiltered["analysis_created_at"])
+
+    def test_run_backtest_skips_saving_when_candidate_pk_is_reused_mid_evaluation(self) -> None:
+        from unittest.mock import patch
+        from src.core.backtest_engine import BacktestEngine
+
+        with self.db.get_session() as session:
+            history_buy = AnalysisHistory(
+                query_id="q_mid_run_buy",
+                code="601318",
+                name="中国平安",
+                report_type="detailed",
+                sentiment_score=88,
+                operation_advice="买入",
+                trend_prediction="看多",
+                analysis_summary="original buy report evaluated by backtest",
+                created_at=datetime(2024, 2, 1, 15, 0, 0),
+                context_snapshot=_phase_snapshot(
+                    date(2024, 2, 1),
+                    phase="postmarket",
+                    market="cn",
+                    effective_date=date(2024, 2, 1),
+                ),
+            )
+            session.add(history_buy)
+            session.add_all([
+                StockDaily(code="601318", date=date(2024, 2, 1), open=100.0, high=101.0, low=99.0, close=100.0),
+                StockDaily(code="601318", date=date(2024, 2, 2), open=102.0, high=106.0, low=101.0, close=105.0),
+            ])
+            session.commit()
+            original_id = history_buy.id
+
+        service = BacktestService(self.db)
+        real_evaluate_single = BacktestEngine.evaluate_single
+
+        def replace_candidate_during_eval(*args, **kwargs):
+            result = real_evaluate_single(*args, **kwargs)
+            self.db.delete_analysis_history_records([original_id])
+            with self.db.get_session() as session:
+                replacement_sell = AnalysisHistory(
+                    query_id="q_mid_run_sell_replacement",
+                    code="601318",
+                    name="中国平安",
+                    report_type="detailed",
+                    sentiment_score=25,
+                    operation_advice="卖出",
+                    trend_prediction="看空",
+                    analysis_summary="replacement sell report reusing same SQLite PK",
+                    created_at=datetime(2024, 2, 5, 15, 0, 0),
+                )
+                session.add(replacement_sell)
+                session.commit()
+                self.assertEqual(replacement_sell.id, original_id)
+            return result
+
+        with patch.object(BacktestEngine, "evaluate_single", side_effect=replace_candidate_during_eval):
+            stats = service.run_backtest(
+                code="601318",
+                force=True,
+                eval_window_days=1,
+                min_age_days=0,
+                limit=10,
+            )
+
+        self.assertEqual(stats["saved"], 0)
+        recent = service.get_recent_evaluations(code="601318", eval_window_days=1, page=1, limit=20)
+        self.assertEqual(recent["total"], 0)
+        self.assertEqual(recent["items"], [])
+
+    def test_save_results_batch_acquires_write_lock_before_verifying_snapshot_across_connections(self) -> None:
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from src.repositories.backtest_repo import BacktestRepository
+        from src.storage import BacktestResult, DatabaseManager
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "two_conn_backtest.db")
+            # Release the fixture database before switching the singleton to another file.
+            DatabaseManager.reset_instance()
+            file_db = DatabaseManager(db_url=f"sqlite:///{db_path}")
+            try:
+                created_v1 = datetime(2024, 2, 1, 15, 0, 0)
+                with file_db.get_session() as session:
+                    row_v1 = AnalysisHistory(
+                        query_id="q_conn1_buy",
+                        code="601318",
+                        name="中国平安",
+                        report_type="detailed",
+                        sentiment_score=88,
+                        operation_advice="买入",
+                        trend_prediction="看多",
+                        created_at=created_v1,
+                    )
+                    session.add(row_v1)
+                    session.commit()
+                    target_id = row_v1.id
+
+                repo = BacktestRepository(file_db)
+                real_matches = repo._matches_expected_snapshot
+                lock_held_during_verify: list[bool] = []
+
+                def verify_under_sqlite_write_lock(expected, live):
+                    other_conn = sqlite3.connect(db_path, timeout=0.05)
+                    try:
+                        try:
+                            other_conn.execute("BEGIN IMMEDIATE")
+                            other_conn.rollback()
+                            lock_held_during_verify.append(False)
+                        except sqlite3.OperationalError:
+                            # Expected: connection 1 already holds BEGIN IMMEDIATE!
+                            lock_held_during_verify.append(True)
+                    finally:
+                        other_conn.close()
+                    return real_matches(expected, live)
+
+                from unittest.mock import patch
+                pending_result = BacktestResult(
+                    analysis_history_id=target_id,
+                    code="601318",
+                    analysis_date=date(2024, 2, 1),
+                    eval_window_days=1,
+                    engine_version="v1.2",
+                    eval_status="completed",
+                    evaluated_at=datetime(2024, 2, 10, 10, 0, 0),
+                    operation_advice="买入",
+                )
+                with patch.object(repo, "_matches_expected_snapshot", side_effect=verify_under_sqlite_write_lock):
+                    saved = repo.save_results_batch(
+                        [pending_result],
+                        replace_existing=True,
+                        expected_snapshots={target_id: ("601318", "q_conn1_buy", created_v1)},
+                    )
+
+                self.assertEqual(saved, 1)
+                self.assertEqual(lock_held_during_verify, [True])
+
+                # If a second connection replaces the row BEFORE save_results_batch acquires BEGIN IMMEDIATE, save skips it
+                other_conn = sqlite3.connect(db_path)
+                try:
+                    other_conn.execute("DELETE FROM backtest_results WHERE analysis_history_id = ?", (target_id,))
+                    other_conn.execute("DELETE FROM analysis_history WHERE id = ?", (target_id,))
+                    other_conn.execute(
+                        "INSERT INTO analysis_history (id, query_id, code, name, report_type, operation_advice, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (target_id, "q_conn2_sell", "601318", "中国平安", "detailed", "卖出", "2024-02-02 15:00:00"),
+                    )
+                    other_conn.commit()
+                finally:
+                    other_conn.close()
+
+                saved_after_replace = repo.save_results_batch(
+                    [
+                        BacktestResult(
+                            analysis_history_id=target_id,
+                            code="601318",
+                            analysis_date=date(2024, 2, 1),
+                            eval_window_days=1,
+                            engine_version="v1.2",
+                            eval_status="completed",
+                            evaluated_at=datetime(2024, 2, 10, 10, 5, 0),
+                            operation_advice="买入",
+                        )
+                    ],
+                    replace_existing=True,
+                    expected_snapshots={target_id: ("601318", "q_conn1_buy", created_v1)},
+                )
+                self.assertEqual(saved_after_replace, 0)
+            finally:
+                file_db._engine.dispose()
+
 
 if __name__ == "__main__":
     unittest.main()

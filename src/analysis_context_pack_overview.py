@@ -112,9 +112,11 @@ def sanitize_context_snapshot_for_api(context_snapshot: Any) -> Any:
         sanitized.pop(MARKET_PHASE_SUMMARY_KEY, None)
         sanitized.pop("daily_market_context_summary", None)
         sanitized.pop("portfolio_context", None)
+        sanitized.pop("analysis_memory_section", None)
         enhanced_context = sanitized.get("enhanced_context")
         if isinstance(enhanced_context, Mapping):
             safe_enhanced_context = dict(enhanced_context)
+            safe_enhanced_context.pop("analysis_memory_section", None)
             safe_enhanced_context.pop("daily_market_context_summary", None)
             safe_enhanced_context.pop("portfolio_context", None)
             sanitized["enhanced_context"] = safe_enhanced_context

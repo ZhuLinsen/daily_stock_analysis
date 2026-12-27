@@ -350,9 +350,10 @@ test('resolveDesktopConnectHost keeps desktop navigation local for public binds'
   const mainModule = loadMainModule(t);
 
   assert.equal(mainModule.resolveDesktopConnectHost('0.0.0.0'), '127.0.0.1');
-  assert.equal(mainModule.resolveDesktopConnectHost('::'), '127.0.0.1');
+  assert.equal(mainModule.resolveDesktopConnectHost('::'), '::1');
   assert.equal(mainModule.resolveDesktopConnectHost('*'), '127.0.0.1');
-  assert.equal(mainModule.resolveDesktopConnectHost('[::]'), '127.0.0.1');
+  assert.equal(mainModule.resolveDesktopConnectHost('[::]'), '::1');
+  assert.equal(mainModule.resolveDesktopConnectHost('[::1]'), '::1');
   assert.equal(mainModule.resolveDesktopConnectHost('192.168.1.9'), '192.168.1.9');
 });
 
@@ -4724,4 +4725,1948 @@ print(hashlib.sha256(f"{row[0]}:{target_hash}:{row[2]}".encode("utf-8")).hexdige
 `, [appDbPath]).trim();
 
   assert.equal(postUpgradeScope, restoredPrefs.selectedAccount.ledgerScope);
+});
+
+test('resolvePortProbeHosts maps IPv4, wildcard, IPv6, and localhost bind hosts cleanly', (t) => {
+  const mainModule = loadMainModule(t, { platform: 'darwin' });
+
+  assert.deepEqual(mainModule.resolvePortProbeHosts('127.0.0.1'), ['127.0.0.1']);
+  assert.deepEqual(mainModule.resolvePortProbeHosts('0.0.0.0'), ['127.0.0.1']);
+  assert.deepEqual(mainModule.resolvePortProbeHosts('*'), ['127.0.0.1']);
+  assert.deepEqual(mainModule.resolvePortProbeHosts('::'), ['::1', '127.0.0.1']);
+  assert.deepEqual(mainModule.resolvePortProbeHosts('[::]'), ['::1', '127.0.0.1']);
+  assert.deepEqual(mainModule.resolvePortProbeHosts('::1'), ['::1']);
+  assert.deepEqual(mainModule.resolvePortProbeHosts('[::1]'), ['::1']);
+  assert.deepEqual(mainModule.resolvePortProbeHosts('localhost'), ['127.0.0.1', '::1']);
+  assert.deepEqual(mainModule.resolvePortProbeHosts('192.168.1.5'), ['192.168.1.5']);
+});
+
+test('findAvailablePort skips active listeners even when server.listen would succeed (#2842)', async (t) => {
+  const probedPorts = [];
+  const boundPorts = [];
+  const fakeNet = {
+    createConnection: ({ port, host }) => {
+      probedPorts.push({ port, host });
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => {
+        // Simulate a late post-destroy error event to confirm no uncaught error crash.
+        process.nextTick(() => socket.emit('error', Object.assign(new Error('destroyed'), { code: 'ECONNABORTED' })));
+      };
+      process.nextTick(() => {
+        if (port === 8000) {
+          socket.emit('connect');
+        } else if (port === 8001) {
+          socket.emit('error', Object.assign(new Error('reset'), { code: 'ECONNRESET' }));
+        } else if (port === 8002) {
+          socket.emit('timeout');
+        } else {
+          socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+        }
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = (port) => {
+        boundPorts.push(port);
+        process.nextTick(() => server.emit('listening'));
+      };
+      server.close = (cb) => {
+        if (cb) {
+          cb();
+        }
+      };
+      return server;
+    },
+  };
+
+  const mainModule = loadMainModule(t, { platform: 'darwin', net: fakeNet });
+  const selected = await mainModule.findAvailablePort(8000, 8010, '127.0.0.1');
+
+  assert.equal(selected, 8003);
+  assert.deepEqual(
+    probedPorts.map((item) => item.port),
+    [8000, 8001, 8002, 8003]
+  );
+  // Ports 8000/8001/8002 were already occupied and must never be temporarily bound.
+  assert.deepEqual(boundPorts, [8003]);
+});
+
+test('findAvailablePort skips a real OS wildcard 0.0.0.0 listener when probing 127.0.0.1 (#2842)', async (t) => {
+  const realNet = require('net');
+  const blocker = realNet.createServer();
+  await new Promise((resolve, reject) => {
+    blocker.once('error', reject);
+    blocker.listen(0, '0.0.0.0', resolve);
+  });
+  t.after(() => new Promise((resolve) => blocker.close(() => resolve())));
+
+  const occupiedPort = blocker.address().port;
+  const mainModule = loadMainModule(t, { platform: process.platform });
+  const selected = await mainModule.findAvailablePort(occupiedPort, occupiedPort + 10, '127.0.0.1');
+
+  assert.notEqual(selected, occupiedPort);
+  assert.ok(selected > occupiedPort && selected <= occupiedPort + 10);
+});
+
+test('desktop startup retries next port when backend exits with FastAPI port unavailable (#2842)', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-port-retry-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const spawnedPorts = [];
+  const loadedUrls = [];
+  let readyCallback = null;
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: {
+            set: async () => undefined,
+          },
+          webRequest: {
+            onBeforeSendHeaders: () => undefined,
+          },
+        },
+      });
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL(url) {
+      loadedUrls.push(url);
+      return Promise.resolve();
+    }
+    isDestroyed() { return false; }
+  }
+
+  const fakeNet = {
+    createConnection: () => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => {
+        process.nextTick(() => server.emit('listening'));
+      };
+      server.close = (cb) => { if (cb) cb(); };
+      return server;
+    },
+  };
+
+  let activeToken = '';
+  const fakeHttp = {
+    get: (url, options, callback) => {
+      const req = new EventEmitter();
+      req.setTimeout = () => undefined;
+      req.destroy = () => undefined;
+      const parsed = new URL(url);
+      if (Number(parsed.port) === 8001) {
+        const challenge = options.headers['X-DSA-Desktop-Challenge'];
+        const proof = mainModule.computeDesktopHealthProof(activeToken, challenge);
+        process.nextTick(() => {
+          const res = new EventEmitter();
+          res.statusCode = 200;
+          res.headers = { 'x-dsa-desktop-health-proof': proof };
+          res.resume = () => undefined;
+          callback(res);
+          res.emit('data', JSON.stringify({ status: 'ok' }));
+          res.emit('end');
+        });
+      } else {
+        process.nextTick(() => {
+          req.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+        });
+      }
+      return req;
+    },
+  };
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    browserWindow: FakeWindow,
+    net: fakeNet,
+    http: fakeHttp,
+    childProcess: {
+      spawn: (_cmd, args, options) => {
+        const portIndex = args.indexOf('--port');
+        const port = Number(args[portIndex + 1]);
+        spawnedPorts.push(port);
+        activeToken = options.env.DSA_DESKTOP_SESSION_TOKEN;
+
+        const proc = new EventEmitter();
+        proc.pid = 7000 + spawnedPorts.length;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+
+        if (port === 8000) {
+          // Emit exit immediately, then emit final stdout chunks + close AFTER
+          // waitForHealth aborts (~250ms) so waitForOutputDrain() is truly exercised.
+          process.nextTick(() => {
+            proc.exitCode = 1;
+            proc.emit('exit', 1, null);
+            setTimeout(() => {
+              proc.stdout.emit('data', Buffer.from('Failed to start FastAPI server: FastAPI port '));
+              proc.stdout.emit('data', Buffer.from('is not available: 127.0.0.1:8000\n'));
+              proc.emit('close', 1, null);
+            }, 290);
+          });
+        }
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+  t.after(() => mainModule.__setDesktopUpdateCheckerForTest(null));
+
+  await readyCallback();
+
+  assert.deepEqual(spawnedPorts, [8000, 8001]);
+  assert.equal(loadedUrls.length, 1);
+  assert.match(loadedUrls[0], /^http:\/\/127\.0\.0\.1:8001\//);
+});
+
+test('desktop startup does not retry next port on non-port backend failures', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-non-port-fail-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const spawnedPorts = [];
+  let readyCallback = null;
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: { set: async () => undefined },
+          webRequest: { onBeforeSendHeaders: () => undefined },
+        },
+      });
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL() { return Promise.resolve(); }
+    isDestroyed() { return false; }
+  }
+
+  const fakeNet = {
+    createConnection: () => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => { process.nextTick(() => server.emit('listening')); };
+      server.close = (cb) => { if (cb) cb(); };
+      return server;
+    },
+  };
+
+  const fakeHttp = {
+    get: () => {
+      const req = new EventEmitter();
+      req.setTimeout = () => undefined;
+      req.destroy = () => undefined;
+      process.nextTick(() => {
+        req.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return req;
+    },
+  };
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    browserWindow: FakeWindow,
+    net: fakeNet,
+    http: fakeHttp,
+    childProcess: {
+      spawn: (_cmd, args) => {
+        const portIndex = args.indexOf('--port');
+        spawnedPorts.push(Number(args[portIndex + 1]));
+        const proc = new EventEmitter();
+        proc.pid = 7100;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        process.nextTick(() => {
+          proc.stderr.emit('data', Buffer.from('ModuleNotFoundError: No module named fastapi\n'));
+          proc.exitCode = 1;
+          proc.emit('exit', 1, null);
+          proc.emit('close', 1, null);
+        });
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  await readyCallback();
+
+  assert.deepEqual(spawnedPorts, [8000]);
+});
+
+test('findAvailablePort treats ETIMEDOUT as busy, settles on silent close, and strips IPv6 brackets when binding', async (t) => {
+  const listenedHosts = [];
+  const fakeNet = {
+    createConnection: ({ port }) => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        if (port === 8000) {
+          socket.emit('error', Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }));
+        } else {
+          socket.emit('close');
+        }
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = (_port, host) => {
+        listenedHosts.push(host);
+        process.nextTick(() => server.emit('listening'));
+      };
+      server.close = (cb) => {
+        if (cb) cb();
+      };
+      return server;
+    },
+  };
+
+  const mainModule = loadMainModule(t, { platform: 'darwin', net: fakeNet });
+  const selected = await mainModule.findAvailablePort(8000, 8005, '[::1]');
+
+  assert.equal(selected, 8001);
+  assert.deepEqual(listenedHosts, ['::1']);
+});
+
+test('desktop startup does not spawn a port-conflict retry after before-quit fires during output drain', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-quit-during-retry-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const spawnedPorts = [];
+  let readyCallback = null;
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: { set: async () => undefined },
+          webRequest: { onBeforeSendHeaders: () => undefined },
+        },
+      });
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL() { return Promise.resolve(); }
+    isDestroyed() { return false; }
+  }
+
+  const fakeNet = {
+    createConnection: () => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => { process.nextTick(() => server.emit('listening')); };
+      server.close = (cb) => { if (cb) cb(); };
+      return server;
+    },
+  };
+
+  const fakeHttp = {
+    get: () => {
+      const req = new EventEmitter();
+      req.setTimeout = () => undefined;
+      req.destroy = () => undefined;
+      process.nextTick(() => {
+        req.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return req;
+    },
+  };
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    browserWindow: FakeWindow,
+    net: fakeNet,
+    http: fakeHttp,
+    childProcess: {
+      spawn: (_cmd, args) => {
+        const portIndex = args.indexOf('--port');
+        spawnedPorts.push(Number(args[portIndex + 1]));
+        const proc = new EventEmitter();
+        proc.pid = 7200;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        process.nextTick(() => {
+          proc.exitCode = 1;
+          proc.emit('exit', 1, null);
+          setTimeout(() => {
+            proc.stdout.emit('data', Buffer.from('FastAPI port is not available: 127.0.0.1:8000\n'));
+            void mainModule.handleAppBeforeQuit({});
+            proc.emit('close', 1, null);
+          }, 290);
+        });
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  await readyCallback();
+
+  assert.deepEqual(spawnedPorts, [8000]);
+});
+
+test('IPv6 bind hosts strip brackets in backend args while keeping bracketed IPv6 URLs', (t) => {
+  const mainModule = loadMainModule(t, { platform: 'darwin' });
+
+  assert.deepEqual(mainModule.buildBackendArgs({ host: '[::1]', port: 8000 }), [
+    '--serve-only',
+    '--host',
+    '::1',
+    '--port',
+    '8000',
+  ]);
+  assert.deepEqual(mainModule.buildBackendArgs({ host: '[::]', port: 8000 }), [
+    '--serve-only',
+    '--host',
+    '::',
+    '--port',
+    '8000',
+  ]);
+
+  const ipv6LoopbackConnect = mainModule.resolveDesktopConnectHost('[::1]');
+  const ipv6WildcardConnect = mainModule.resolveDesktopConnectHost('::');
+  assert.equal(ipv6LoopbackConnect, '::1');
+  assert.equal(ipv6WildcardConnect, '::1');
+  assert.equal(mainModule.buildBackendUrl(ipv6LoopbackConnect, 8000, '/api/health'), 'http://[::1]:8000/api/health');
+  assert.equal(mainModule.buildBackendUrl(ipv6WildcardConnect, 8000, '/api/health'), 'http://[::1]:8000/api/health');
+});
+
+test('findAvailablePort falls through to bind check on non-loopback probe timeout while skipping active peers', async (t) => {
+  const boundPorts = [];
+  const fakeNet = {
+    createConnection: ({ port }) => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        if (port === 8000) {
+          socket.emit('connect');
+        } else if (port === 8001) {
+          socket.emit('error', Object.assign(new Error('reset'), { code: 'ECONNRESET' }));
+        } else if (port === 8002) {
+          // Simulate Windows slow RST on a closed non-loopback local IP hitting timeout.
+          socket.emit('timeout');
+        } else {
+          socket.emit('error', Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }));
+        }
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = (port) => {
+        boundPorts.push(port);
+        process.nextTick(() => {
+          if (port === 8002) {
+            server.emit('error', Object.assign(new Error('in use'), { code: 'EADDRINUSE' }));
+          } else {
+            server.emit('listening');
+          }
+        });
+      };
+      server.close = (cb) => {
+        if (cb) cb();
+      };
+      return server;
+    },
+  };
+
+  const mainModule = loadMainModule(t, { platform: 'win32', net: fakeNet });
+  const selected = await mainModule.findAvailablePort(8000, 8005, '192.168.1.5');
+
+  assert.equal(selected, 8003);
+  // Active peers (8000/8001) were skipped without binding; timed-out non-loopback ports fell through to bind check.
+  assert.deepEqual(boundPorts, [8002, 8003]);
+});
+
+test('desktop startup retries next port on Uvicorn Address already in use and WinError 10048 races, but not bad bind host', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-uvicorn-race-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const spawnedPorts = [];
+  const loadedUrls = [];
+  let readyCallback = null;
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: { set: async () => undefined },
+          webRequest: { onBeforeSendHeaders: () => undefined },
+        },
+      });
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL(url) {
+      loadedUrls.push(url);
+      return Promise.resolve();
+    }
+    isDestroyed() { return false; }
+  }
+
+  const fakeNet = {
+    createConnection: () => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => { process.nextTick(() => server.emit('listening')); };
+      server.close = (cb) => { if (cb) cb(); };
+      return server;
+    },
+  };
+
+  let activeToken = '';
+  const fakeHttp = {
+    get: (url, options, callback) => {
+      const req = new EventEmitter();
+      req.setTimeout = () => undefined;
+      req.destroy = () => undefined;
+      const parsed = new URL(url);
+      if (Number(parsed.port) === 8002) {
+        const challenge = options.headers['X-DSA-Desktop-Challenge'];
+        const proof = mainModule.computeDesktopHealthProof(activeToken, challenge);
+        process.nextTick(() => {
+          const res = new EventEmitter();
+          res.statusCode = 200;
+          res.headers = { 'x-dsa-desktop-health-proof': proof };
+          res.resume = () => undefined;
+          callback(res);
+          res.emit('data', JSON.stringify({ status: 'ok' }));
+          res.emit('end');
+        });
+      } else {
+        process.nextTick(() => {
+          req.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+        });
+      }
+      return req;
+    },
+  };
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    browserWindow: FakeWindow,
+    net: fakeNet,
+    http: fakeHttp,
+    childProcess: {
+      spawn: (_cmd, args, options) => {
+        const port = Number(args[args.indexOf('--port') + 1]);
+        spawnedPorts.push(port);
+        activeToken = options.env.DSA_DESKTOP_SESSION_TOKEN;
+        const proc = new EventEmitter();
+        proc.pid = 7300 + spawnedPorts.length;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        if (port === 8000) {
+          process.nextTick(() => {
+            proc.stderr.emit(
+              'data',
+              Buffer.from("ERROR:    [Errno 48] error while attempting to bind on address ('127.0.0.1', 8000): address already in use\n")
+            );
+            proc.exitCode = 1;
+            proc.emit('exit', 1, null);
+            proc.emit('close', 1, null);
+          });
+        } else if (port === 8001) {
+          process.nextTick(() => {
+            proc.stderr.emit(
+              'data',
+              Buffer.from("ERROR:    [WinError 10048] error while attempting to bind on address ('127.0.0.1', 8001): only one usage of each socket address\n")
+            );
+            proc.exitCode = 1;
+            proc.emit('exit', 1, null);
+            proc.emit('close', 1, null);
+          });
+        }
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+  t.after(() => mainModule.__setDesktopUpdateCheckerForTest(null));
+
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput(
+      "ERROR:    [Errno 99] error while attempting to bind on address ('10.99.99.99', 8000): cannot assign requested address"
+    ),
+    false
+  );
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput('WARNING: upstream peer reported EADDRINUSE before ModuleNotFoundError'),
+    false
+  );
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput(
+      "ERROR:    [WinError 10048] error while attempting to bind on address ('127.0.0.1', 8000): 通常每个套接字地址(协议/网络地址/端口)只允许使用一次。"
+    ),
+    true
+  );
+
+  await readyCallback();
+
+  assert.deepEqual(spawnedPorts, [8000, 8001, 8002]);
+  assert.equal(loadedUrls.length, 1);
+  assert.match(loadedUrls[0], /^http:\/\/127\.0\.0\.1:8002\//);
+});
+
+test('macOS closing the last window during output drain or port probe cancels startup retry without before-quit', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-mac-window-close-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const spawnedPorts = [];
+  const appListeners = new Map();
+  let readyCallback = null;
+  let createdWindow = null;
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this._destroyed = false;
+      createdWindow = this;
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: { set: async () => undefined },
+          webRequest: { onBeforeSendHeaders: () => undefined },
+        },
+      });
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL() { return Promise.resolve(); }
+    isDestroyed() { return this._destroyed; }
+    closeForTest() {
+      this._destroyed = true;
+      this.emit('closed');
+      const onAllClosed = appListeners.get('window-all-closed');
+      if (onAllClosed) {
+        onAllClosed();
+      }
+    }
+  }
+
+  const fakeNet = {
+    createConnection: () => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => { process.nextTick(() => server.emit('listening')); };
+      server.close = (cb) => { if (cb) cb(); };
+      return server;
+    },
+  };
+
+  const fakeHttp = {
+    get: () => {
+      const req = new EventEmitter();
+      req.setTimeout = () => undefined;
+      req.destroy = () => undefined;
+      process.nextTick(() => {
+        req.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return req;
+    },
+  };
+
+  loadMainModule(t, {
+    platform: 'darwin',
+    browserWindow: FakeWindow,
+    net: fakeNet,
+    http: fakeHttp,
+    childProcess: {
+      spawn: (_cmd, args) => {
+        const port = Number(args[args.indexOf('--port') + 1]);
+        spawnedPorts.push(port);
+        const proc = new EventEmitter();
+        proc.pid = 7400 + spawnedPorts.length;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        process.nextTick(() => {
+          proc.exitCode = 1;
+          proc.emit('exit', 1, null);
+          setTimeout(() => {
+            proc.stdout.emit('data', Buffer.from('FastAPI port is not available: 127.0.0.1:8000\n'));
+            // Simulate macOS closing the last window during output drain without firing before-quit.
+            createdWindow.closeForTest();
+            proc.emit('close', 1, null);
+          }, 290);
+        });
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      on: (eventName, handler) => {
+        appListeners.set(eventName, handler);
+      },
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  await readyCallback();
+
+  assert.deepEqual(spawnedPorts, [8000]);
+});
+
+test('closing the window during manual retry stopBackend aborts before spawning an orphaned backend', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-retry-close-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const spawnedPorts = [];
+  const appListeners = new Map();
+  let readyCallback = null;
+  let activeWindow = null;
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this._destroyed = false;
+      activeWindow = this;
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: { set: async () => undefined },
+          webRequest: { onBeforeSendHeaders: () => undefined },
+        },
+      });
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL() { return Promise.resolve(); }
+    isDestroyed() { return this._destroyed; }
+    closeForTest() {
+      this._destroyed = true;
+      this.emit('closed');
+      const onAllClosed = appListeners.get('window-all-closed');
+      if (onAllClosed) onAllClosed();
+    }
+  }
+
+  const fakeNet = {
+    createConnection: () => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => { process.nextTick(() => server.emit('listening')); };
+      server.close = (cb) => { if (cb) cb(); };
+      return server;
+    },
+  };
+
+  const fakeHttp = {
+    get: () => {
+      const req = new EventEmitter();
+      req.setTimeout = () => undefined;
+      req.destroy = () => undefined;
+      process.nextTick(() => {
+        req.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return req;
+    },
+  };
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    browserWindow: FakeWindow,
+    net: fakeNet,
+    http: fakeHttp,
+    childProcess: {
+      spawn: (_cmd, args) => {
+        spawnedPorts.push(Number(args[args.indexOf('--port') + 1]));
+        const proc = new EventEmitter();
+        proc.pid = 7500 + spawnedPorts.length;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        process.nextTick(() => {
+          proc.stderr.emit('data', Buffer.from('ModuleNotFoundError: No module named fastapi\n'));
+          proc.exitCode = 1;
+          proc.emit('exit', 1, null);
+          proc.emit('close', 1, null);
+        });
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      on: (eventName, handler) => {
+        appListeners.set(eventName, handler);
+      },
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  // Initial startup fails on port 8000 -> enters ERROR state.
+  await readyCallback();
+  assert.deepEqual(spawnedPorts, [8000]);
+
+  // Simulate a lingering previous backend whose stopBackend() takes 30ms; close window mid-stop.
+  const lingeringBackend = new EventEmitter();
+  lingeringBackend.pid = 7599;
+  lingeringBackend.exitCode = null;
+  lingeringBackend.signalCode = null;
+  lingeringBackend.kill = () => {
+    setTimeout(() => {
+      activeWindow.closeForTest();
+      lingeringBackend.exitCode = 0;
+      lingeringBackend.emit('exit', 0, null);
+    }, 30);
+  };
+  mainModule.__setBackendProcessForTest(lingeringBackend);
+  t.after(() => mainModule.__setBackendProcessForTest(null));
+
+  const retryHandler = mainModule.__getIpcMainHandler('desktop:retry-startup');
+  await retryHandler();
+
+  assert.deepEqual(spawnedPorts, [8000]);
+});
+
+test('macOS activate reopening a window while an aborted startup unwinds drains pending startup and loads UI', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-mac-reopen-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const spawnedPorts = [];
+  const loadedUrls = [];
+  const probedPorts = [];
+  const boundPorts = [];
+  const appListeners = new Map();
+  const openWindows = [];
+  let readyCallback = null;
+  let releaseFirstProbe = null;
+  let probeCallCount = 0;
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this._destroyed = false;
+      openWindows.push(this);
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: { set: async () => undefined },
+          webRequest: { onBeforeSendHeaders: () => undefined },
+        },
+      });
+    }
+    static getAllWindows() {
+      return openWindows.filter((win) => !win.isDestroyed());
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL(url) {
+      loadedUrls.push(url);
+      return Promise.resolve();
+    }
+    isDestroyed() { return this._destroyed; }
+    closeForTest() {
+      this._destroyed = true;
+      this.emit('closed');
+      const onAllClosed = appListeners.get('window-all-closed');
+      if (onAllClosed) onAllClosed();
+    }
+  }
+
+  const fakeNet = {
+    createConnection: ({ port }) => {
+      probeCallCount += 1;
+      probedPorts.push(port);
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      if (probeCallCount === 1) {
+        // Hold window A's port 8000 probe open, then report port 8000 occupied after window A closes
+        // to verify run A immediately stops scanning 8001..8100 instead of probing remaining ports.
+        releaseFirstProbe = () => {
+          socket.emit('connect');
+        };
+      } else {
+        process.nextTick(() => {
+          socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+        });
+      }
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = (port) => {
+        boundPorts.push(port);
+        process.nextTick(() => server.emit('listening'));
+      };
+      server.close = (cb) => { if (cb) cb(); };
+      return server;
+    },
+  };
+
+  let activeToken = '';
+  const fakeHttp = {
+    get: (_url, options, callback) => {
+      const req = new EventEmitter();
+      req.setTimeout = () => undefined;
+      req.destroy = () => undefined;
+      const challenge = options.headers['X-DSA-Desktop-Challenge'];
+      const proof = mainModule.computeDesktopHealthProof(activeToken, challenge);
+      process.nextTick(() => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.headers = { 'x-dsa-desktop-health-proof': proof };
+        res.resume = () => undefined;
+        callback(res);
+        res.emit('data', JSON.stringify({ status: 'ok' }));
+        res.emit('end');
+      });
+      return req;
+    },
+  };
+
+  const mainModule = loadMainModule(t, {
+    platform: 'darwin',
+    browserWindow: FakeWindow,
+    net: fakeNet,
+    http: fakeHttp,
+    childProcess: {
+      spawn: (_cmd, args, options) => {
+        const port = Number(args[args.indexOf('--port') + 1]);
+        spawnedPorts.push(port);
+        activeToken = options.env.DSA_DESKTOP_SESSION_TOKEN;
+        const proc = new EventEmitter();
+        proc.pid = 7600 + spawnedPorts.length;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      on: (eventName, handler) => {
+        appListeners.set(eventName, handler);
+      },
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+  t.after(() => mainModule.__setDesktopUpdateCheckerForTest(null));
+
+  // Start window A; wait until run A is blocked inside findAvailablePort().
+  const firstStartPromise = readyCallback();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(typeof releaseFirstProbe, 'function');
+
+  // Close window A and immediately click Dock icon (activate) while run A is still unwinding.
+  openWindows[0].closeForTest();
+  const activateHandler = appListeners.get('activate');
+  assert.equal(typeof activateHandler, 'function');
+  activateHandler();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // Release window A's probe so run A unwinds and drains pending startup for window B.
+  releaseFirstProbe();
+  await firstStartPromise;
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  assert.equal(openWindows.length, 2);
+  // Window A aborted right after port 8000 without scanning 8001..8100; window B then probed & bound 8000.
+  assert.deepEqual(probedPorts, [8000, 8000]);
+  assert.deepEqual(boundPorts, [8000]);
+  assert.deepEqual(spawnedPorts, [8000]);
+  assert.equal(loadedUrls.length, 1);
+  assert.match(loadedUrls[0], /^http:\/\/127\.0\.0\.1:8000\//);
+  const finalState = await mainModule.__getIpcMainHandler('desktop:get-startup-state')();
+  assert.equal(finalState.stage, mainModule.STARTUP_STAGE.READY);
+});
+
+test('hasBackendPortConflictOutput matches non-English Windows Errno 10048 while rejecting non-conflict bind errors', (t) => {
+  const mainModule = loadMainModule(t, { platform: 'win32' });
+
+  // Python 3.10 on German Windows formats secondary Uvicorn bind conflict as [Errno 10048] + German text.
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput(
+      "ERROR:    [Errno 10048] error while attempting to bind on address ('127.0.0.1', 8000): normalerweise darf jede socketadresse (protokoll, netzwerkadresse oder anschluss) nur jeweils einmal verwendet werden"
+    ),
+    true
+  );
+  // Non-English POSIX [Errno 48] / [Errno 98] Uvicorn bind conflicts.
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput(
+      "ERROR:    [Errno 98] error while attempting to bind on address ('127.0.0.1', 8000): die adresse wird bereits verwendet"
+    ),
+    true
+  );
+  // German Windows [Errno 10049] (WSAEADDRNOTAVAIL) must NOT be treated as a port conflict.
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput(
+      "ERROR:    [Errno 10049] error while attempting to bind on address ('192.0.2.1', 8000): die angeforderte adresse ist in diesem kontext ungültig"
+    ),
+    false
+  );
+  // Hostname resolution / EADDRNOTAVAIL failures from main.py (or legacy-wrapped lines) must NOT trigger port retry.
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput(
+      'Failed to start FastAPI server: FastAPI server failed to bind ipv6-only.invalid:8000: [Errno -2] Name or service not known'
+    ),
+    false
+  );
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput(
+      'FastAPI port is not available: ipv6-only.invalid:8000 ([Errno -2] Name or service not known)'
+    ),
+    false
+  );
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput(
+      'FastAPI port is not available: 192.0.2.1:8000 ([WinError 10049] The requested address is not valid in its context)'
+    ),
+    false
+  );
+  // Earlier unrelated socket conflict on another port or overridden by terminal non-conflict FastAPI failure must return false.
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput(
+      [
+        '[Errno 98] Address already in use (metrics 127.0.0.1:9999)',
+        'Failed to start FastAPI server: FastAPI server failed to bind 127.0.0.1:8000: [Errno 13] Permission denied',
+      ].join('\n'),
+      { port: 8000 }
+    ),
+    false
+  );
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput(
+      [
+        '[Errno 98] Address already in use',
+        'Failed to start FastAPI server: FastAPI server failed to bind 127.0.0.1:8000: [Errno 13] Permission denied',
+      ].join('\n')
+    ),
+    false
+  );
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput(
+      '[Errno 98] Address already in use (metrics 127.0.0.1:9999)',
+      { port: 8000 }
+    ),
+    false
+  );
+  // Timestamped main.py conflict log with bare IPv6 host:port still correlates port 8000 properly.
+  assert.equal(
+    mainModule.hasBackendPortConflictOutput(
+      '2026-12-21 00:38:42 | main | ERROR | main.py:2468 | Failed to start FastAPI server: FastAPI port is not available: ::1:8000',
+      { port: 8000 }
+    ),
+    true
+  );
+});
+
+test('desktop startup does not latch portUnavailable on split-chunk non-conflict errors or unrelated port errors, and preserves conflict context when remaining range is exhausted', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-chunk-precedence-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const spawnedPorts = [];
+  let readyCallback = null;
+  let scenario = 'split_non_conflict';
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: { set: async () => undefined },
+          webRequest: { onBeforeSendHeaders: () => undefined },
+        },
+      });
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL() { return Promise.resolve(); }
+    isDestroyed() { return false; }
+  }
+
+  const fakeNet = {
+    createConnection: ({ port }) => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        if (scenario === 'exhaust_after_conflict' && (port < 8099 || port === 8100)) {
+          socket.emit('connect');
+        } else {
+          socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+        }
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = () => { process.nextTick(() => server.emit('listening')); };
+      server.close = (cb) => { if (cb) cb(); };
+      return server;
+    },
+  };
+
+  const fakeHttp = {
+    get: () => {
+      const req = new EventEmitter();
+      req.setTimeout = () => undefined;
+      req.destroy = () => undefined;
+      process.nextTick(() => {
+        req.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return req;
+    },
+  };
+
+  const mainModule = loadMainModule(t, {
+    platform: 'linux',
+    browserWindow: FakeWindow,
+    net: fakeNet,
+    http: fakeHttp,
+    childProcess: {
+      spawn: (_cmd, args) => {
+        const port = Number(args[args.indexOf('--port') + 1]);
+        spawnedPorts.push(port);
+        const proc = new EventEmitter();
+        proc.pid = 7900 + spawnedPorts.length;
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        process.nextTick(() => {
+          if (scenario === 'split_non_conflict') {
+            // Chunk 1 looks like FastAPI port conflict prefix; Chunk 2 finishes the line with gaierror.
+            proc.stderr.emit('data', Buffer.from('FastAPI port is not available: badhost:8000 '));
+            proc.stderr.emit('data', Buffer.from('([Errno -2] Name or service not known)\n'));
+          } else if (scenario === 'unrelated_then_terminal_non_conflict') {
+            proc.stderr.emit('data', Buffer.from('[Errno 98] Address already in use (metrics 127.0.0.1:9999)\n'));
+            proc.stderr.emit(
+              'data',
+              Buffer.from('Failed to start FastAPI server: FastAPI server failed to bind 127.0.0.1:8000: [Errno 13] Permission denied\n')
+            );
+          } else if (scenario === 'exhaust_after_conflict') {
+            // Also verify EOF without trailing newline still flushes properly on close.
+            proc.stderr.emit('data', Buffer.from('FastAPI port is not available: 127.0.0.1:8099'));
+          }
+          proc.exitCode = 1;
+          proc.emit('exit', 1, null);
+          proc.emit('close', 1, null);
+        });
+        return proc;
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  // 1. Split-chunk non-conflict error must fail fast on attempt 1.
+  await readyCallback();
+  assert.deepEqual(spawnedPorts, [8000]);
+
+  // 2. Unrelated [Errno 98] followed by terminal non-conflict FastAPI failure must fail fast on attempt 1.
+  spawnedPorts.length = 0;
+  scenario = 'unrelated_then_terminal_non_conflict';
+  const retryHandler = mainModule.__getIpcMainHandler('desktop:retry-startup');
+  await retryHandler();
+  assert.deepEqual(spawnedPorts, [8000]);
+
+  // 3. Conflict on 8099 followed by occupied 8100 preserves prior conflict attempt & range in diagnostic error.
+  spawnedPorts.length = 0;
+  scenario = 'exhaust_after_conflict';
+  await retryHandler();
+  assert.deepEqual(spawnedPorts, [8099]);
+  const exhaustedState = await mainModule.__getIpcMainHandler('desktop:get-startup-state')();
+  assert.equal(exhaustedState.stage, mainModule.STARTUP_STAGE.ERROR);
+  assert.match(
+    String(exhaustedState.error || ''),
+    /Backend port conflict persisted after 1 attempt\(s\) \(last port 8099, no available port in remaining range 8100-8100 of 8000-8100\)/
+  );
+});
+
+test('findAvailablePort honors shouldAbort immediately without scanning remaining ports', async (t) => {
+  const probedPorts = [];
+  let shouldAbortFlag = false;
+
+  const fakeNet = {
+    createConnection: ({ port }) => {
+      probedPorts.push(port);
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        if (port === 8001) {
+          shouldAbortFlag = true;
+        }
+        socket.emit('connect');
+      });
+      return socket;
+    },
+    createServer: () => {
+      throw new Error('createServer must not be called after abort');
+    },
+  };
+
+  const mainModule = loadMainModule(t, { platform: 'win32', net: fakeNet });
+
+  const abortedResult = await mainModule.findAvailablePort(8000, 8100, '127.0.0.1', {
+    shouldAbort: () => shouldAbortFlag,
+  });
+  assert.equal(abortedResult, null);
+  assert.deepEqual(probedPorts, [8000, 8001]);
+});
+
+test('findAvailablePort fails fast on unassignable bind hosts and file descriptor exhaustion', async (t) => {
+  const boundPorts = [];
+  let simulatedCode = 'EADDRNOTAVAIL';
+  const unassignableNet = {
+    createConnection: () => {
+      const socket = new EventEmitter();
+      socket.setTimeout = () => undefined;
+      socket.destroy = () => undefined;
+      process.nextTick(() => {
+        socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+      });
+      return socket;
+    },
+    createServer: () => {
+      const server = new EventEmitter();
+      server.listen = (port, host) => {
+        boundPorts.push({ port, host });
+        process.nextTick(() => {
+          server.emit('error', Object.assign(new Error(`bind failed (${simulatedCode})`), { code: simulatedCode }));
+        });
+      };
+      server.close = (cb) => { if (cb) cb(); };
+      return server;
+    },
+  };
+  const failFastModule = loadMainModule(t, { platform: 'win32', net: unassignableNet });
+
+  await assert.rejects(
+    () => failFastModule.findAvailablePort(8000, 8100, '192.0.2.1'),
+    /Cannot bind backend host 192\.0\.2\.1/
+  );
+  assert.deepEqual(boundPorts, [{ port: 8000, host: '192.0.2.1' }]);
+
+  boundPorts.length = 0;
+  simulatedCode = 'EMFILE';
+  await assert.rejects(
+    () => failFastModule.findAvailablePort(8000, 8100, '127.0.0.1'),
+    /Port availability check failed on 127\.0\.0\.1:8000/
+  );
+  assert.deepEqual(boundPorts, [{ port: 8000, host: '127.0.0.1' }]);
+});
+
+function resolveTestPythonBinary() {
+  const isHostWindows = path.sep === '\\' || process.env.OS === 'Windows_NT';
+  const candidates = [
+    process.env.DSA_PYTHON,
+    ...(isHostWindows ? ['python', 'python3'] : ['python3', 'python']),
+  ].filter(Boolean);
+  for (const bin of candidates) {
+    try {
+      execFileSync(bin, ['-c', 'import sys; assert sys.version_info >= (3, 10)'], {
+        stdio: 'pipe',
+        windowsHide: true,
+      });
+      return bin;
+    } catch (_error) {
+    }
+  }
+  return null;
+}
+
+function canImportRealMainAndUvicorn(pythonBin, repoRoot) {
+  if (!pythonBin) {
+    return false;
+  }
+  try {
+    execFileSync(pythonBin, ['-c', 'import main, uvicorn'], {
+      cwd: repoRoot,
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+    return true;
+  } catch (_error) {
+    return false;
+  }
+}
+
+function writeRealPythonBackendHarness(harnessPath) {
+  fs.writeFileSync(
+    harnessPath,
+    [
+      'import argparse, ast, asyncio, errno, hashlib, hmac, inspect, json, logging, os, socket, sys, time, types',
+      'from pathlib import Path',
+      '',
+      'repo_root = Path(os.environ["DSA_TEST_REPO_ROOT"])',
+      'initial_desktop_token = os.environ.get("DSA_DESKTOP_SESSION_TOKEN", "")',
+      'sys.path.insert(0, str(repo_root))',
+      '',
+      'def _build_health_asgi_app():',
+      '    async def app(scope, receive, send):',
+      '        if scope["type"] == "lifespan":',
+      '            while True:',
+      '                msg = await receive()',
+      '                if msg["type"] == "lifespan.startup":',
+      '                    await send({"type": "lifespan.startup.complete"})',
+      '                elif msg["type"] == "lifespan.shutdown":',
+      '                    await send({"type": "lifespan.shutdown.complete"})',
+      '                    return',
+      '            return',
+      '        headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])}',
+      '        challenge = headers.get("x-dsa-desktop-challenge", "")',
+      '        token = initial_desktop_token or os.environ.get("DSA_DESKTOP_SESSION_TOKEN", "")',
+      '        proof = hmac.new(token.encode("utf-8"), f"dsa-desktop-health-v1:{challenge}".encode("utf-8"), hashlib.sha256).hexdigest() if (token and challenge) else ""',
+      '        resp_headers = [(b"content-type", b"application/json")]',
+      '        if proof:',
+      '            resp_headers.append((b"x-dsa-desktop-health-proof", proof.encode("ascii")))',
+      '        await send({"type": "http.response.start", "status": 200, "headers": resp_headers})',
+      '        await send({"type": "http.response.body", "body": b"{\\"status\\":\\"ok\\"}"})',
+      '    return app',
+      '',
+      'def _install_api_app_stubs():',
+      '    api_pkg = types.ModuleType("api")',
+      '    api_app_mod = types.ModuleType("api.app")',
+      '    api_app_mod.app = _build_health_asgi_app()',
+      '    api_mw_pkg = types.ModuleType("api.middlewares")',
+      '    api_sec_mod = types.ModuleType("api.middlewares.security_guard")',
+      '    api_sec_mod.uvicorn_proxy_kwargs = lambda: {}',
+      '    sys.modules["api"] = api_pkg',
+      '    sys.modules["api.app"] = api_app_mod',
+      '    sys.modules["api.middlewares"] = api_mw_pkg',
+      '    sys.modules["api.middlewares.security_guard"] = api_sec_mod',
+      '',
+      'def _install_stdlib_uvicorn_fallback():',
+      '    uv_mod = types.ModuleType("uvicorn")',
+      '    class Config:',
+      '        def __init__(self, app, host="127.0.0.1", port=8000, log_level="info", **kwargs):',
+      '            self.app = app',
+      '            self.host = host',
+      '            self.port = port',
+      '            self.log_level = log_level',
+      '        def configure_logging(self):',
+      '            lvl = getattr(logging, str(self.log_level or "INFO").upper(), logging.INFO)',
+      '            logging.getLogger("uvicorn.error").setLevel(lvl)',
+      '    class Server:',
+      '        def __init__(self, config):',
+      '            self.config = config',
+      '            self.started = False',
+      '            self.should_exit = False',
+      '            self._servers = []',
+      '        async def startup(self, sockets=None):',
+      '            self.config.configure_logging()',
+      '            async def _handle(reader, writer):',
+      '                try:',
+      '                    raw = await reader.readuntil(b"\\r\\n\\r\\n")',
+      '                    lines = raw.decode("latin1").split("\\r\\n")',
+      '                    hdrs = []',
+      '                    for line in lines[1:]:',
+      '                        if ":" in line:',
+      '                            k, v = line.split(":", 1)',
+      '                            hdrs.append((k.strip().encode("latin1"), v.strip().encode("latin1")))',
+      '                    sent = []',
+      '                    async def send(ev):',
+      '                        sent.append(ev)',
+      '                    async def receive():',
+      '                        return {"type": "http.request", "body": b""}',
+      '                    await self.config.app({"type": "http", "headers": hdrs}, receive, send)',
+      '                    start_ev = next(e for e in sent if e["type"] == "http.response.start")',
+      '                    body_ev = next(e for e in sent if e["type"] == "http.response.body")',
+      '                    body = body_ev.get("body", b"")',
+      '                    out = [f"HTTP/1.1 {start_ev[\'status\']} OK\\r\\nContent-Length: {len(body)}\\r\\nConnection: close\\r\\n".encode("latin1")]',
+      '                    for hk, hv in start_ev.get("headers", []):',
+      '                        out.append(hk + b": " + hv + b"\\r\\n")',
+      '                    out.append(b"\\r\\n" + body)',
+      '                    writer.write(b"".join(out))',
+      '                    await writer.drain()',
+      '                finally:',
+      '                    writer.close()',
+      '            try:',
+      '                srv = await asyncio.start_server(_handle, host=self.config.host, port=self.config.port)',
+      '            except OSError as exc:',
+      '                logging.getLogger("uvicorn.error").error(exc)',
+      '                sys.exit(1)',
+      '            self._servers.append(srv)',
+      '            self.started = True',
+      '        async def serve(self, sockets=None):',
+      '            await self.startup(sockets=sockets)',
+      '            while not self.should_exit:',
+      '                await asyncio.sleep(0.05)',
+      '        def run(self, sockets=None):',
+      '            asyncio.run(self.serve(sockets=sockets))',
+      '    uv_mod.Config = Config',
+      '    uv_mod.Server = Server',
+      '    sys.modules["uvicorn"] = uv_mod',
+      '',
+      'def _load_ast_fallback_module():',
+      '    _install_stdlib_uvicorn_fallback()',
+      '    _install_api_app_stubs()',
+      '    src_text = (repo_root / "main.py").read_text(encoding="utf-8")',
+      '    tree = ast.parse(src_text, filename=str(repo_root / "main.py"))',
+      '    wanted_consts = {"_ADDRESS_IN_USE_ERRNOS", "_SKIPPABLE_MULTI_TARGET_BIND_ERRNOS"}',
+      '    wanted_funcs = {"_has_local_tcp_conflict", "_is_address_in_use_error", "_is_skippable_multi_target_bind_error", "_probe_api_server_bind", "_has_active_console_error_handler", "start_api_server"}',
+      '    selected = []',
+      '    for node in tree.body:',
+      '        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in wanted_consts:',
+      '            selected.append(node)',
+      '        elif isinstance(node, ast.FunctionDef) and node.name in wanted_funcs:',
+      '            selected.append(node)',
+      '    mod = types.ModuleType("dsa_main_ast")',
+      '    mod.__dict__.update({"errno": errno, "inspect": inspect, "logging": logging, "socket": socket, "sys": sys, "time": time, "Config": object, "logger": logging.getLogger("main")})',
+      '    sub_tree = ast.Module(body=selected, type_ignores=[])',
+      '    ast.fix_missing_locations(sub_tree)',
+      '    exec(compile(sub_tree, str(repo_root / "main.py"), "exec"), mod.__dict__)',
+      '    return mod',
+      '',
+      'def main_entry():',
+      '    parser = argparse.ArgumentParser()',
+      '    parser.add_argument("--serve-only", action="store_true")',
+      '    parser.add_argument("--host", default="127.0.0.1")',
+      '    parser.add_argument("--port", type=int, required=True)',
+      '    args, _ = parser.parse_known_args()',
+      '    state_path = Path(os.environ["DSA_TEST_STATE_FILE"])',
+      '    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {"attempt": 0}',
+      '    state["attempt"] += 1',
+      '    state_path.write_text(json.dumps(state), encoding="utf-8")',
+      '    mode = os.environ.get("DSA_TEST_HARNESS_MODE", "conflict_chain")',
+      '    force_stdlib = os.environ.get("DSA_TEST_FORCE_STDLIB_UVICORN") == "1"',
+      '    blocker = None',
+      '    try:',
+      '        target_host = "nonexistent-host.invalid" if mode == "bad_bind_host" else args.host',
+      '        if mode == "conflict_chain" and state["attempt"] == 1:',
+      '            candidate = socket.socket(socket.AF_INET, socket.SOCK_STREAM)',
+      '            try:',
+      '                candidate.bind((target_host, args.port))',
+      '                candidate.listen(1)',
+      '                blocker = candidate',
+      '            except OSError:',
+      '                candidate.close()',
+      '        if not force_stdlib:',
+      '            _install_api_app_stubs()',
+      '            import uvicorn  # noqa: F401 - require real installed uvicorn in full CLI test',
+      '            import main as dsa_main',
+      '            dsa_main.prepare_webui_frontend_assets = lambda: True',
+      '            orig_setup = dsa_main._setup_runtime_logging',
+      '            def _setup_with_critical_console(*s_args, **s_kwargs):',
+      '                orig_setup(*s_args, **s_kwargs)',
+      '                if os.environ.get("DSA_TEST_SUPPRESS_CONSOLE_ERROR") == "1":',
+      '                    for handler in logging.getLogger().handlers:',
+      '                        handler.setLevel(logging.CRITICAL)',
+      '            dsa_main._setup_runtime_logging = _setup_with_critical_console',
+      '            if mode == "bad_bind_host":',
+      '                host_idx = sys.argv.index("--host")',
+      '                sys.argv[host_idx + 1] = target_host',
+      '            elif mode == "conflict_chain" and state["attempt"] == 2:',
+      '                orig_probe = dsa_main._probe_api_server_bind',
+      '                def _probe_then_steal(h, p):',
+      '                    nonlocal blocker',
+      '                    orig_probe(h, p)',
+      '                    candidate = socket.socket(socket.AF_INET, socket.SOCK_STREAM)',
+      '                    try:',
+      '                        if sys.platform == "win32":',
+      '                            candidate.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)',
+      '                            h = "0.0.0.0"',
+      '                        candidate.bind((h, p))',
+      '                        candidate.listen(1)',
+      '                        blocker = candidate',
+      '                    except OSError:',
+      '                        candidate.close()',
+      '                dsa_main._probe_api_server_bind = _probe_then_steal',
+      '            return dsa_main.main()',
+      '',
+      '        dsa_ast = _load_ast_fallback_module()',
+      '        root_logger = logging.getLogger()',
+      '        root_logger.handlers.clear()',
+      '        root_logger.setLevel(logging.CRITICAL)',
+      '        cfg = types.SimpleNamespace(log_level=os.environ.get("LOG_LEVEL", "CRITICAL"))',
+      '        if mode == "conflict_chain" and state["attempt"] == 2:',
+      '            orig_probe = dsa_ast._probe_api_server_bind',
+      '            def _probe_then_steal_ast(h, p):',
+      '                nonlocal blocker',
+      '                orig_probe(h, p)',
+      '                candidate = socket.socket(socket.AF_INET, socket.SOCK_STREAM)',
+      '                try:',
+      '                    candidate.bind((h, p))',
+      '                    candidate.listen(1)',
+      '                    blocker = candidate',
+      '                except OSError:',
+      '                    candidate.close()',
+      '            dsa_ast._probe_api_server_bind = _probe_then_steal_ast',
+      '        try:',
+      '            dsa_ast.start_api_server(host=target_host, port=args.port, config=cfg)',
+      '        except Exception as exc:',
+      '            msg = f"Failed to start FastAPI server: {exc}"',
+      '            if not dsa_ast._has_active_console_error_handler(logging.getLogger("main")):',
+      '                sys.stderr.write(f"ERROR: {msg}\\n")',
+      '                sys.stderr.flush()',
+      '            return 1',
+      '        while True:',
+      '            time.sleep(0.2)',
+      '    finally:',
+      '        if blocker is not None:',
+      '            blocker.close()',
+      '',
+      'if __name__ == "__main__":',
+      '    sys.exit(main_entry())',
+    ].join('\n'),
+    'utf-8'
+  );
+}
+
+test('real main.py CLI + Uvicorn startup retries pre-bind and LOG_LEVEL=CRITICAL secondary bind conflicts via stderr fallback', async (t) => {
+  const pythonBin = resolveTestPythonBinary();
+  const repoRoot = path.resolve(__dirname, '..', '..', '..');
+  if (!canImportRealMainAndUvicorn(pythonBin, repoRoot)) {
+    t.skip('Full Python backend dependencies (main + uvicorn) are not installed in this Node-only environment');
+    return;
+  }
+
+  const realChildProcess = require('node:child_process');
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-real-cli-conflict-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  fs.writeFileSync(path.join(userDataDir, '.env'), 'LOG_LEVEL=CRITICAL\n', 'utf-8');
+
+  const stateFile = path.join(tempRoot, 'attempt_state.json');
+  const harnessPath = path.join(tempRoot, 'real_backend_harness.py');
+  writeRealPythonBackendHarness(harnessPath);
+
+  let activeWindow = null;
+  class TrackingWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.loadedUrls = [];
+      activeWindow = this;
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: { set: async () => undefined },
+          webRequest: { onBeforeSendHeaders: () => undefined },
+        },
+      });
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL(url) {
+      this.loadedUrls.push(url);
+      return Promise.resolve();
+    }
+    isDestroyed() { return false; }
+  }
+
+  const conflictSpawnedPorts = [];
+  let readyCallback = null;
+  const mainModule = loadMainModule(t, {
+    platform: process.platform,
+    browserWindow: TrackingWindow,
+    childProcess: {
+      ...realChildProcess,
+      spawn: (cmd, args, options) => {
+        // Windows stopBackend also spawns taskkill. Only replace backend launches.
+        if (cmd === 'taskkill') return realChildProcess.spawn(cmd, args, options);
+        const serveOnlyIdx = args.indexOf('--serve-only');
+        const portIdx = args.indexOf('--port');
+        conflictSpawnedPorts.push(Number(args[portIdx + 1]));
+        const forwardArgs = ['-X', 'utf8', harnessPath, ...args.slice(serveOnlyIdx)];
+        return realChildProcess.spawn(pythonBin, forwardArgs, {
+          ...options,
+          env: {
+            ...options.env,
+            DSA_TEST_REPO_ROOT: repoRoot,
+            DSA_TEST_STATE_FILE: stateFile,
+            DSA_TEST_HARNESS_MODE: 'conflict_chain',
+            DSA_TEST_SUPPRESS_CONSOLE_ERROR: '1',
+          },
+        });
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+  t.after(async () => {
+    mainModule.__setDesktopUpdateCheckerForTest(null);
+    await mainModule.stopBackend();
+  });
+
+  await readyCallback();
+
+  assert.equal(conflictSpawnedPorts.length, 3);
+  assert.ok(
+    conflictSpawnedPorts[0] < conflictSpawnedPorts[1] &&
+      conflictSpawnedPorts[1] < conflictSpawnedPorts[2],
+    `expected strictly increasing ports across retries, got ${JSON.stringify(conflictSpawnedPorts)}`
+  );
+  const readyState = await mainModule.__getIpcMainHandler('desktop:get-startup-state')();
+  assert.equal(readyState.stage, mainModule.STARTUP_STAGE.READY);
+  assert.equal(readyState.port, conflictSpawnedPorts[2]);
+  assert.equal(activeWindow.loadedUrls.length, 1);
+  assert.ok(activeWindow.loadedUrls[0].startsWith(`http://127.0.0.1:${conflictSpawnedPorts[2]}/`));
+  await mainModule.stopBackend();
+});
+
+test('real main.py CLI startup fails fast on address resolution errors without port retries', async (t) => {
+  const pythonBin = resolveTestPythonBinary();
+  const repoRoot = path.resolve(__dirname, '..', '..', '..');
+  if (!canImportRealMainAndUvicorn(pythonBin, repoRoot)) {
+    t.skip('Full Python backend dependencies (main + uvicorn) are not installed in this Node-only environment');
+    return;
+  }
+
+  const realChildProcess = require('node:child_process');
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-real-cli-badhost-'));
+  const badHostUserData = path.join(tempRoot, 'userDataBadHost');
+  fs.mkdirSync(badHostUserData, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  fs.writeFileSync(path.join(badHostUserData, '.env'), 'LOG_LEVEL=CRITICAL\n', 'utf-8');
+
+  const badHostStateFile = path.join(tempRoot, 'bad_host_state.json');
+  const harnessPath = path.join(tempRoot, 'real_backend_harness.py');
+  writeRealPythonBackendHarness(harnessPath);
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: { set: async () => undefined },
+          webRequest: { onBeforeSendHeaders: () => undefined },
+        },
+      });
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL() { return Promise.resolve(); }
+    isDestroyed() { return false; }
+  }
+
+  const badHostSpawnedPorts = [];
+  let badHostReady = null;
+  const badHostModule = loadMainModule(t, {
+    platform: process.platform,
+    browserWindow: FakeWindow,
+    childProcess: {
+      ...realChildProcess,
+      spawn: (cmd, args, options) => {
+        // Windows stopBackend also spawns taskkill. Only replace backend launches.
+        if (cmd === 'taskkill') return realChildProcess.spawn(cmd, args, options);
+        const serveOnlyIdx = args.indexOf('--serve-only');
+        const portIdx = args.indexOf('--port');
+        badHostSpawnedPorts.push(Number(args[portIdx + 1]));
+        const forwardArgs = ['-X', 'utf8', harnessPath, ...args.slice(serveOnlyIdx)];
+        return realChildProcess.spawn(pythonBin, forwardArgs, {
+          ...options,
+          env: {
+            ...options.env,
+            DSA_TEST_REPO_ROOT: repoRoot,
+            DSA_TEST_STATE_FILE: badHostStateFile,
+            DSA_TEST_HARNESS_MODE: 'bad_bind_host',
+            DSA_TEST_SUPPRESS_CONSOLE_ERROR: '1',
+          },
+        });
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => badHostUserData,
+      whenReady: () => ({
+        then: (cb) => {
+          badHostReady = cb;
+        },
+      }),
+    },
+  });
+  t.after(async () => {
+    await badHostModule.stopBackend();
+  });
+
+  await badHostReady();
+
+  assert.equal(badHostSpawnedPorts.length, 1);
+  const errorState = await badHostModule.__getIpcMainHandler('desktop:get-startup-state')();
+  assert.equal(errorState.stage, badHostModule.STARTUP_STAGE.ERROR);
+  assert.doesNotMatch(String(errorState.error || ''), /Backend port conflict persisted/);
+});
+
+test('bare-Python stdlib fallback exercises AST-extracted start_api_server conflicts and bad-host fail-fast for Node-only CI', async (t) => {
+  const pythonBin = resolveTestPythonBinary();
+  assert.ok(pythonBin, 'python >= 3.10 is required for bare-Python stdlib port conflict test');
+
+  const realChildProcess = require('node:child_process');
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsa-desktop-bare-py-conflict-'));
+  const userDataDir = path.join(tempRoot, 'userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  fs.writeFileSync(path.join(userDataDir, '.env'), 'LOG_LEVEL=CRITICAL\n', 'utf-8');
+
+  const repoRoot = path.resolve(__dirname, '..', '..', '..');
+  const stateFile = path.join(tempRoot, 'attempt_state.json');
+  const harnessPath = path.join(tempRoot, 'real_backend_harness.py');
+  writeRealPythonBackendHarness(harnessPath);
+
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.loadedUrls = [];
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => '',
+        setWindowOpenHandler: () => undefined,
+        send: () => undefined,
+        session: {
+          cookies: { set: async () => undefined },
+          webRequest: { onBeforeSendHeaders: () => undefined },
+        },
+      });
+    }
+    loadFile() { return Promise.resolve(); }
+    loadURL(url) {
+      this.loadedUrls.push(url);
+      return Promise.resolve();
+    }
+    isDestroyed() { return false; }
+  }
+
+  const conflictSpawnedPorts = [];
+  let readyCallback = null;
+  const mainModule = loadMainModule(t, {
+    platform: process.platform,
+    browserWindow: FakeWindow,
+    childProcess: {
+      ...realChildProcess,
+      spawn: (cmd, args, options) => {
+        // Windows stopBackend also spawns taskkill. Only replace backend launches.
+        if (cmd === 'taskkill') return realChildProcess.spawn(cmd, args, options);
+        const serveOnlyIdx = args.indexOf('--serve-only');
+        const portIdx = args.indexOf('--port');
+        conflictSpawnedPorts.push(Number(args[portIdx + 1]));
+        const forwardArgs = ['-X', 'utf8', harnessPath, ...args.slice(serveOnlyIdx)];
+        return realChildProcess.spawn(pythonBin, forwardArgs, {
+          ...options,
+          env: {
+            ...options.env,
+            DSA_TEST_REPO_ROOT: repoRoot,
+            DSA_TEST_STATE_FILE: stateFile,
+            DSA_TEST_HARNESS_MODE: 'conflict_chain',
+            DSA_TEST_FORCE_STDLIB_UVICORN: '1',
+          },
+        });
+      },
+    },
+    app: {
+      isPackaged: false,
+      getVersion: () => '3.36.0',
+      getPath: () => userDataDir,
+      whenReady: () => ({
+        then: (cb) => {
+          readyCallback = cb;
+        },
+      }),
+    },
+  });
+
+  mainModule.__setDesktopUpdateCheckerForTest(async ({ currentVersion }) => ({
+    status: mainModule.UPDATE_STATUS.UP_TO_DATE,
+    currentVersion,
+  }));
+  t.after(async () => {
+    mainModule.__setDesktopUpdateCheckerForTest(null);
+    await mainModule.stopBackend();
+  });
+
+  await readyCallback();
+
+  assert.equal(conflictSpawnedPorts.length, 3);
+  const readyState = await mainModule.__getIpcMainHandler('desktop:get-startup-state')();
+  assert.equal(readyState.stage, mainModule.STARTUP_STAGE.READY);
+  assert.equal(readyState.port, conflictSpawnedPorts[2]);
+  await mainModule.stopBackend();
 });

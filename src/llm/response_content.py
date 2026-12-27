@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import re
 
-_THINK_OPEN_TAG = "<think>"
-_THINK_CLOSE_TAG = "</think>"
+_THINK_WRAPPER = re.compile(r"^<(think|reasoning)>.*?</\1>", re.IGNORECASE | re.DOTALL)
 
 
 def strip_leading_think_wrapper(value: str) -> str:
-    """Remove one complete leading ``<think>`` wrapper from a response.
+    """Remove complete leading think or Bedrock Runtime reasoning blocks.
 
     The match is deliberately anchored at the start of the response.  This
     keeps literal ``<think>`` markup inside a JSON string or ordinary answer
@@ -17,12 +17,6 @@ def strip_leading_think_wrapper(value: str) -> str:
     """
 
     text = str(value or "").strip()
-    lowered = text.lower()
-    if not lowered.startswith(_THINK_OPEN_TAG):
-        return text
-
-    close_index = lowered.find(_THINK_CLOSE_TAG, len(_THINK_OPEN_TAG))
-    if close_index < 0:
-        return text
-
-    return text[close_index + len(_THINK_CLOSE_TAG):].strip()
+    while match := _THINK_WRAPPER.match(text):
+        text = text[match.end():].lstrip()
+    return text

@@ -12,6 +12,7 @@ import requests
 
 from src.config import Config
 from src.formatters import chunk_content_by_max_words, markdown_to_plain_text
+from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 
 
 logger = logging.getLogger(__name__)
@@ -147,7 +148,12 @@ class PushoverSender:
                     return False
             else:
                 logger.error(f"Pushover request failed: HTTP {response.status_code}")
-                logger.debug(f"Response body: {response.text}")
+                logger.debug(
+                    "Response body: %s",
+                    sanitize_webhook_log_text(
+                        api_url, response.text, response=response, extra_secrets=(api_token, user_key), max_len=300
+                    ),
+                )
                 return False
                 
         except Exception as e:

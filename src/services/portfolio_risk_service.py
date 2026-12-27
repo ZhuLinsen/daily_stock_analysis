@@ -7,6 +7,7 @@ import logging
 import math
 import time
 from datetime import date, timedelta
+from fractions import Fraction
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -60,6 +61,7 @@ class PortfolioRiskService:
             as_of=as_of_date,
             cost_method=cost_method,
             include_realtime=include_realtime,
+            unrounded_prices=True,
         )
 
         thresholds = {
@@ -586,9 +588,9 @@ class PortfolioRiskService:
 
     @staticmethod
     def _build_stop_loss(snapshot: Dict[str, Any], thresholds: Dict[str, Any]) -> Dict[str, Any]:
-        stop_loss_pct = float(thresholds["stop_loss_alert_pct"])
-        near_ratio = float(thresholds["stop_loss_near_ratio"])
-        near_threshold = stop_loss_pct * near_ratio
+        # Compare exact ratios before rounding either the unit cost or the loss.
+        stop_loss_pct = Fraction(str(thresholds["stop_loss_alert_pct"]))
+        near_threshold = stop_loss_pct * Fraction(str(thresholds["stop_loss_near_ratio"]))
 
         warnings: List[Dict[str, Any]] = []
         evaluated_count = 0
@@ -596,32 +598,31 @@ class PortfolioRiskService:
         unavailable_symbols: List[str] = []
         for account in snapshot.get("accounts", []):
             for pos in account.get("positions", []):
-                raw_avg_cost_val = pos.get("_raw_avg_cost")
-                try:
-                    avg_cost = float(
-                        raw_avg_cost_val
-                        if raw_avg_cost_val is not None
-                        else (pos.get("avg_cost", 0.0) or 0.0)
-                    )
-                except (TypeError, ValueError):
-                    continue
-                if math.isfinite(avg_cost) and avg_cost == 0.0:
+                raw_avg_cost = pos.get("avg_cost")
+                cost: Optional[Fraction] = None
+                if isinstance(raw_avg_cost, Fraction):
+                    cost = raw_avg_cost
+                else:
+                    try:
+                        parsed_avg = float(raw_avg_cost or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    if not math.isfinite(parsed_avg):
+                        continue
+                    cost = Fraction(str(parsed_avg))
+                if cost == 0:
                     try:
                         total_cost = float(pos.get("total_cost", 0.0) or 0.0)
                         qty = float(pos.get("quantity", 0.0) or 0.0)
                     except (TypeError, ValueError):
                         total_cost, qty = 0.0, 0.0
                     if math.isfinite(total_cost) and math.isfinite(qty) and total_cost > 0 and qty > 0:
-                        avg_cost = total_cost / qty
-                if not math.isfinite(avg_cost) or avg_cost <= 0:
+                        cost = Fraction(str(total_cost)) / Fraction(str(qty))
+                if cost <= 0:
                     continue
 
                 price_available = pos.get("price_available")
-                raw_last_price = (
-                    pos.get("_raw_last_price")
-                    if pos.get("_raw_last_price") is not None
-                    else pos.get("last_price")
-                )
+                raw_last_price = pos.get("last_price")
                 parsed_price: Optional[float] = None
                 if raw_last_price is not None:
                     try:
@@ -645,24 +646,29 @@ class PortfolioRiskService:
 
                 evaluated_count += 1
                 last_price = parsed_price
-                loss_pct = max(0.0, (avg_cost - last_price) / avg_cost * 100.0)
+                loss_pct = max(Fraction(0), (cost - Fraction(str(last_price))) * 100 / cost)
                 if loss_pct < near_threshold:
                     continue
-                rounded_warn_avg_cost = round(avg_cost, 8)
+                avg_cost_float = float(cost)
+                rounded_warn_avg_cost = round(avg_cost_float, 8)
                 rounded_warn_last_price = round(last_price, 8)
                 warnings.append(
                     {
                         "account_id": account.get("account_id"),
                         "symbol": pos.get("symbol"),
-                        "avg_cost": rounded_warn_avg_cost if rounded_warn_avg_cost > 0 else avg_cost,
+                        "avg_cost": rounded_warn_avg_cost if rounded_warn_avg_cost > 0 else avg_cost_float,
                         "last_price": rounded_warn_last_price if rounded_warn_last_price > 0 else last_price,
-                        "loss_pct": round(loss_pct, 4),
-                        "near_threshold_pct": round(near_threshold, 4),
-                        "is_triggered": bool(loss_pct >= stop_loss_pct),
+                        "loss_pct": loss_pct,
+                        "near_threshold_pct": round(float(near_threshold), 4),
+                        "is_triggered": loss_pct >= stop_loss_pct,
                     }
                 )
 
+        # Rank before rounding so a tied display value cannot displace a breach.
         warnings.sort(key=lambda item: item["loss_pct"], reverse=True)
+        items = warnings[:20]
+        for item in items:
+            item["loss_pct"] = round(float(item["loss_pct"]), 4)
         return {
             "near_alert": len(warnings) > 0,
             "triggered_count": sum(1 for item in warnings if item["is_triggered"]),
@@ -670,5 +676,5 @@ class PortfolioRiskService:
             "evaluated_count": evaluated_count,
             "unavailable_count": unavailable_count,
             "unavailable_symbols": unavailable_symbols[:20],
-            "items": warnings[:20],
+            "items": items,
         }

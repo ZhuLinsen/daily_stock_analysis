@@ -22,9 +22,11 @@ import re
 from typing import Any, Dict, Iterable, Iterator, Mapping, Optional, Tuple, Union
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from src.llm.bedrock_wire import Route as BedrockRoute, split_api_prefix
 from src.llm.native_types import (
     DeploymentSpec,
     NativeBadRequestError,
+    NativeConfigError,
     Unsupported,
     extract_client_overrides,
     has_header_case_insensitive,
@@ -49,8 +51,6 @@ NATIVE_PROTOCOLS: frozenset[str] = frozenset(
 # Users configure an OpenAI-compatible endpoint or relay (LLM_CHANNELS=custom) instead.
 GATEWAY_REQUIRED_PROVIDERS: frozenset[str] = frozenset(
     {
-        "bedrock",
-        "bedrock_mantle",
         "sagemaker",
         "sagemaker_chat",
         "sagemaker_nova",
@@ -69,11 +69,14 @@ NATIVE_AZURE_WIRE_PROVIDERS: frozenset[str] = frozenset({"azure", "azure_ai"})
 # Native Cohere OpenAI-compatibility provider prefixes.
 NATIVE_COHERE_WIRE_PROVIDERS: frozenset[str] = frozenset({"cohere", "cohere_chat"})
 
+BEDROCK_PROVIDERS = frozenset({"bedrock", "bedrock_mantle"})
+
 # Canonical wire prefixes that speak native OpenAI-compatible wire protocol.
 # NEVER includes org/vendor namespace prefixes such as qwen, glm, zhipu, ark,
 # siliconflow, google, or claude (R1, R4, R9).
 NATIVE_OPENAI_WIRE_PROVIDERS: frozenset[str] = frozenset(
     {
+        *BEDROCK_PROVIDERS,
         "openai",
         "openai_compatible",
         "openai_like",
@@ -377,6 +380,8 @@ PROVIDER_ENV_BASES: Dict[str, Tuple[str, ...]] = {
 
 # Standard provider env API key lookup order (R3).
 PROVIDER_ENV_KEYS: Dict[str, Tuple[str, ...]] = {
+    "bedrock": ("AWS_BEARER_TOKEN_BEDROCK",),
+    "bedrock_mantle": ("AWS_BEARER_TOKEN_BEDROCK",),
     "openai": ("OPENAI_API_KEY",),
     "anthropic": ("ANTHROPIC_API_KEY",),
     "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
@@ -1146,7 +1151,47 @@ def _detect_protocol_from_api_base(api_base: str) -> Optional[str]:
     return "openai_chat"
 
 
+def _bedrock_channel_declares(model: str) -> bool:
+    """A skipped channel still owns its native aliases, even with no deployments."""
+    from src.config import normalize_llm_channel_model, parse_env_bool
+
+    for name in _get_env("LLM_CHANNELS").split(","):
+        prefix = f"LLM_{name.strip().upper()}"
+        if not name.strip() or not parse_env_bool(_get_env(f"{prefix}_ENABLED"), default=True):
+            continue
+        if model not in (m.strip() for m in _get_env(f"{prefix}_MODELS").split(",")):
+            continue
+        # A relay's bedrock/... wire ID belongs to a different local alias.
+        if normalize_llm_channel_model(
+            model, _get_env(f"{prefix}_PROTOCOL"), _get_env(f"{prefix}_BASE_URL"),
+        ) == model:
+            return True
+    return False
+
+
+def _bedrock_region_base(provider: str) -> str:
+    region = _get_env("AWS_REGION").strip() or _get_env("AWS_DEFAULT_REGION").strip()
+    if not re.fullmatch(r"[a-z]{2}(?:-[a-z]+)+-\d+", region):
+        return ""
+    if provider == "bedrock_mantle":
+        return f"https://bedrock-mantle.{region}.api.aws/v1"
+    return f"https://bedrock-runtime.{region}.amazonaws.com/openai/v1"
+
+
+def _bedrock_base_matches(provider: str, base: str) -> bool:
+    # Restrict the AWS bearer key to the selected service, even when a
+    # channel supplies an explicit base or a vendor-specific env override.
+    pattern = (
+        r"https://bedrock-mantle\.[a-z0-9-]+\.api\.aws/(?:openai/)?v1"
+        if provider == "bedrock_mantle"
+        else r"https://bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com/openai/v1"
+    )
+    return re.fullmatch(pattern, base.rstrip("/")) is not None
+
+
 def _resolve_provider_env_base(provider: str) -> str:
+    if provider in BEDROCK_PROVIDERS:
+        return _bedrock_region_base(provider)
     env_names = list(PROVIDER_ENV_BASES.get(provider, ()))
     if provider and re.fullmatch(r"[a-z0-9_]+", provider):
         generic_env = f"{provider.upper()}_API_BASE"
@@ -1302,6 +1347,9 @@ def _resolve_wire_model(
     if not remainder_clean:
         return model
 
+    if prefix_l == effective_provider and prefix_l in BEDROCK_PROVIDERS:
+        return remainder_clean
+
     # Hugging Face Inference Providers legacy LiteLLM format:
     # huggingface/<provider>/<org>/<model> -> <org>/<model>:<provider> on router.huggingface.co/v1.
     if prefix_l == "huggingface":
@@ -1341,7 +1389,7 @@ def _resolve_wire_model(
         return remainder_clean
 
     # Never strip org prefixes (Qwen/, deepseek-ai/, zhipu/, glm/, ark/, siliconflow/, google/, claude/).
-    del effective_provider, has_custom_api_base
+    del has_custom_api_base
     return model
 
 
@@ -1543,23 +1591,41 @@ def resolve_deployment(
                 ),
                 model=raw_model,
             )
-        if candidate_prov in GATEWAY_REQUIRED_PROVIDERS:
-            if candidate_prov.startswith("sagemaker"):
-                detail = (
-                    f"Direct AWS IAM '{candidate_prov}' is not built-in. Configure an OpenAI-compatible "
-                    "endpoint or relay via LLM_CHANNELS=custom (LLM_CUSTOM_BASE_URL, "
-                    "LLM_CUSTOM_API_KEY, LLM_CUSTOM_MODELS)."
+        if candidate_prov in BEDROCK_PROVIDERS:
+            if (
+                not explicit_api_base
+                and raw_params.get("api_key") is None
+                and _bedrock_channel_declares(raw_model)
+            ):
+                return Unsupported(
+                    reason="invalid_deployment_param",
+                    provider=candidate_prov,
+                    detail="Fix the enabled Bedrock channel before using this alias. "
+                    "Its region, API and credentials cannot be inherited from the host.",
+                    model=raw_model,
                 )
-            else:
-                detail = (
-                    f"Direct AWS IAM '{candidate_prov}' is not built-in. Configure an OpenAI-compatible "
-                    "endpoint or relay via LLM_CHANNELS=custom (LLM_CUSTOM_BASE_URL, "
-                    "LLM_CUSTOM_API_KEY, LLM_CUSTOM_MODELS)."
-                )
+            base = explicit_api_base or _bedrock_region_base(candidate_prov)
+            if _bedrock_base_matches(candidate_prov, base):
+                continue
             return Unsupported(
                 reason="unsupported_provider_requires_gateway",
                 provider=candidate_prov,
-                detail=detail,
+                detail=(
+                    "Set AWS_REGION and AWS_BEARER_TOKEN_BEDROCK or supply a regional Bedrock "
+                    "base URL and API key. For IAM enable BEDROCK_USE_AWS_CREDENTIALS or use "
+                    "LLM_CHANNELS=custom with LLM_CUSTOM_BASE_URL."
+                ),
+                model=raw_model,
+            )
+        if candidate_prov in GATEWAY_REQUIRED_PROVIDERS:
+            return Unsupported(
+                reason="unsupported_provider_requires_gateway",
+                provider=candidate_prov,
+                detail=(
+                    f"Direct AWS IAM '{candidate_prov}' is not built-in. Configure an OpenAI-compatible "
+                    "endpoint or relay via LLM_CHANNELS=custom (LLM_CUSTOM_BASE_URL, "
+                    "LLM_CUSTOM_API_KEY, LLM_CUSTOM_MODELS)."
+                ),
                 model=raw_model,
             )
 
@@ -2177,7 +2243,9 @@ def resolve_deployment(
             protocol = "openai_chat"
 
     # Determine canonical effective provider for default base/env key/telemetry lookup.
-    if eff_custom_provider:
+    if model_prefix in BEDROCK_PROVIDERS:
+        effective_provider = model_prefix
+    elif eff_custom_provider:
         effective_provider = eff_custom_provider
     elif enc_provider:
         effective_provider = enc_provider
@@ -2203,6 +2271,13 @@ def resolve_deployment(
     # R2 Fail-Closed Endpoint Resolution
     # ------------------------------------------------------------
     env_base = _resolve_provider_env_base(effective_provider)
+    if effective_provider in BEDROCK_PROVIDERS and protocol not in {"openai_chat", "openai_responses"}:
+        return Unsupported(
+            reason="endpoint_surface_mismatch",
+            provider=effective_provider,
+            detail="Choose the openai channel and use the Bedrock model prefix to select the AWS API.",
+            model=raw_model,
+        )
     if explicit_api_base:
         resolved_base = explicit_api_base
         base_source = "explicit"
@@ -2307,6 +2382,14 @@ def resolve_deployment(
             endpoint_url = resolve_anthropic_endpoint_url(resolved_base)
         elif protocol == "gemini":
             endpoint_url = resolve_gemini_endpoint_url(resolved_base, wire_model, stream=False)
+        elif effective_provider in BEDROCK_PROVIDERS:
+            route = BedrockRoute(resolved_base, wire_model, responses=protocol == "openai_responses")
+            endpoint_url = route.url(False)
+            if route.api == "responses":
+                # Both configuration styles use the native Responses serializer and decoders.
+                protocol = "openai_responses"
+                eff_surface = "responses"
+                wire_model = route.model
         elif effective_provider in NATIVE_AZURE_WIRE_PROVIDERS:
             endpoint_url = resolve_azure_endpoint_url(
                 resolved_base,
@@ -2322,7 +2405,7 @@ def resolve_deployment(
                 protocol,
                 provider=effective_provider,
             )
-    except ValueError as exc:
+    except (ValueError, NativeConfigError) as exc:
         err_reason = (
             "conflicting_api_version"
             if "Conflicting Azure api-version" in str(exc)
@@ -2537,6 +2620,20 @@ def resolve_deployment(
             resolved_headers,
             endpoint_url,
         )
+        # Ambient credentials require an explicit operator opt-in. Restrict
+        # signing to the configured AWS origin and never use it for UI probes.
+        if (
+            effective_provider in BEDROCK_PROVIDERS
+            and not auth_header_name
+            and not effective_api_key
+            and not disable_env_expansion
+            and not explicit_empty_key
+            and raw_api_key_unresolved is None
+            and _get_env("BEDROCK_USE_AWS_CREDENTIALS").strip().lower() in {"1", "true", "yes"}
+            and env_base and target_origin == url_origin(env_base)
+        ):
+            auth_mode = "bedrock_sigv4"
+            auth_header_name = "Authorization"
 
     return DeploymentSpec(
         alias=resolved_alias,
@@ -2568,10 +2665,14 @@ def _infer_entry_wire_protocol(
     fallback_model: str,
 ) -> str:
     """Resolve the effective wire protocol for one deployment entry or bare model string."""
+    resolved = resolve_deployment(dict(entry) if entry is not None else fallback_model)
+    if isinstance(resolved, DeploymentSpec):
+        # Agent history must retain signed Claude blocks until the AWS serializer runs.
+        if resolved.provider in BEDROCK_PROVIDERS and resolved.protocol == "openai_chat":
+            if BedrockRoute(resolved.api_base, resolved.wire_model).uses_anthropic_messages:
+                return "anthropic"
+        return resolved.protocol
     if entry is not None:
-        resolved = resolve_deployment(dict(entry))
-        if isinstance(resolved, DeploymentSpec):
-            return resolved.protocol
         raw_params = (
             dict(entry.get("litellm_params") or {})
             if isinstance(entry.get("litellm_params"), Mapping)
@@ -2584,9 +2685,6 @@ def _infer_entry_wire_protocol(
         )
         raw_model = str(raw_params.get("model") or fallback_model).strip()
     else:
-        resolved = resolve_deployment(fallback_model)
-        if isinstance(resolved, DeploymentSpec):
-            return resolved.protocol
         raw_params = {}
         raw_info = {}
         raw_model = fallback_model
@@ -2646,6 +2744,8 @@ def _infer_entry_wire_protocol(
     if norm_wp is not None and not norm_wp.startswith("__invalid__:"):
         return norm_wp
 
+    if model_prefix in BEDROCK_PROVIDERS and split_api_prefix(raw_model.split("/", 1)[1])[0] == "responses":
+        return "openai_responses"
     if eff_surface == "responses":
         return "openai_responses"
     if eff_surface == "chat_completions":
@@ -2746,7 +2846,7 @@ def check_deployment_auth_readiness(spec: DeploymentSpec) -> Optional[Tuple[str,
         return None
     if str(spec.api_key or "").strip():
         return None
-    if spec.auth_mode in {"vertex_adc", "azure_default_credential"}:
+    if spec.auth_mode in {"vertex_adc", "azure_default_credential", "bedrock_sigv4"}:
         return None
     if str(spec.auth_header_name or "").strip():
         return None

@@ -261,7 +261,7 @@ def _evaluate_rsi(stock_code: str, params: Dict[str, Any], df: pd.DataFrame) -> 
     period = int(params["period"])
     threshold = float(params["threshold"])
     direction = str(params["direction"])
-    rsi = wilder_rsi(df["close"], period, fill_warmup=False)
+    rsi = wilder_rsi(df["close"], period, fill_warmup=False, threshold=threshold)
     latest = _latest_timestamp(df)
     prev_value, curr_value = float(rsi.iloc[-2]), float(rsi.iloc[-1])
     if not all(isfinite(value) for value in (prev_value, curr_value)):
@@ -406,6 +406,8 @@ def _int_in_range(value: Any, field_name: str, *, default: int, minimum: int = 2
 
 
 def _finite_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"invalid {field_name}: {value}")
     try:
         number = float(value)
     except (TypeError, ValueError) as exc:

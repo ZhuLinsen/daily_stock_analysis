@@ -17,6 +17,7 @@ import uuid
 
 from src.llm.generation_params import is_minimax_m4_model
 from src.llm.native_resolve import (
+    BEDROCK_PROVIDERS,
     is_official_openai_url,
     resolve_env_reference,
     resolve_openai_endpoint_url,
@@ -26,6 +27,7 @@ from src.llm.native_types import (
     NativeAPIError,
     NativeChoice,
     NativeCompletionResponse,
+    NativeConfigError,
     NativeFunctionCall,
     NativeIncompleteStreamError,
     NativeMessage,
@@ -39,6 +41,7 @@ from src.llm.native_types import (
     parse_strict_bool,
 )
 from src.llm.sse import SSEStreamState, iter_sse_json_events
+from src.llm.bedrock_wire import Route as BedrockRoute, Stream as BedrockStream
 
 _CHAT_COMPLETIONS_OPTIONAL_KEYS = (
     "temperature",
@@ -793,7 +796,7 @@ def build_chat_completions_payload(
         "max_tokens" in body
         and "max_completion_tokens" not in body
         and provider not in {"azure", "azure_ai"}
-        and _uses_max_completion_tokens(wire_model)
+        and (provider in BEDROCK_PROVIDERS or _uses_max_completion_tokens(wire_model))
     ):
         body["max_completion_tokens"] = body.pop("max_tokens")
 
@@ -936,6 +939,7 @@ def parse_chat_completion_response(
             content=msg_raw.get("content") if isinstance(msg_raw, Mapping) else None,
             tool_calls=tool_calls,
             reasoning_content=reasoning,
+            provider_blocks=msg_raw.get("provider_blocks") if provider in BEDROCK_PROVIDERS else None,
             content_blocks=msg_content_blocks,
         )
         choices.append(
@@ -1002,6 +1006,7 @@ def parse_chat_completion_stream_chunk(
             content=raw_delta.get("content") if isinstance(raw_delta, Mapping) else None,
             tool_calls=tool_calls,
             reasoning_content=reasoning,
+            provider_blocks=raw_delta.get("provider_blocks") if provider in BEDROCK_PROVIDERS else None,
         )
         choices.append(
             NativeChoice(
@@ -2648,6 +2653,31 @@ def prepare_openai_request(
     for param in omit_set:
         payload.pop(param, None)
 
+    if entry.provider in BEDROCK_PROVIDERS:
+        if entry.auth_mode != "bedrock_sigv4" and not has_header_case_insensitive(headers, "authorization"):
+            raise NativeConfigError(
+                "Provide a Bedrock channel key or configure direct inference with AWS credentials.",
+                provider=entry.provider, error_code="missing_credentials",
+            )
+        route = BedrockRoute(entry.api_base, entry.wire_model, responses=entry.protocol == "openai_responses")
+        if stream:
+            route.stream_decoder()
+        url = route.url(stream)
+        if entry.protocol == "openai_responses":
+            # The native Responses adapter already owns the payload and both decoders.
+            payload.update(model=route.model, store=False)
+        else:
+            if route.uses_anthropic_messages:
+                # The Chat sanitizer strips the signed blocks required on tool continuation.
+                payload["messages"] = messages
+            payload = route.payload(payload)
+            token = None
+            if route.api == "messages":
+                for name in list(headers):
+                    if name.lower() == "authorization":
+                        token = headers.pop(name).removeprefix("Bearer ")
+            headers.update(route.headers(token, stream))
+
     return url, headers, payload, req_timeout
 
 
@@ -2665,12 +2695,26 @@ def parse_openai_response(
             endpoint_url=entry.endpoint_url or entry.api_base or "",
             secrets=secrets,
         )
+    if entry.provider in BEDROCK_PROVIDERS:
+        check_in_band_json_error(payload, provider=entry.provider, secrets=secrets)
+        payload = BedrockRoute(entry.api_base, entry.wire_model).completion(dict(payload))
     return parse_chat_completion_response(
         payload,
         default_model=entry.wire_model,
         provider=entry.provider or "openai",
         secrets=secrets,
     )
+
+
+def _bedrock_stream_chunks(
+    entry: DeploymentSpec, chunks: Iterable[bytes], secrets: Iterable[str],
+    cancel_check: Optional[Callable[[], None]],
+) -> Iterator[NativeStreamChunk]:
+    decoder = BedrockStream(BedrockRoute(entry.api_base, entry.wire_model))
+    for data in decoder.decode(chunks, secrets=secrets, cancel_check=cancel_check):
+        part = parse_chat_completion_stream_chunk(data, provider=entry.provider, secrets=secrets)
+        if part is not None:
+            yield part
 
 
 def iter_openai_stream_chunks(
@@ -2689,6 +2733,8 @@ def iter_openai_stream_chunks(
             secrets=secrets,
             cancel_check=cancel_check,
         )
+    if entry.provider in BEDROCK_PROVIDERS:
+        return _bedrock_stream_chunks(entry, byte_chunks, secrets, cancel_check)
     return _iter_chat_stream_chunks(
         byte_chunks,
         default_model=entry.wire_model,

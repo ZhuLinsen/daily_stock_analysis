@@ -22,7 +22,7 @@ from __future__ import annotations
 import re
 import unittest
 from datetime import date, datetime, timezone
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from src.analyzer import AnalysisResult
 from src.config import Config
@@ -774,7 +774,7 @@ class PipelineBatchFailureIsolationTestCase(unittest.TestCase):
         # unsupported target was removed from every provider request first.
         supported_codes = codes[1:]
         pipeline.fetcher_manager.prefetch_daily_klines.assert_called_once_with(
-            supported_codes, days=30
+            supported_codes, days=30, end_date=ANY
         )
         pipeline.fetcher_manager.prefetch_realtime_quotes.assert_called_once_with(
             supported_codes

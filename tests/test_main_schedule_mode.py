@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Regression tests for scheduled mode stock selection behavior."""
 
+import errno
 import json
 import logging
 import os
@@ -492,6 +493,377 @@ class MainScheduleModeTestCase(unittest.TestCase):
         self.assertIsNotNone(_CompatServer.instance)
         self.assertTrue(callable(_CompatServer.instance.install_signal_handlers))
         self.assertTrue(_CompatServer.instance.started)
+
+    def test_start_api_server_distinguishes_non_conflict_bind_errors_and_supports_ipv6_only_hostnames(self) -> None:
+        config = self._make_config(log_level="INFO")
+
+        # 1. Hostname resolution failure (socket.gaierror) must NOT be reported as port unavailable.
+        with patch(
+            "socket.getaddrinfo",
+            side_effect=socket.gaierror(-2, "Name or service not known"),
+        ), patch("threading.Thread") as thread_cls:
+            with self.assertRaises(RuntimeError) as gai_exc:
+                main.start_api_server("nonexistent-host.invalid", 8000, config)
+        self.assertIn("FastAPI server failed to bind nonexistent-host.invalid:8000", str(gai_exc.exception))
+        self.assertNotIn("FastAPI port is not available", str(gai_exc.exception))
+        thread_cls.assert_not_called()
+
+        # 2. Unassignable local address (EADDRNOTAVAIL / WinError 10049) must NOT be reported as port unavailable.
+        for non_conflict_err in (
+            OSError(errno.EADDRNOTAVAIL, "Cannot assign requested address"),
+            OSError(10049, "The requested address is not valid in its context"),
+        ):
+            class _UnassignableSocket:
+                def __init__(self, err: OSError) -> None:
+                    self._err = err
+
+                def bind(self, address) -> None:
+                    raise self._err
+
+                def close(self) -> None:
+                    pass
+
+            with patch(
+                "socket.socket",
+                return_value=_UnassignableSocket(non_conflict_err),
+            ), patch("threading.Thread") as thread_cls:
+                with self.assertRaises(RuntimeError) as addr_exc:
+                    main.start_api_server("192.0.2.1", 8000, config)
+            self.assertIn("FastAPI server failed to bind 192.0.2.1:8000", str(addr_exc.exception))
+            self.assertNotIn("FastAPI port is not available", str(addr_exc.exception))
+            thread_cls.assert_not_called()
+
+        # 3. IPv6-only hostname without ":" in host string resolves via getaddrinfo to AF_INET6 cleanly.
+        recorded_sockets: list[tuple[int, int, object]] = []
+
+        class _RecordingIpv6Socket:
+            def __init__(self, af: int, socktype: int) -> None:
+                self._af = af
+                self._socktype = socktype
+
+            def setsockopt(self, *args) -> None:
+                return None
+
+            def bind(self, address) -> None:
+                recorded_sockets.append((self._af, self._socktype, address))
+
+            def close(self) -> None:
+                return None
+
+        with patch(
+            "socket.getaddrinfo",
+            return_value=[(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd00::2", 8000, 0, 0))],
+        ), patch("socket.socket", side_effect=_RecordingIpv6Socket):
+            main._probe_api_server_bind("ipv6-only.local", 8000)
+
+        self.assertEqual(
+            recorded_sockets,
+            [(socket.AF_INET6, socket.SOCK_STREAM, ("fd00::2", 8000, 0, 0))],
+        )
+
+        # 4. Multi-address host (e.g. localhost in IPv4-only Docker where ::1 raises EADDRNOTAVAIL)
+        # succeeds in either address order when at least one address binds, fails with bind error if
+        # all addresses are unavailable, and still fails immediately on EADDRINUSE or EACCES.
+        dual_targets_v6_first = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 8000, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 8000)),
+        ]
+        dual_targets_v4_first = list(reversed(dual_targets_v6_first))
+
+        for addr_order in (dual_targets_v6_first, dual_targets_v4_first):
+            events: list[tuple[str, int, object]] = []
+
+            class _DualStackProbeSocket:
+                def __init__(self, af: int, socktype: int) -> None:
+                    self._af = af
+
+                def setsockopt(self, *args) -> None:
+                    return None
+
+                def bind(self, address) -> None:
+                    if self._af == socket.AF_INET6:
+                        raise OSError(errno.EADDRNOTAVAIL, "Cannot assign requested address")
+                    events.append(("bound", self._af, address))
+
+                def close(self) -> None:
+                    events.append(("closed", self._af, None))
+
+            with patch("socket.getaddrinfo", return_value=addr_order), patch(
+                "socket.socket", side_effect=_DualStackProbeSocket
+            ):
+                retained = main._probe_api_server_bind("localhost", 8000)
+                self.assertEqual(len(retained), 1)
+                self.assertNotIn(("closed", socket.AF_INET, None), events)
+                retained[0].close()
+
+            self.assertIn(("bound", socket.AF_INET, ("127.0.0.1", 8000)), events)
+            self.assertEqual(events.count(("closed", socket.AF_INET6, None)), 1)
+            self.assertEqual(events.count(("closed", socket.AF_INET, None)), 1)
+
+        class _AllUnavailableSocket:
+            def __init__(self, af: int, socktype: int) -> None:
+                self._af = af
+
+            def setsockopt(self, *args) -> None:
+                return None
+
+            def bind(self, address) -> None:
+                raise OSError(errno.EADDRNOTAVAIL, "Cannot assign requested address")
+
+            def close(self) -> None:
+                return None
+
+        with patch("socket.getaddrinfo", return_value=dual_targets_v6_first), patch(
+            "socket.socket", side_effect=_AllUnavailableSocket
+        ):
+            with self.assertRaises(RuntimeError) as all_unavail_exc:
+                main._probe_api_server_bind("localhost", 8000)
+        self.assertIn("FastAPI server failed to bind localhost:8000", str(all_unavail_exc.exception))
+        self.assertNotIn("FastAPI port is not available", str(all_unavail_exc.exception))
+
+        class _V6UnavailV4BusySocket:
+            def __init__(self, af: int, socktype: int) -> None:
+                self._af = af
+
+            def setsockopt(self, *args) -> None:
+                return None
+
+            def bind(self, address) -> None:
+                if self._af == socket.AF_INET6:
+                    raise OSError(errno.EADDRNOTAVAIL, "Cannot assign requested address")
+                raise OSError(errno.EADDRINUSE, "Address already in use")
+
+            def close(self) -> None:
+                return None
+
+        with patch("socket.getaddrinfo", return_value=dual_targets_v6_first), patch(
+            "socket.socket", side_effect=_V6UnavailV4BusySocket
+        ):
+            with self.assertRaises(RuntimeError) as busy_exc:
+                main._probe_api_server_bind("localhost", 8000)
+        self.assertEqual(str(busy_exc.exception), "FastAPI port is not available: localhost:8000")
+
+    def test_partial_resolution_passes_only_bound_sockets_to_real_uvicorn(self) -> None:
+        import threading
+        import uvicorn
+
+        # Reject an unusable address, then let Uvicorn start a real IPv4 listener.
+        # Resolving the original hostname a second time must not be necessary.
+        resolved = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::1", 0, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0)),
+        ]
+        listening = []
+        done = threading.Event()
+
+        class OneShotServer(uvicorn.Server):
+            async def main_loop(self):
+                for server in self.servers:
+                    for sock in server.sockets:
+                        listening.append(sock.getsockname())
+
+            def run(self, sockets=None):
+                try:
+                    super().run(sockets=sockets)
+                finally:
+                    done.set()
+
+        with patch.dict("sys.modules", _api_app_stub_modules()), patch.object(
+            uvicorn, "Server", OneShotServer
+        ), patch("socket.getaddrinfo", side_effect=[resolved]) as resolve:
+            main.start_api_server("dual.invalid", 0, self._make_config(log_level="CRITICAL"))
+            self.assertTrue(done.wait(5))
+        resolve.assert_called_once()
+        self.assertEqual([address[0] for address in listening], ["127.0.0.1"])
+
+    def test_windows_exclusive_listener_requires_evidence_before_retry(self) -> None:
+        denied = OSError(10013, "Access denied")
+        with patch("socket.socket.connect", side_effect=ConnectionRefusedError()), \
+                patch("socket.socket.bind", side_effect=denied):
+            self.assertFalse(main._is_address_in_use_error(denied, "127.0.0.1", 8000))
+
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(5)
+            port = listener.getsockname()[1]
+            self.assertTrue(main._is_address_in_use_error(denied, "127.0.0.1", port))
+            with patch("sys.platform", "win32"):
+                self.assertTrue(main._is_address_in_use_error(PermissionError(errno.EACCES, "wrapped"), "127.0.0.1", port))
+            with patch("sys.platform", "linux"):
+                self.assertFalse(main._is_address_in_use_error(PermissionError(errno.EACCES, "policy"), "127.0.0.1", port))
+
+    def test_exclusive_listener_only_probes_verified_interface_addresses(self) -> None:
+        denied = OSError(10013, "Access denied")
+        addr = ("192.168.1.9", 8000)
+        with patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", addr)]), \
+                patch("socket.socket") as factory:
+            probe = factory.return_value.__enter__.return_value
+            probe.bind.side_effect = OSError(errno.EADDRNOTAVAIL, "not local")
+            self.assertFalse(main._is_address_in_use_error(denied, "host.test", 8000))
+            probe.connect.assert_not_called()
+            probe.bind.side_effect = None
+            self.assertTrue(main._is_address_in_use_error(denied, "host.test", 8000))
+            probe.bind.assert_called_with((addr[0], 0))
+            probe.connect.assert_called_once_with(addr)
+            probe.connect.side_effect = ConnectionRefusedError()
+            self.assertFalse(main._is_address_in_use_error(denied, "host.test", 8000))
+
+    @unittest.skipUnless(hasattr(socket, "SO_EXCLUSIVEADDRUSE"), "Winsock exclusive binding")
+    def test_windows_exclusive_wildcard_conflict_before_and_after_probe(self) -> None:
+        self._check_exclusive_wildcard_conflict("127.0.0.1")
+
+    @unittest.skipUnless(hasattr(socket, "SO_EXCLUSIVEADDRUSE"), "Winsock exclusive binding")
+    def test_windows_exclusive_bound_port_before_listen(self) -> None:
+        self._check_exclusive_wildcard_conflict("127.0.0.1", listening=False)
+
+    @unittest.skipUnless(hasattr(socket, "SO_EXCLUSIVEADDRUSE"), "Winsock exclusive binding")
+    def test_windows_exclusive_wildcard_conflict_on_lan_interface(self) -> None:
+        try:
+            addresses = socket.getaddrinfo(socket.gethostname(), 0, socket.AF_INET, socket.SOCK_STREAM)
+        except socket.gaierror:
+            self.skipTest("No local IPv4 hostname")
+        for *_, (address, _) in addresses:
+            if address.startswith("127.") or address == "0.0.0.0":
+                continue
+            with socket.socket() as local:
+                try:
+                    local.bind((address, 0))
+                except OSError:
+                    continue
+            self._check_exclusive_wildcard_conflict(address)
+            self._check_exclusive_wildcard_conflict(address, listening=False)
+            return
+        self.skipTest("No non-loopback IPv4 interface")
+
+    def _check_exclusive_wildcard_conflict(self, address: str, listening: bool = True) -> None:
+        for after_probe in (False, True):
+            with self.subTest(after_probe=after_probe), socket.socket() as listener:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                with socket.socket() as free:
+                    free.bind((address, 0))
+                    port = free.getsockname()[1]
+
+                def occupy():
+                    listener.bind(("0.0.0.0", port))
+                    if listening:
+                        listener.listen(1)
+
+                probe = main._probe_api_server_bind
+
+                def steal(host, port):
+                    result = probe(host, port)
+                    occupy()
+                    return result
+
+                if not after_probe:
+                    occupy()
+                with patch.dict("sys.modules", _api_app_stub_modules()), patch.object(
+                    main, "_probe_api_server_bind", steal if after_probe else probe
+                ):
+                    with self.assertRaisesRegex(RuntimeError, f"FastAPI port is not available: {address}:{port}"):
+                        main.start_api_server(address, port, self._make_config(log_level="CRITICAL"))
+
+    def test_start_api_server_real_uvicorn_conflicts_under_critical_log_level(self) -> None:
+        config = self._make_config(log_level="CRITICAL")
+
+        async def _minimal_asgi_app(scope, receive, send) -> None:
+            if scope["type"] == "lifespan":
+                while True:
+                    message = await receive()
+                    if message["type"] == "lifespan.startup":
+                        await send({"type": "lifespan.startup.complete"})
+                    elif message["type"] == "lifespan.shutdown":
+                        await send({"type": "lifespan.shutdown.complete"})
+                        return
+                return
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"text/plain")],
+                }
+            )
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        stub_modules = _api_app_stub_modules()
+        stub_modules["api.app"].app = _minimal_asgi_app
+
+        # 1. Real pre-bind conflict on an occupied TCP listener under LOG_LEVEL=CRITICAL.
+        prebind_blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        prebind_blocker.bind(("127.0.0.1", 0))
+        prebind_blocker.listen(1)
+        occupied_port = prebind_blocker.getsockname()[1]
+        try:
+            with patch.dict("sys.modules", stub_modules):
+                with self.assertRaises(RuntimeError) as prebind_exc:
+                    main.start_api_server("127.0.0.1", occupied_port, config)
+            self.assertEqual(
+                str(prebind_exc.exception),
+                f"FastAPI port is not available: 127.0.0.1:{occupied_port}",
+            )
+        finally:
+            prebind_blocker.close()
+
+        # 2. Real secondary Uvicorn bind conflict under LOG_LEVEL=CRITICAL
+        # (port becomes occupied right after _probe_api_server_bind closes its probe socket).
+        ephemeral = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ephemeral.bind(("127.0.0.1", 0))
+        race_port = ephemeral.getsockname()[1]
+        ephemeral.close()
+
+        race_blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        original_probe = main._probe_api_server_bind
+
+        def _probe_then_steal_port(bind_host: str, bind_port: int) -> None:
+            original_probe(bind_host, bind_port)
+            race_blocker.bind((bind_host, bind_port))
+            race_blocker.listen(1)
+
+        try:
+            with patch.dict("sys.modules", stub_modules), patch(
+                "main._probe_api_server_bind",
+                side_effect=_probe_then_steal_port,
+            ):
+                with self.assertRaises(RuntimeError) as race_exc:
+                    main.start_api_server("127.0.0.1", race_port, config)
+            self.assertEqual(
+                str(race_exc.exception),
+                f"FastAPI port is not available: 127.0.0.1:{race_port}",
+            )
+        finally:
+            race_blocker.close()
+
+    def test_serve_only_emits_stderr_fallback_when_console_error_logging_is_suppressed(self) -> None:
+        import io
+
+        args = self._make_args(serve_only=True, host="127.0.0.1", port=8000)
+        config = self._make_config(webui_enabled=False, log_level="CRITICAL")
+        captured_stderr = io.StringIO()
+        previous_disable = logging.root.manager.disable
+
+        try:
+            with patch.dict(os.environ, {"GITHUB_ACTIONS": "false"}, clear=False), \
+                 patch("main.parse_arguments", return_value=args), \
+                 patch("main.get_config", return_value=config), \
+                 patch("main._setup_runtime_logging"), \
+                 patch("main.prepare_webui_frontend_assets", return_value=True), \
+                 patch(
+                     "main.start_api_server",
+                     side_effect=RuntimeError("FastAPI port is not available: 127.0.0.1:8000"),
+                 ), \
+                 patch("main.start_bot_stream_clients") as start_bots, \
+                 patch("sys.stderr", captured_stderr):
+                logging.disable(logging.CRITICAL)
+                exit_code = main.main()
+        finally:
+            logging.disable(previous_disable)
+
+        self.assertEqual(exit_code, 1)
+        start_bots.assert_not_called()
+        self.assertIn(
+            "FastAPI port is not available: 127.0.0.1:8000",
+            captured_stderr.getvalue(),
+        )
 
     def test_schedule_mode_ignores_cli_stock_snapshot(self) -> None:
         args = self._make_args(schedule=True, stocks="600519,000001")

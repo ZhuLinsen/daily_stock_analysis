@@ -237,6 +237,7 @@ class AgentChatSessionService:
         effective_context.pop("allowed_stock_codes", None)
         effective_context.pop("skills", None)
         effective_context.pop("strategies", None)
+        effective_context.pop("analysis_memory_section", None)
         hint_matches = False
         if active and effective_context.get("stock_code"):
             hint_matches = _hint_identity(effective_context, registry, lookup) == _identity(active)
@@ -265,7 +266,9 @@ class AgentChatSessionService:
         core; only a safe maintain/compare may advance the trusted user anchor.
         """
         if snapshot["session_state_version"] == 0:
-            return resolve_stock_scope(message, context), "invalidate"
+            cleaned = dict(context or {})
+            cleaned.pop("analysis_memory_section", None)
+            return resolve_stock_scope(message, cleaned), "invalidate"
         turn = self._resolve_session_turn(config, snapshot, message, None, context=context)
         if turn.clarification is not None:
             # Bot can still answer, but an unconfirmed target cannot grant tools
