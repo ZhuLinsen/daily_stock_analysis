@@ -1654,7 +1654,10 @@ class StopLossMissingPriceTestCase(unittest.TestCase):
         )
         self.db.save_daily_data(df, code="AAPL", data_source="test")
 
-        with patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]):
+        with (
+            patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]),
+            patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(None, None)),
+        ):
             report = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
 
         stop_loss = report["stop_loss"]
@@ -1681,8 +1684,28 @@ class StopLossMissingPriceTestCase(unittest.TestCase):
         )
         self.db.save_daily_data(df, code="AAPL", data_source="test")
 
-        with patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]):
+        from src.services.portfolio_alerts import PortfolioRiskAlert, evaluate_portfolio_risk_alert
+        from fastapi.testclient import TestClient
+        from api.app import create_app
+
+        with (
+            patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]),
+            patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(None, None)),
+        ):
             report = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
+            alert_res = evaluate_portfolio_risk_alert(
+                PortfolioRiskAlert(
+                    target_scope="portfolio_account",
+                    target=str(aid),
+                    alert_type="portfolio_stop_loss",
+                    parameters={"mode": "breach"},
+                    metadata={"persisted_rule_id": 99, "effective_target": f"account:{aid}"},
+                ),
+                risk_service=self.risk_service,
+            )
+            app = create_app()
+            client = TestClient(app)
+            resp = client.get(f"/api/v1/portfolio/snapshot?account_id={aid}&as_of=2026-01-02&cost_method=fifo")
 
         stop_loss = report["stop_loss"]
         self.assertFalse(stop_loss["near_alert"])
@@ -1691,25 +1714,9 @@ class StopLossMissingPriceTestCase(unittest.TestCase):
         self.assertEqual(stop_loss["unavailable_count"], 0)
         self.assertEqual(stop_loss["items"], [])
 
-        from src.services.portfolio_alerts import PortfolioRiskAlert, evaluate_portfolio_risk_alert
-        alert_res = evaluate_portfolio_risk_alert(
-            PortfolioRiskAlert(
-                target_scope="portfolio_account",
-                target=str(aid),
-                alert_type="portfolio_stop_loss",
-                parameters={"mode": "breach"},
-                metadata={"persisted_rule_id": 99, "effective_target": f"account:{aid}"},
-            ),
-            risk_service=self.risk_service,
-        )
         self.assertFalse(alert_res["triggered"])
         self.assertEqual(alert_res["observed_value"], 0.0)
 
-        from fastapi.testclient import TestClient
-        from api.app import create_app
-        app = create_app()
-        client = TestClient(app)
-        resp = client.get(f"/api/v1/portfolio/snapshot?account_id={aid}&as_of=2026-01-02&cost_method=fifo")
         self.assertEqual(resp.status_code, 200)
         api_positions = resp.json()["accounts"][0]["positions"]
         self.assertEqual(len(api_positions), 1)
@@ -1733,7 +1740,10 @@ class StopLossMissingPriceTestCase(unittest.TestCase):
         )
         self.db.save_daily_data(df, code="AAPL", data_source="test")
 
-        with patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]):
+        with (
+            patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]),
+            patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(None, None)),
+        ):
             report = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
 
         stop_loss = report["stop_loss"]
@@ -1764,8 +1774,21 @@ class StopLossMissingPriceTestCase(unittest.TestCase):
         self.db.save_daily_data(df_exact, code="AAPL", data_source="test")
 
         for method in ("fifo", "avg"):
-            with patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]):
+            with (
+                patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]),
+                patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(None, None)),
+            ):
                 report = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 2), cost_method=method)
+                alert_res = evaluate_portfolio_risk_alert(
+                    PortfolioRiskAlert(
+                        target_scope="portfolio_account",
+                        target=str(aid),
+                        alert_type="portfolio_stop_loss",
+                        parameters={"mode": "breach"},
+                        metadata={"persisted_rule_id": 101, "effective_target": f"account:{aid}"},
+                    ),
+                    risk_service=self.risk_service,
+                )
             stop_loss = report["stop_loss"]
             self.assertTrue(stop_loss["near_alert"], method)
             self.assertEqual(stop_loss["triggered_count"], 1, method)
@@ -1774,16 +1797,6 @@ class StopLossMissingPriceTestCase(unittest.TestCase):
             self.assertEqual(stop_loss["items"][0]["loss_pct"], 10.0, method)
             self.assertTrue(stop_loss["items"][0]["is_triggered"], method)
 
-            alert_res = evaluate_portfolio_risk_alert(
-                PortfolioRiskAlert(
-                    target_scope="portfolio_account",
-                    target=str(aid),
-                    alert_type="portfolio_stop_loss",
-                    parameters={"mode": "breach"},
-                    metadata={"persisted_rule_id": 101, "effective_target": f"account:{aid}"},
-                ),
-                risk_service=self.risk_service,
-            )
             self.assertTrue(alert_res["triggered"], method)
             self.assertEqual(alert_res["observed_value"], 10.0, method)
 
@@ -1793,7 +1806,10 @@ class StopLossMissingPriceTestCase(unittest.TestCase):
         self.db.save_daily_data(df_below, code="AAPL", data_source="test")
 
         for method in ("fifo", "avg"):
-            with patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]):
+            with (
+                patch.object(PortfolioRiskService, "_fetch_belong_boards", return_value=[]),
+                patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(None, None)),
+            ):
                 report = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 3), cost_method=method)
             stop_loss = report["stop_loss"]
             self.assertTrue(stop_loss["near_alert"], method)
