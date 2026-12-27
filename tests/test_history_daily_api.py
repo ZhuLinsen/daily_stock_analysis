@@ -18,18 +18,12 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
-
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 from fastapi.testclient import TestClient
 
