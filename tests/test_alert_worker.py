@@ -1760,6 +1760,19 @@ class AlertWorkerTestCase(unittest.TestCase):
         )
         self.assertIsNotNone(cooldown)
 
+    def test_delayed_worker_cannot_rewind_a_more_recent_cooldown(self) -> None:
+        rule = self._create_rule(target="600519", cooldown_policy={"cooldown_seconds": 60})
+        ticks = iter([1_800_000_030, 1_800_000_000])
+        worker = AlertWorker(config_provider=self._config, service=self.service, now_provider=lambda: next(ticks))
+        runtime_rule = worker._load_runtime_rules(self._config())[0]
+        worker._upsert_db_cooldown_safely(runtime_rule, {"reason": "newer"})
+        worker._upsert_db_cooldown_safely(runtime_rule, {"reason": "earlier"})
+        cooldown = self.service.repo.get_rule_cooldown_summary(
+            rule_id=rule["id"], target="600519", severity="warning",
+        )
+        self.assertEqual(cooldown.reason, "newer")
+        self.assertEqual(cooldown.cooldown_until.timestamp(), 1_800_000_090)
+
     def test_noise_suppression_records_synthetic_attempt_without_upserting_cooldown(self) -> None:
         rule = self._create_rule(target="600519", cooldown_policy={"cooldown_seconds": 60})
 

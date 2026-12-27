@@ -27,6 +27,8 @@ from src.storage import (
     StockDaily,
 )
 
+from src.repositories._write_tx import run_repo_write
+
 logger = logging.getLogger(__name__)
 
 
@@ -814,7 +816,7 @@ class PortfolioRepository:
         source: str = "manual",
         is_stale: bool = False,
     ) -> None:
-        with self.db.get_session() as session:
+        def _write(session: Any) -> None:
             existing = session.execute(
                 select(PortfolioFxRate).where(
                     and_(
@@ -840,7 +842,8 @@ class PortfolioRepository:
                 existing.source = source
                 existing.is_stale = is_stale
                 existing.updated_at = datetime.now()
-            session.commit()
+
+        run_repo_write(self.db, "save_portfolio_fx_rate", _write)
 
     def get_latest_fx_rate(
         self,

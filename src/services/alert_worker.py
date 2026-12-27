@@ -887,6 +887,7 @@ class AlertWorker:
                 severity=runtime_rule.severity,
                 last_triggered_at=now_dt,
                 cooldown_until=now_dt + timedelta(seconds=cooldown_seconds),
+                preserve_newer=True,
                 reason=self.service._sanitize_text(result.get("reason") or result.get("message")),
             )
         except Exception as exc:
