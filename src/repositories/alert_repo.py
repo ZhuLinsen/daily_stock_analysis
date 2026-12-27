@@ -192,6 +192,7 @@ class AlertRepository:
         now: Optional[datetime] = None,
     ) -> Optional[AlertCooldownRecord]:
         now_value = now or datetime.now()
+        severity = severity or "warning"
         with self.db.get_session() as session:
             return session.execute(
                 select(AlertCooldownRecord)
@@ -217,7 +218,11 @@ class AlertRepository:
         cooldown_until: datetime,
         reason: Optional[str] = None,
         state: str = "active",
+        preserve_newer: bool = False,
     ) -> AlertCooldownRecord:
+        # Match the non-null column default on lookup as well as on insert.
+        severity = severity or "warning"
+
         def _write(session: Any) -> AlertCooldownRecord:
             row = session.execute(
                 select(AlertCooldownRecord)
@@ -236,6 +241,14 @@ class AlertRepository:
                     severity=severity,
                 )
                 session.add(row)
+            elif (
+                preserve_newer
+                and row.last_triggered_at is not None
+                and row.last_triggered_at > last_triggered_at.replace(tzinfo=None)
+            ):
+                # SQLite stores the worker's local wall time. A newer trigger
+                # may already have committed while this writer was retrying.
+                return finalize_detached_row(session, row, flush=False, refresh=False)
             row.rule_key = rule_key
             row.last_triggered_at = last_triggered_at
             row.cooldown_until = cooldown_until
@@ -253,6 +266,7 @@ class AlertRepository:
         target: str,
         severity: Optional[str],
     ) -> Optional[AlertCooldownRecord]:
+        severity = severity or "warning"
         with self.db.get_session() as session:
             return session.execute(
                 select(AlertCooldownRecord)

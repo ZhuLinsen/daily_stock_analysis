@@ -319,6 +319,45 @@ def test_alert_and_outcome_repos_return_detached_orm_objects_across_all_branches
     assert alert_repo.delete_rule(rule.id) is True
 
 
+def test_alert_cooldown_missing_severity_matches_default_on_reads_and_writes(wal_db) -> None:
+    repo = AlertRepository(wal_db[0])
+    now = datetime(2026, 12, 25, 10, 0)
+    key = dict(rule_id=91, target="000001", severity=None)
+    fields = dict(**key, rule_key="alert-91", last_triggered_at=now, cooldown_until=now + timedelta(minutes=10))
+    first = repo.upsert_cooldown(**fields)
+    assert first.severity == "warning"
+    second = repo.upsert_cooldown(**fields, reason="confirmed")
+    assert second.id == first.id
+    assert repo.get_active_cooldown(**key, now=now).id == first.id
+    assert repo.get_rule_cooldown_summary(**key).reason == "confirmed"
+    assert repo.get_active_cooldown(**{**key, "severity": "critical"}, now=now) is None
+
+
+def test_alert_cooldown_retry_does_not_shorten_a_newer_trigger(wal_db) -> None:
+    db, _ = wal_db
+    repo = AlertRepository(db)
+    earlier = datetime(2026, 12, 25, 10, 0)
+    later = earlier + timedelta(minutes=5)
+    key = dict(rule_id=92, target="000001", severity="warning")
+    duration = timedelta(minutes=10)
+
+    def write_at(triggered_at, reason):
+        return repo.upsert_cooldown(
+            **key, rule_key="alert-92", last_triggered_at=triggered_at,
+            cooldown_until=triggered_at + duration, reason=reason, preserve_newer=True,
+        )
+
+    # The other worker commits between the failed transaction and its retry.
+    fail_once, attempts = _fail_commit_once(db)
+    with fail_once, patch("src.storage.time.sleep", side_effect=lambda _: write_at(later, "new")):
+        result = write_at(earlier, "old")
+    assert attempts["count"] == 3
+    assert sa_inspect(result).detached
+    assert result.last_triggered_at == later
+    assert result.reason == "new"
+    assert repo.get_active_cooldown(**key, now=earlier + duration).cooldown_until == later + duration
+
+
 def test_decision_signal_create_if_absent_concurrency_single_tx_expiry_and_detachment(wal_db) -> None:
     db, _db_path = wal_db
     repo = DecisionSignalRepository(db)

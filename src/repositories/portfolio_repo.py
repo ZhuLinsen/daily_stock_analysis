@@ -14,8 +14,6 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from sqlalchemy import and_, delete, desc, func, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 
-from src.repositories._write_tx import run_repo_write
-
 from src.storage import (
     DatabaseManager,
     PortfolioAccount,
@@ -28,6 +26,8 @@ from src.storage import (
     PortfolioTrade,
     StockDaily,
 )
+
+from src.repositories._write_tx import run_repo_write
 
 logger = logging.getLogger(__name__)
 
