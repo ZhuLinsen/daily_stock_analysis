@@ -168,6 +168,428 @@ def test_send_to_chat_chunked_uses_chat_id(monkeypatch):
         assert call["user_id"] is None
 
 
+def test_stream_preserves_lines_that_fit_without_page_markers(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    tables = "\n---\n".join(
+        f"| 股票 | 信号 | 摘要 |\n| --- | --- | --- |\n| Stock-{i} | Hold | {'涨' * 60} |"
+        for i in range(3)
+    )
+    for limit, text in [(230, tables), (55, "早盘走势\n[查看完整报告](https://example.com/report)\n收盘")]:
+        client = DummyFeishuReplyClient(max_bytes=limit)
+        assert client.send_to_chat("chat", text)
+        pages = [call["content"] for call in client.calls]
+        assert all(len(page.encode()) <= limit for page in pages)
+        for line in format_feishu_markdown(text).splitlines():
+            assert any(line in page for page in pages)
+
+
+def test_stream_multisection_chinese_report_fits_serialized_request(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    client = DummyFeishuReplyClient(max_bytes=20000)
+    section = "\n".join(["中" * 80] * 45)
+    report = "\n---\n".join([section] * 3)
+    assert client.send_to_chat("chat", report)
+    pages = [call["content"] for call in client.calls]
+    assert len(pages) > 1
+    assert sum(page.count("中") for page in pages) == 10800
+    for page in pages:
+        assert len(page.encode()) <= 20000
+        assert client._app_card_wire_bytes(client._interactive_card_json(page, False, None), "chat") <= 30000
+
+
+def test_stream_card_budget_counts_json_escaping_and_mentions(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    client = DummyFeishuReplyClient(max_bytes=20000)
+    text = ('"\\中' * 3800)
+    assert client.reply_text("msg", text, at_user=True, user_id="user")
+    assert len(client.calls) > 1
+    assert "".join(c["content"].split("\n\n📄")[0] for c in client.calls) == text
+    for call in client.calls:
+        card = client._interactive_card_json(call["content"], True, "user")
+        assert client._app_card_wire_bytes(card, "") <= 30000
+
+
+def test_stream_tiny_budget_never_splits_a_unicode_character(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    client = DummyFeishuReplyClient(max_bytes=5)
+    assert client.send_to_chat("chat", "中📈a中")
+    assert "".join(call["content"] for call in client.calls) == "中📈a中"
+    assert all(len(call["content"].encode()) <= 5 for call in client.calls)
+    client = DummyFeishuReplyClient(max_bytes=2)
+    assert not client.send_to_chat("chat", "a中")
+    assert not client.calls
+
+
+def test_stream_keeps_wide_table_micro_card_record_intact_across_pages(monkeypatch):
+    """OR-COR-6a23c2c3: keep wide-table sections and individual micro-card records intact across pages."""
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    indices_md = (
+        "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(亿) |\n"
+        "|------|------|--------|------|------|------|------|-----------|\n"
+        "| 上证指数 | 3000.62 | 🔴 +1.25% | 2988.10 | 3012.45 | 2985.00 | 0.92% | 4521.30 |\n"
+        "| 深证成指 | 9500.18 | 🔴 +1.68% | 9410.00 | 9540.20 | 9395.50 | 1.54% | 5810.45 |"
+    )
+    formatted_indices = format_feishu_markdown(indices_md)
+    idx_lines = formatted_indices.splitlines()
+    sh_record = "\n".join(idx_lines[:3])
+    sz_record = "\n".join(idx_lines[3:])
+    assert sz_record.startswith("• **深证成指**\n  ")
+    assert len(sz_record.encode("utf-8")) == 157
+
+    # Subcase A: ~19,710-byte prefix followed by '---' divider and the 2-index wide table.
+    # Because the post-divider section (313 bytes) fits intact on page 2, the entire 2-index
+    # table moves cleanly to page 2 (matching baseline section pagination).
+    prefix_lines = ["行情复盘：" + ("a" * 84) for _ in range(197)]
+    prefix = "\n".join(prefix_lines)
+    prefix += "x" * (19710 - len(prefix.encode("utf-8")))
+    assert len(prefix.encode("utf-8")) == 19710
+
+    divider_report = f"{prefix}\n---\n{indices_md}"
+
+    for mode in ("send_to_chat", "reply_text"):
+        client = DummyFeishuReplyClient(max_bytes=20000)
+        if mode == "send_to_chat":
+            assert client.send_to_chat("chat_1", divider_report)
+        else:
+            assert client.reply_text("msg_1", divider_report, at_user=True, user_id="ou_user_1")
+
+        pages = [call["content"] for call in client.calls]
+        assert len(pages) == 2
+        assert pages[0].endswith("\n\n📄 1/2")
+        assert pages[1].endswith("\n\n📄 2/2")
+
+        for call in client.calls:
+            page = call["content"]
+            assert len(page.encode("utf-8")) <= 20000
+            card = client._interactive_card_json(page, call["at_user"], call["user_id"])
+            assert client._app_card_wire_bytes(card, call["chat_id"] or "") <= 30000
+
+        assert "上证指数" not in pages[0]
+        assert "深证成指" not in pages[0]
+        assert sh_record in pages[1]
+        assert sz_record in pages[1]
+        assert pages[1].startswith(sh_record)
+
+    # Subcase B: Within a single oversized section (no '---' divider), the first record fits on
+    # page 1 while the second record (title + ALL metric lines) moves intact to page 2.
+    same_section_report = f"{prefix}y{'z' * 40}\n{indices_md}"
+    for mode in ("send_to_chat", "reply_text"):
+        client = DummyFeishuReplyClient(max_bytes=20000)
+        if mode == "send_to_chat":
+            assert client.send_to_chat("chat_1", same_section_report)
+        else:
+            assert client.reply_text("msg_1", same_section_report, at_user=True, user_id="ou_user_1")
+
+        pages = [call["content"] for call in client.calls]
+        assert len(pages) == 2
+        assert pages[0].endswith("\n\n📄 1/2")
+        assert pages[1].endswith("\n\n📄 2/2")
+        assert sh_record in pages[0]
+        assert "深证成指" not in pages[0]
+        assert sz_record in pages[1]
+        assert pages[1].startswith(sz_record)
+
+
+def test_stream_keeps_stock_sections_and_heading_subsections_intact_across_pages(monkeypatch):
+    """OR-COR-1bf74939: divider-less multi-stock H2/H3 reports and oversized single-stock
+    reports must keep each fitting stock section (or H3 battle plan) together with its stop-loss.
+    """
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+
+    # 1. Multi-stock report using ## headings WITHOUT '---' dividers
+    stock_blocks = ["# 🎯 组合跟踪"]
+    for idx in range(18):
+        code = f"6000{idx:02d}"
+        stop_val = "26.25" if code == "600016" else f"{18.0 + idx:.2f}"
+        stock_blocks.append(
+            f"## 🟢 测试标的{idx:02d} ({code})\n\n"
+            f"### 📌 核心结论\n\n"
+            f"> **一句话决策**: {'趋势稳健回踩布局，量价配合良好。' * 28}\n\n"
+            f"### 🎯 作战计划\n\n"
+            f"| 点位 | 价格 |\n"
+            f"|---|---|\n"
+            f"| 理想买入 | 27.00 |\n"
+            f"| 止损位 | {stop_val} |\n"
+            f"| 目标位 | 29.80 |"
+        )
+    dividerless_report = "\n\n".join(stock_blocks)
+
+    client = DummyFeishuReplyClient(max_bytes=20000)
+    assert client.send_to_chat("chat_1", dividerless_report)
+    pages = [call["content"] for call in client.calls]
+    assert len(pages) >= 2
+    for page in pages:
+        assert len(page.encode("utf-8")) <= 20000
+        first_non_empty = next(ln for ln in page.splitlines() if ln.strip())
+        assert not first_non_empty.startswith("• 止损位")
+        assert not first_non_empty.startswith("• 目标位")
+
+    for idx in range(18):
+        code = f"6000{idx:02d}"
+        stop_val = "26.25" if code == "600016" else f"{18.0 + idx:.2f}"
+        header_pages = [i for i, p in enumerate(pages) if f"**🟢 测试标的{idx:02d} ({code})**" in p]
+        stop_pages = [i for i, p in enumerate(pages) if f"• 止损位：{stop_val}" in p]
+        assert len(header_pages) == 1
+        assert header_pages == stop_pages
+
+    # 2. Single oversized stock (> 20,000 bytes) still keeps its ### 🎯 作战计划 subsection intact
+    oversized_single_stock = (
+        "## 🟢 超长单股 (600016)\n\n"
+        f"### 📰 重要信息\n\n{'深度纪要内容。' * 947}\n\n"
+        "### 🎯 作战计划\n\n"
+        "**📍 操作点位**\n\n"
+        "| 点位 | 价格 |\n"
+        "|---|---|\n"
+        "| 理想买入 | 27.00 |\n"
+        "| 止损位 | 26.25 |\n"
+        "| 目标位 | 29.80 |"
+    )
+    client_single = DummyFeishuReplyClient(max_bytes=20000)
+    assert client_single.send_to_chat("chat_1", oversized_single_stock)
+    single_pages = [call["content"] for call in client_single.calls]
+    assert len(single_pages) == 2
+    assert "**🎯 作战计划**" in single_pages[1]
+    assert "• 理想买入：27.00" in single_pages[1]
+    assert "• 止损位：26.25" in single_pages[1]
+
+    # 3. Setext H2 ('600016\n---') and Setext H1 ('600016\n===') stock headings stay bound
+    #    to their stop-loss table (with and without an inner '### 作战计划' ATX H3 subsection)
+    #    instead of leaving the Setext heading orphaned at the end of page 1.
+    for underline in ("---", "==="):
+        for inner_h3 in ("", "### 作战计划\n\n"):
+            setext_stock = (
+                f"600016\n{underline}\n\n"
+                f"{inner_h3}"
+                "| 点位 | 价格 |\n"
+                "| --- | --- |\n"
+                "| 止损位 | 26.25 |"
+            )
+            prefix_len = 19950 if inner_h3 else 19975
+            setext_report = f"{'a' * prefix_len}\n\n{setext_stock}"
+            client_setext = DummyFeishuReplyClient(max_bytes=20000)
+            assert client_setext.send_to_chat("chat_1", setext_report)
+            setext_pages = [call["content"] for call in client_setext.calls]
+            assert len(setext_pages) == 2
+            assert "600016" not in setext_pages[0]
+            assert "600016" in setext_pages[1]
+            if inner_h3:
+                assert "**作战计划**" in setext_pages[1]
+            assert "• 止损位：26.25" in setext_pages[1]
+
+    # 4. Near-budget composite stock section (19,995 B on 20,000 B budget) backs off to
+    #    unmarked pagination instead of splitting the stock heading from its stop-loss.
+    near_header = "## 🟢 临界单股 (600016)\n\n"
+    near_tail = "\n\n| 点位 | 价格 |\n| --- | --- |\n| 止损位 | 26.25 |"
+    formatted_shell = format_feishu_markdown(f"{near_header}X{near_tail}")
+    pad_len = 19995 - (len(formatted_shell.encode("utf-8")) - 1)
+    near_stock = f"{near_header}{'b' * pad_len}{near_tail}"
+    assert len(format_feishu_markdown(near_stock).encode("utf-8")) == 19995
+    near_report = f"# 组合报告\n\n## 🟢 前置股 (600000)\n\n• 止损位：18.00\n\n{near_stock}"
+    client_near = DummyFeishuReplyClient(max_bytes=20000)
+    assert client_near.send_to_chat("chat_1", near_report)
+    near_pages = [call["content"] for call in client_near.calls]
+    assert len(near_pages) == 2
+    assert all(len(p.encode("utf-8")) <= 20000 for p in near_pages)
+    assert "**🟢 临界单股 (600016)**" in near_pages[1]
+    assert "• 止损位：26.25" in near_pages[1]
+
+
+def test_stream_preserves_page_footers_near_budget_boundary_without_splitting_records(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    indices_md = (
+        "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(亿) |\n"
+        "|------|------|--------|------|------|------|------|-----------|\n"
+        "| 上证指数 | 3000.62 | 🔴 +1.25% | 2988.10 | 3012.45 | 2985.00 | 0.92% | 4521.30 |\n"
+        "| 深证成指 | 9500.18 | 🔴 +1.68% | 9410.00 | 9540.20 | 9395.50 | 1.54% | 5810.45 |"
+    )
+    formatted_indices = format_feishu_markdown(indices_md)
+    idx_lines = formatted_indices.splitlines()
+    sh_record = "\n".join(idx_lines[:3])
+    sz_record = "\n".join(idx_lines[3:])
+
+    # Prefix + 上证指数 = 19,996 bytes (> 20,000 once "\n\n📄 1/2" is added).
+    # Marker-aware pagination should move 上证指数 cleanly to page 2 so both records stay intact with footers.
+    prefix_lines = ["a" * 99 for _ in range(198)]
+    prefix = "\n".join(prefix_lines)
+    target_prefix_bytes = 20000 - len(sh_record.encode("utf-8")) - 1 - 4
+    prefix += "b" * (target_prefix_bytes - len(prefix.encode("utf-8")))
+    report = f"{prefix}\n{indices_md}"
+
+    client = DummyFeishuReplyClient(max_bytes=20000)
+    assert client.send_to_chat("chat_1", report)
+    pages = [call["content"] for call in client.calls]
+    assert len(pages) == 2
+    assert pages[0].endswith("\n\n📄 1/2")
+    assert pages[1].endswith("\n\n📄 2/2")
+    assert all(len(page.encode("utf-8")) <= 20000 for page in pages)
+    assert sh_record in pages[1]
+    assert sz_record in pages[1]
+
+
+def test_stream_keeps_headerless_wide_table_micro_card_intact(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    snapshot_md = (
+        "| 收盘价 | 昨收 | 开盘 | 最高 | 最低 | 涨跌幅 |\n"
+        "|------|------|------|------|------|------|\n"
+        "| 23.50 | 23.10 | 23.20 | 24.10 | 23.00 | +1.73% |"
+    )
+    formatted_snapshot = format_feishu_markdown(snapshot_md)
+    assert "\n  " in formatted_snapshot
+
+    # Prefix leaves room for line 1 of the snapshot but not the full 2-line record.
+    prefix = "x" * 160
+    client = DummyFeishuReplyClient(max_bytes=240)
+    assert client.send_to_chat("chat_1", f"{prefix}\n{snapshot_md}")
+    pages = [call["content"] for call in client.calls]
+    assert len(pages) == 2
+    assert pages[0].endswith("\n\n📄 1/2")
+    assert pages[1].endswith("\n\n📄 2/2")
+    assert all(len(page.encode("utf-8")) <= 240 for page in pages)
+    assert formatted_snapshot in pages[1]
+
+
+def test_stream_falls_back_when_single_wide_table_record_exceeds_budget(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    indices_md = (
+        "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(亿) |\n"
+        "|------|------|--------|------|------|------|------|-----------|\n"
+        "| 上证指数 | 3000.62 | 🔴 +1.25% | 2988.10 | 3012.45 | 2985.00 | 0.92% | 4521.30 |\n"
+        "| 深证成指 | 9500.18 | 🔴 +1.68% | 9410.00 | 9540.20 | 9395.50 | 1.54% | 5810.45 |"
+    )
+    formatted_lines = format_feishu_markdown(indices_md).splitlines()
+
+    # Subcase A: single 157-byte record exceeds 120-byte budget, but each line fits with page markers.
+    client_line = DummyFeishuReplyClient(max_bytes=120)
+    assert client_line.send_to_chat("chat_1", indices_md)
+    pages_line = [call["content"] for call in client_line.calls]
+    assert len(pages_line) > 2
+    assert all(len(page.encode("utf-8")) <= 120 for page in pages_line)
+    assert all(page.endswith(f"\n\n📄 {i}/{len(pages_line)}") for i, page in enumerate(pages_line, 1))
+    reconstructed = [
+        line
+        for page in pages_line
+        for line in page.split("\n\n📄")[0].splitlines()
+    ]
+    assert reconstructed == formatted_lines
+
+    # Subcase B: even an individual metric line (77 bytes) exceeds a 55-byte budget -> char fallback.
+    client_char = DummyFeishuReplyClient(max_bytes=55)
+    assert client_char.send_to_chat("chat_1", indices_md)
+    pages_char = [call["content"] for call in client_char.calls]
+    assert len(pages_char) > 4
+    assert all(len(page.encode("utf-8")) <= 55 for page in pages_char)
+    joined = "".join(page.split("\n\n📄")[0].replace("\n", "") for page in pages_char)
+    assert joined == "".join(formatted_lines)
+
+
+def test_stream_wide_table_followed_by_indented_note_does_not_split_record(monkeypatch):
+    """Exact formatter record boundaries prevent a trailing indented note from merging into the last micro-card."""
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    indices_md = (
+        "| 指数 | 最新 | 涨跌幅 | 开盘 | 最高 | 最低 | 振幅 | 成交额(亿) |\n"
+        "|------|------|--------|------|------|------|------|-----------|\n"
+        "| 上证指数 | 3000.6 | 🔴 +1.25% | 2988.10 | 3012.45 | 2985.00 | 0.92% | 4521.30 |\n"
+        "| 深证成指 | 9500.18 | 🔴 +1.68% | 9410.00 | 9540.20 | 9395.50 | 1.54% | 5810.45 |"
+    )
+    formatted_indices = format_feishu_markdown(indices_md).splitlines()
+    sh_record = "\n".join(formatted_indices[:3])
+    sz_record = "\n".join(formatted_indices[3:])
+    assert len(sz_record.encode("utf-8")) == 157
+
+    report = f"{indices_md}\n  - 备注"
+
+    for mode in ("send_to_chat", "reply_text"):
+        # Budget 166 fits the 157-byte 深证成指 record intact without markers,
+        # but merging "  - 备注" (168 bytes) would have forced splitting it.
+        client = DummyFeishuReplyClient(max_bytes=166)
+        if mode == "send_to_chat":
+            assert client.send_to_chat("chat_1", report)
+        else:
+            assert client.reply_text("msg_1", report, at_user=True, user_id="ou_1")
+        pages = [call["content"] for call in client.calls]
+        assert len(pages) == 3
+        assert all(len(page.encode("utf-8")) <= 166 for page in pages)
+        assert pages[0] == sh_record
+        assert pages[1] == sz_record
+        assert pages[2] == "  - 备注"
+
+        # Budget 167 fits the 157-byte record PLUS "\n\n📄 2/3" (10 bytes).
+        client_marked = DummyFeishuReplyClient(max_bytes=167)
+        if mode == "send_to_chat":
+            assert client_marked.send_to_chat("chat_1", report)
+        else:
+            assert client_marked.reply_text("msg_1", report, at_user=True, user_id="ou_1")
+        pages_marked = [call["content"] for call in client_marked.calls]
+        assert len(pages_marked) == 3
+        assert all(len(page.encode("utf-8")) <= 167 for page in pages_marked)
+        assert pages_marked[0] == f"{sh_record}\n\n📄 1/3"
+        assert pages_marked[1] == f"{sz_record}\n\n📄 2/3"
+        assert pages_marked[2] == "  - 备注\n\n📄 3/3"
+
+
+def test_stream_keeps_closed_fenced_code_block_intact_when_it_fits(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    code_blocks = [
+        "```python\nprice = 100.0\nvolume = 2000\n```",
+        "~~~python\nprice = 100.0\nvolume = 2000\n~~~",
+        "  ```python\n  price = 100.0\n  volume = 2000\n  ```",
+        "````markdown\n```python\nx = 1\n```\n````",
+    ]
+    for code_block in code_blocks:
+        report = f"{'a' * 140}\n\n{code_block}"
+        client = DummyFeishuReplyClient(max_bytes=170)
+        assert client.send_to_chat("chat_1", report)
+        pages = [call["content"] for call in client.calls]
+        assert len(pages) == 2
+        assert pages[0].endswith("\n\n📄 1/2")
+        assert pages[1].endswith("\n\n📄 2/2")
+        assert all(len(page.encode("utf-8")) <= 170 for page in pages)
+        assert pages[1].startswith(code_block)
+
+
+def test_stream_uses_exact_per_page_marker_width_across_digit_boundaries(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+
+    # 9 -> 10 digit boundary: page 1 + "\n\n📄 1/10" is exactly 40 bytes (11-byte marker),
+    # while page 10 + "\n\n📄 10/10" is 28 bytes (12-byte marker).
+    report_10 = "x" * 29 + "\n" + "\n".join(["y" * 16] * 9)
+    client_10 = DummyFeishuReplyClient(max_bytes=40)
+    assert client_10.send_to_chat("chat_1", report_10)
+    pages_10 = [call["content"] for call in client_10.calls]
+    assert len(pages_10) == 10
+    assert all(len(page.encode("utf-8")) <= 40 for page in pages_10)
+    assert all(page.endswith(f"\n\n📄 {i}/10") for i, page in enumerate(pages_10, 1))
+    assert pages_10[0] == f"{'x' * 29}\n\n📄 1/10"
+
+    # 99 -> 100 digit boundary: page 1 + "\n\n📄 1/100" is exactly 41 bytes (12-byte marker).
+    report_100 = "x" * 29 + "\n" + "\n".join(["y" * 16] * 99)
+    client_100 = DummyFeishuReplyClient(max_bytes=41)
+    assert client_100.send_to_chat("chat_1", report_100)
+    pages_100 = [call["content"] for call in client_100.calls]
+    assert len(pages_100) == 100
+    assert all(len(page.encode("utf-8")) <= 41 for page in pages_100)
+    assert all(page.endswith(f"\n\n📄 {i}/100") for i, page in enumerate(pages_100, 1))
+    assert pages_100[0] == f"{'x' * 29}\n\n📄 1/100"
+
+    # Small budget with a single oversized line still keeps valid page markers (no 24-byte cutoff).
+    client_small = DummyFeishuReplyClient(max_bytes=32)
+    assert client_small.send_to_chat("chat_1", "a" * 41)
+    pages_small = [call["content"] for call in client_small.calls]
+    assert len(pages_small) == 2
+    assert all(len(page.encode("utf-8")) <= 32 for page in pages_small)
+    assert pages_small[0] == f"{'a' * 22}\n\n📄 1/2"
+    assert pages_small[1] == f"{'a' * 19}\n\n📄 2/2"
+
+
+def test_stream_oversized_line_skips_whitespace_only_cards(monkeypatch):
+    monkeypatch.setattr(feishu_stream.time, "sleep", lambda _: None)
+    client = DummyFeishuReplyClient(max_bytes=5)
+    assert client.send_to_chat("chat_1", "xxxxx     yyyyy")
+    pages = [call["content"] for call in client.calls]
+    assert pages == ["xxxxx", "yyyyy"]
+    assert all(page.strip() for page in pages)
+
+
 def test_send_to_chat_uses_legacy_feishu_markdown_formatter():
     client = DummyFeishuReplyClient(max_bytes=1000)
     text = "# 日报\n\n[详情](https://example.com/report)"

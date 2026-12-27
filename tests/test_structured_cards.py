@@ -53,6 +53,7 @@ from src.services.report_viewmodel import (
     MetricVM,
     SniperLevelVM,
     StockReportViewModel,
+    split_level_note,
 )
 from src.services.telegram_html_renderer import (
     render_telegram_html_chunks,
@@ -323,6 +324,76 @@ def test_email_card_dark_mode_and_single_stock_pushplus_budget():
     assert 'class="w tint red"' in content
     assert 'class="w tint green"' in content
     assert not re.search(r'style="[^"]*\bcolor:', content)
+
+
+def test_long_execution_levels_preserve_conditions_across_channels():
+    stock = _sample_stock()
+    conditions = "（均线重叠支撑区），等待缩量（量比<0.8）且日线确认企稳"
+    price, note = split_level_note("18.20-18.60" + conditions)
+    levels = (replace(stock.sniper_levels[0], price=price, note=note), *stock.sniper_levels[1:])
+    position = "首次不超过两成，确认后再分批调整，已有仓位保持不变，避免追高"
+    vm = _sample_dashboard(include_market=False, stocks=(replace(stock, sniper_levels=levels, position_size=position),))
+
+    for webview in (False, True):
+        html = render_email_card_html(vm, webview=webview)
+        section = html.split("作战点位", 1)[1].split("仓位与执行纪律", 1)[0]
+        assert section.count('colspan="2"') == 4
+        assert "word-break:keep-all" not in section
+        assert ">18.20-18.60</div>" in section and conditions.replace("<", "&lt;") in section
+        assert re.search(r'<span class="tint blue"[^>]*overflow-wrap:anywhere[^>]*>' + position, html)
+
+    telegram = "\n".join(render_telegram_html_chunks(vm))
+    assert f"<b>{price}</b>{conditions.replace('<', '&lt;')}" in telegram
+    wecom = "\n".join(render_wecom_markdown_chunks(vm))
+    assert f'**{price}**' in wecom and f'<font color="comment">{conditions}</font>' in wecom
+    feishu = json.dumps(build_feishu_cards_v2(vm), ensure_ascii=False)
+    assert f"**{price}**" in feishu and f"<font color='grey'>{conditions}</font>" in feishu
+
+
+def test_wecom_long_stop_note_keeps_each_color_span_balanced():
+    stock = _sample_stock()
+    price, note = split_level_note("18.50元（收盘确认）" + "调整仓位" * 110)
+    levels = (replace(stock.sniper_levels[2], price=price, note=note),)
+    vm = _sample_dashboard(include_market=False, stocks=(replace(stock, sniper_levels=levels),))
+    chunks = render_wecom_markdown_chunks(vm, max_bytes=512)
+    for chunk in chunks:
+        assert len(chunk.encode("utf-8")) <= 512
+        assert chunk.count("<font ") == chunk.count("</font>")
+    plain = re.sub(r"</?font[^>]*>", "", "".join(chunks))
+    assert price in plain and note in plain
+
+
+def test_pushplus_html_only_card_fits_before_and_after_long_level_wrapping():
+    from src.notification_sender.pushplus_sender import PUSHPLUS_HTML_CARD_MAX_BYTES
+
+    stock = _sample_stock()
+    extra = "a" * 1719
+    first = stock.sniper_levels[0]
+    levels = (replace(first, note=first.note + extra), *stock.sniper_levels[1:])
+    vm = _sample_dashboard(include_market=False, stocks=(replace(stock, sniper_levels=levels),))
+    sender = PushplusSender(SimpleNamespace(pushplus_token="tok", pushplus_topic=None, pushplus_max_bytes=20000))
+    with patch("src.notification_sender.pushplus_sender.requests.post") as post:
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"code": 200}
+        assert sender.send_to_pushplus("", viewmodel=vm)
+    post.assert_called_once()
+    payload = post.call_args.kwargs["json"]
+    assert payload["template"] == "html" and extra in payload["content"]
+    assert len(payload["content"].encode("utf-8")) <= PUSHPLUS_HTML_CARD_MAX_BYTES
+
+
+def test_email_short_levels_pair_and_unpaired_or_verbose_levels_use_full_width():
+    stock = _sample_stock()
+    for levels, full_rows in (
+        (stock.sniper_levels, 0),
+        (stock.sniper_levels[:3], 1),
+        ((replace(stock.sniper_levels[0], price="MA10/VWAP" * 8), stock.sniper_levels[1]), 2),
+    ):
+        vm = _sample_dashboard(include_market=False, stocks=(replace(stock, sniper_levels=levels),))
+        html = render_email_card_html(vm)
+        section = html.split("作战点位", 1)[1].split("仓位与执行纪律", 1)[0]
+        assert section.count('colspan="2"') == full_rows
+        assert section.count('class="c50') == len(levels) - full_rows
 
 
 def test_email_card_html_escapes_untrusted_text():
@@ -714,6 +785,151 @@ def test_feishu_card_v2_panel_contrast_escaping_and_fallback_tag_stripping():
     assert "<font" not in fallback_md and "</font>" not in fallback_md
     assert "<text_tag" not in fallback_md and "</text_tag>" not in fallback_md
     assert "22.40元" in fallback_md
+
+
+def _parse_commonmark_code_spans(text: str) -> list[str]:
+    """Extract inline code span contents following CommonMark 0.31.2 section 6.1."""
+    spans: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "\\" and i + 1 < n and text[i + 1] == "`":
+            i += 2
+            continue
+        if text[i] != "`":
+            i += 1
+            continue
+        open_end = i
+        while open_end < n and text[open_end] == "`":
+            open_end += 1
+        fence_len = open_end - i
+        j = open_end
+        found_end = None
+        while j < n:
+            if text[j] != "`":
+                j += 1
+                continue
+            run_end = j
+            while run_end < n and text[run_end] == "`":
+                run_end += 1
+            if run_end - j == fence_len:
+                found_end = (j, run_end)
+                break
+            j = run_end
+        if found_end is None:
+            i = open_end
+            continue
+        raw = text[open_end:found_end[0]].replace("\n", " ")
+        if len(raw) >= 2 and raw.startswith(" ") and raw.endswith(" ") and raw.strip(" ") != "":
+            raw = raw[1:-1]
+        spans.append(raw)
+        i = found_end[1]
+    return spans
+
+
+def test_feishu_card_v2_summary_only_and_footer_escape_untrusted_markdown():
+    tricky_summary = replace(
+        _sample_stock(
+            name="*ST示范 <at id=all>提醒</at>",
+            code="600`001",
+            signal_text="买入~观察 <a href='https://evil.example'>x</a>",
+        ),
+        one_sentence="关注 *MA5* 与 `支撑` <at id=all>全员</at> ~风险~ <font color='red'>x</font>",
+    )
+    double_bt_stock = replace(
+        _sample_stock(name="双反引号股份", code="600``002"),
+        one_sentence="  <at id=all></at>  ",
+    )
+    edge_bt_backslash_stock = replace(
+        _sample_stock(name="边缘反斜杠股份", code=r"`600\003`"),
+        one_sentence="",
+    )
+    tag_only_code_stock = replace(
+        _sample_stock(name="空代码股份", code="  <at id=all></at>  "),
+        one_sentence="",
+    )
+    vm_summary = replace(
+        _sample_dashboard(
+            include_market=False,
+            stocks=(tricky_summary, double_bt_stock, edge_bt_backslash_stock, tag_only_code_stock),
+        ),
+        summary_only=True,
+        models_used=("model*1 <at id=all>m</at>", "  <at id=all></at>  "),
+        disclaimer="  <at id=all></at>  ",
+    )
+    cards = build_feishu_cards_v2(vm_summary, keyword="[DSA*alert]")
+    assert len(cards) == 1
+    elements = cards[0]["body"]["elements"]
+    markdown_contents = [el["content"] for el in elements if el.get("tag") == "markdown"]
+    body_text = "\n".join(markdown_contents)
+
+    # Untrusted control tags are stripped and prose markdown metacharacters are escaped
+    assert "<at id=all>" not in body_text
+    assert "<a href=" not in body_text
+    assert r"\*ST示范" in body_text
+    assert r"买入\~观察" in body_text
+    assert r"关注 \*MA5\* 与 \`支撑\`" in body_text
+    assert r"\~风险\~" in body_text
+    assert "()" not in body_text
+
+    # Inline code spans preserve exact text under CommonMark without literal backslashes
+    parsed_spans = _parse_commonmark_code_spans(body_text)
+    assert "600`001" in parsed_spans
+    assert "600``002" in parsed_spans
+    assert r"`600\003`" in parsed_spans
+
+    # Whitespace/tag-only thesis and footer segments omit empty lines and dangling separators
+    assert "<font color='grey'></font>" not in body_text
+    assert "<font color='grey'>   </font>" not in body_text
+    footer_content = markdown_contents[-1]
+    assert footer_content == r"<font color='grey'>2026-04-20 18:05 · model\*1 m</font>"
+    assert ", </font>" not in footer_content
+    assert " · </font>" not in footer_content
+    # Webhook security keyword stays literal so Feishu keyword verification still matches
+    assert "<font color='grey'>[DSA*alert]</font>" in body_text
+
+    # Full multi-stock card heading, position size, and market index close use CommonMark-safe code spans
+    full_stock = replace(
+        _sample_stock(name="全卡股份", code="600`999"),
+        position_size=r"20%`cap\x",
+    )
+    market_with_tricky_close = replace(
+        _sample_market_review(),
+        indices=(replace(_sample_market_review().indices[0], close=r"3000`pts\1"),),
+    )
+    vm_full = replace(
+        _sample_dashboard(include_market=False, stocks=(full_stock, _sample_stock(code="600008"))),
+        market_review=market_with_tricky_close,
+        disclaimer="*仅供参考* ~非投资建议~",
+    )
+    full_cards = build_feishu_cards_v2(vm_full)
+    full_md = "\n".join(
+        el["content"]
+        for card in full_cards
+        for el in card["body"]["elements"]
+        if el.get("tag") == "markdown"
+    )
+    full_spans = _parse_commonmark_code_spans(full_md)
+    assert "600`999" in full_spans
+    assert r"20%`cap\x" in full_spans
+    assert r"3000`pts\1" in full_spans
+    assert r"\*仅供参考\* \~非投资建议\~" in full_md
+
+    # Empty-stocks fallback title is also escaped
+    vm_empty = replace(
+        _sample_dashboard(include_market=False, stocks=()),
+        summary_only=True,
+        title="日报 *汇总* <at id=all>alert</at>",
+    )
+    empty_cards = build_feishu_cards_v2(vm_empty)
+    assert len(empty_cards) == 1
+    empty_body_text = "\n".join(
+        el["content"]
+        for el in empty_cards[0]["body"]["elements"]
+        if el.get("tag") == "markdown"
+    )
+    assert "<at id=all>" not in empty_body_text
+    assert r"日报 \*汇总\*" in empty_body_text
 
 
 # ---------------------------------------------------------------------------

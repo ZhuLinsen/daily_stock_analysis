@@ -95,7 +95,7 @@ class AlphaVantageFetcher(BaseFetcher):
                     '1. open': float(values.get('1. open', 0)),
                     '2. high': float(values.get('2. high', 0)),
                     '3. low': float(values.get('3. low', 0)),
-                    '4. close': float(values.get('4. close', 0)),
+                    '4. close': values.get('4. close'),
                     '5. volume': vol_val,
                 })
 
@@ -127,6 +127,8 @@ class AlphaVantageFetcher(BaseFetcher):
 
         # AlphaVantage returns newest-first; sort ascending before computing pct_chg
         df = df.sort_values('date', ascending=True).reset_index(drop=True)
+        close = pd.to_numeric(df['close'], errors='coerce')
+        df['close'] = close.where((close > 0) & (close < float('inf')))
         raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
             df.get('date'),
             df['close'],

@@ -86,6 +86,9 @@ WEB_SETTINGS_HIDDEN_FROM_UI = {
     # CLI-only schedule-mode behavior (python main.py --schedule); the WebUI
     # runtime scheduler does not consult the startup dedup gate.
     "SCHEDULE_STARTUP_DEDUP",
+    # Backend-only opt-in for the A-share sentiment LLM narrative layer
+    # (issue #1939): manual API trigger, default off, no Web settings surface.
+    "MARKET_SENTIMENT_NARRATIVE_ENABLED",
 }
 
 _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
@@ -833,6 +836,20 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "validation": {},
         "display_order": 15,
     },
+    "HITHINK_FINANCE_API_KEY": {
+        "title": "HiThink Finance API Key",
+        "description": "Optional key for unadjusted historical daily bars of ordinary A-share stocks. HiThink uses fixed priority 100 and, with default priorities, runs after Tencent. A source priority above 100 runs after HiThink. Indices, ETFs, HK, and US routes stay unchanged. Existing bars from another source are not overwritten.",
+        "category": "data_source",
+        "data_type": "string",
+        "ui_control": "password",
+        "is_sensitive": True,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": None,
+        "options": [],
+        "validation": {},
+        "display_order": 25,
+    },
     "TICKFLOW_PRIORITY": {
         "title": "TickFlow Daily K-line Priority",
         "description": "Priority for TickFlow in the generic A-share daily K-line route. Registered indices use the fixed Tencent -> AkShare -> TickFlow -> YFinance chain and ignore this setting; realtime quote order is controlled separately by REALTIME_SOURCE_PRIORITY.",
@@ -1317,6 +1334,26 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
             },
         ],
         "warning_codes": ["cloud_deployments_may_disable"],
+    },
+    "ENABLE_CHIP_ESTIMATE": {
+        "title": "Estimate chip distribution locally",
+        "description": "Requires chip distribution. If direct sources fail, query BaoStock daily bars and turnover for mainland Shanghai and Shenzhen shares. Estimates are labelled separately.",
+        "category": "data_source",
+        "data_type": "boolean",
+        "ui_control": "switch",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "false",
+        "options": [],
+        "validation": {},
+        "display_order": 9,
+        "help_key": "settings.data_source.ENABLE_CHIP_ESTIMATE",
+        "examples": ["ENABLE_CHIP_ESTIMATE=true"],
+        "docs": [{
+            "label": "完整指南：数据源配置",
+            "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/full-guide.md#数据源配置",
+        }],
     },
     "NEWS_MAX_AGE_DAYS": {
         "title": "News Max Age (Days)",
@@ -5019,6 +5056,14 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
         "docs": _DOC_FULL_GUIDE_DATA_SOURCE,
         "warning_codes": ["secret_value"],
     },
+    "HITHINK_FINANCE_API_KEY": {
+        "help_key": "settings.data_source.HITHINK_FINANCE_API_KEY",
+        "examples": [
+            "HITHINK_FINANCE_API_KEY=your_hithink_key",
+        ],
+        "docs": _DOC_FULL_GUIDE_DATA_SOURCE,
+        "warning_codes": ["secret_value"],
+    },
     "TICKFLOW_PRIORITY": {
         "help_key": "settings.data_source.TICKFLOW_PRIORITY",
         "examples": ["TICKFLOW_PRIORITY=2"],
@@ -5450,7 +5495,7 @@ def _infer_category(key: str) -> str:
             "NEWS_",
             "BIAS_",
         )
-    ) or key in ("ENABLE_REALTIME_QUOTE", "ENABLE_CHIP_DISTRIBUTION"):
+    ) or key in ("ENABLE_REALTIME_QUOTE", "ENABLE_CHIP_DISTRIBUTION", "ENABLE_CHIP_ESTIMATE"):
         return "data_source"
     if key.startswith((
         "WECHAT",

@@ -40,8 +40,10 @@ class _FakeTickFlowFetcher:
         self.prefetch_quote_calls.append((list(stock_codes), batch_size))
         return len(stock_codes)
 
-    def prefetch_daily_klines(self, stock_codes, days=30):
+    def prefetch_daily_klines(self, stock_codes, days=30, end_date=None):
         self.prefetch_daily_calls.append((list(stock_codes), days))
+        self.prefetch_daily_end_dates = getattr(self, "prefetch_daily_end_dates", [])
+        self.prefetch_daily_end_dates.append(end_date)
         return len(stock_codes)
 
 
@@ -124,6 +126,15 @@ class TestTickFlowManagerRouting(unittest.TestCase):
 
         self.assertEqual(count, 2)
         self.assertEqual(fetcher.prefetch_daily_calls, [(["600519", "000001"], 30)])
+
+    def test_prefetch_daily_klines_forwards_effective_end_date(self):
+        fetcher = _FakeTickFlowFetcher()
+        manager = self._manager(fetcher)
+
+        count = manager.prefetch_daily_klines(["600519"], days=30, end_date="2026-01-02")
+
+        self.assertEqual(count, 1)
+        self.assertEqual(fetcher.prefetch_daily_end_dates, ["2026-01-02"])
 
     def test_daily_data_falls_back_when_tickflow_reports_incomplete_nonempty_data(self):
         tickflow = _FailingDailyFetcher()

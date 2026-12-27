@@ -681,7 +681,11 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _classify_exception_type(exc_type_name: Optional[str]) -> ToolErrorType:
+def _classify_exception_type(
+    exc_type_name: Optional[str],
+    *,
+    is_known_tool: bool = True,
+) -> ToolErrorType:
     name = str(exc_type_name or "").strip().lower()
     if not name:
         return ToolErrorType.PROVIDER_FAILURE
@@ -693,7 +697,7 @@ def _classify_exception_type(exc_type_name: Optional[str]) -> ToolErrorType:
         return ToolErrorType.PARSE_ERROR
     if "ratelimit" in name or "toomanyrequests" in name:
         return ToolErrorType.RATE_LIMITED
-    if name in {"keyerror"}:
+    if name in {"keyerror"} and not is_known_tool:
         return ToolErrorType.UNKNOWN_TOOL
     if name in {"typeerror", "valueerror", "validationerror"}:
         return ToolErrorType.VALIDATION_ERROR
@@ -809,7 +813,10 @@ def classify_tool_outcome(
     # 3. Uncaught exception or explicit failure (ok=False)
     if not ok:
         if exception_type_name:
-            error_type = _classify_exception_type(exception_type_name)
+            error_type = _classify_exception_type(
+                exception_type_name,
+                is_known_tool=is_known_tool,
+            )
         elif payload is not None:
             error_type = _extract_structured_error_type(payload)
         else:
@@ -885,7 +892,7 @@ def classify_tool_outcome(
     # Freshness (affirmative metadata only)
     explicit_fresh = payload.get("freshness")
     is_stale_flag = any(
-        payload.get(k) is True for k in ("is_stale", "price_stale", "fx_stale", "stale")
+        payload.get(k) is True for k in ("is_stale", "price_stale", "fx_stale", "stale", "is_stale_for_session")
     ) or "stale" in source_lower
     is_fresh_flag = any(
         payload.get(k) is False for k in ("is_stale", "price_stale", "stale")

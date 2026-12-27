@@ -16,10 +16,13 @@ import logging
 import os
 import sys
 from contextlib import redirect_stdout
+from dataclasses import replace
 from importlib.metadata import PackageNotFoundError, version as package_version
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from types import MappingProxyType
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from src.agent.factory import get_tool_registry
+from src.agent.skills.base import Skill, SkillManager
 from src.agent.tool_surface import ToolSurface
 from src.agent.tools.execution import (
     ToolAccessContext,
@@ -33,6 +36,11 @@ _EXCLUDED_MCP_TOOL_NAMES = frozenset({"get_portfolio_snapshot"})
 _EXCLUDED_MCP_PREFIXES = ("fxmacrodata_",)
 _ALLOWED_REPORT_TYPES = frozenset({"simple", "detailed", "full", "brief"})
 _MAX_RESOLVE_BATCH_SIZE = 20
+_STRATEGY_URI_PREFIX = "dsa://strategies/"
+_STRATEGY_RESOURCE_MIME_TYPE = "application/json"
+_NONCANONICAL_RESOURCE_URI_SENTINEL = "dsa://invalid/__noncanonical_uri__"
+_MCP_RESOURCE_NOT_FOUND_CODE = -32002
+_MCP_INVALID_PARAMS_CODE = -32602
 
 _ASYNC_TOOL_DESCRIPTORS: List[Dict[str, Any]] = [
     {
@@ -282,8 +290,44 @@ def _validate_mcp_tool_arguments(schema: Optional[Dict[str, Any]], args: Dict[st
     return None
 
 
+class _InvalidResourceUriError(ValueError):
+    """Raised when a resource URI is empty, malformed, or uses disallowed syntax."""
+
+
+class _UnknownResourceUriError(ValueError):
+    """Raised when a canonical strategy URI is not in the built-in whitelist."""
+
+
+def _load_builtin_strategy_whitelist() -> Mapping[str, Skill]:
+    """Load built-in strategies exclusively via SkillManager into a sorted, immutable URI map."""
+    manager = SkillManager()
+    manager.load_builtin_skills()
+    builtin_skills = sorted(
+        (
+            replace(
+                skill,
+                core_rules=list(skill.core_rules),
+                required_tools=list(skill.required_tools),
+                allowed_tools=list(skill.allowed_tools),
+                aliases=list(skill.aliases),
+                market_regimes=list(skill.market_regimes),
+                enabled=False,
+                source="builtin",
+                entrypoint="",
+                bundle_dir="",
+            )
+            for skill in manager.list_skills()
+            if skill.source == "builtin" and skill.name
+        ),
+        key=lambda item: item.name,
+    )
+    return MappingProxyType(
+        {f"{_STRATEGY_URI_PREFIX}{skill.name}": skill for skill in builtin_skills}
+    )
+
+
 class McpReadOnlySurface:
-    """Thin adapter exposing read-only DSA tools and async analysis helpers over MCP."""
+    """Thin adapter exposing read-only DSA tools, built-in strategy resources, and async helpers over MCP."""
 
     def __init__(
         self,
@@ -295,6 +339,86 @@ class McpReadOnlySurface:
         self._include_macro = include_macro
         self._registry = get_tool_registry(self._config)
         self._surface = ToolSurface(self._registry)
+        self._strategy_resources: Mapping[str, Skill] = _load_builtin_strategy_whitelist()
+
+    @property
+    def strategy_resources(self) -> Mapping[str, Skill]:
+        """Return the immutable in-memory built-in strategy whitelist keyed by canonical URI."""
+        return self._strategy_resources
+
+    def list_resources(self) -> List[Dict[str, str]]:
+        """List read-only built-in strategy resource descriptors sorted by strategy name."""
+        return [
+            {
+                "uri": uri,
+                "name": skill.name,
+                "description": skill.description,
+                "mimeType": _STRATEGY_RESOURCE_MIME_TYPE,
+            }
+            for uri, skill in self._strategy_resources.items()
+        ]
+
+    def read_resource(self, uri: Any) -> Dict[str, Any]:
+        """Look up a built-in strategy strictly by exact canonical URI in the in-memory whitelist."""
+        if isinstance(uri, str):
+            raw_uri = uri
+        elif (
+            uri is not None
+            and not isinstance(uri, (bytes, bytearray, dict, list, tuple, set, int, float, bool))
+            and hasattr(uri, "scheme")
+            and hasattr(uri, "path")
+        ):
+            raw_uri = str(uri)
+        else:
+            raise _InvalidResourceUriError("MCP strategy resource URI must be a non-empty string.")
+
+        if raw_uri == _NONCANONICAL_RESOURCE_URI_SENTINEL:
+            raise _InvalidResourceUriError("Non-canonical or traversal MCP resource URI is not allowed.")
+
+        if (
+            not raw_uri
+            or not raw_uri.strip()
+            or raw_uri != raw_uri.strip()
+            or any(ch.isspace() for ch in raw_uri)
+            or ".." in raw_uri
+            or "/." in raw_uri
+            or "\\" in raw_uri
+            or "?" in raw_uri
+            or "#" in raw_uri
+            or "%" in raw_uri
+        ):
+            raise _InvalidResourceUriError(
+                f"Invalid MCP strategy resource URI: {redact_diagnostic_value(raw_uri)}"
+            )
+
+        skill = self._strategy_resources.get(raw_uri)
+        if skill is None:
+            if not raw_uri.startswith(_STRATEGY_URI_PREFIX):
+                raise _InvalidResourceUriError(
+                    f"Unsupported MCP resource URI: {redact_diagnostic_value(raw_uri)}"
+                )
+            strategy_key = raw_uri[len(_STRATEGY_URI_PREFIX):]
+            if not strategy_key or "/" in strategy_key:
+                raise _InvalidResourceUriError(
+                    f"Invalid MCP strategy resource URI: {redact_diagnostic_value(raw_uri)}"
+                )
+            raise _UnknownResourceUriError(
+                f"Unknown built-in strategy resource: {redact_diagnostic_value(raw_uri)}"
+            )
+
+        return {
+            "uri": raw_uri,
+            "name": skill.name,
+            "display_name": skill.display_name,
+            "description": skill.description,
+            "category": skill.category,
+            "core_rules": list(skill.core_rules),
+            "required_tools": list(skill.required_tools),
+            "aliases": list(skill.aliases),
+            "market_regimes": list(skill.market_regimes),
+            "instructions": skill.instructions,
+            "source": "builtin",
+        }
 
     def _is_allowed_surface_tool(self, desc: Dict[str, Any]) -> bool:
         name = str(desc.get("name") or "")
@@ -601,6 +725,246 @@ def _register_call_tool(server: Any, handler: Any, types: Any) -> None:
     call_tool()(legacy_content_handler)
 
 
+def _build_mcp_resource_exception(exc: Exception, types: Any) -> Exception:
+    """Map resource lookup failures to an MCP protocol error that also satisfies ValueError."""
+    message = str(redact_diagnostic_value(str(exc)))
+    invalid_params_code = int(getattr(types, "INVALID_PARAMS", _MCP_INVALID_PARAMS_CODE))
+    code = (
+        invalid_params_code
+        if isinstance(exc, _InvalidResourceUriError)
+        else _MCP_RESOURCE_NOT_FOUND_CODE
+    )
+    error_data_cls = getattr(types, "ErrorData", None)
+    try:
+        from mcp.shared.exceptions import McpError
+    except ImportError:
+        McpError = None  # type: ignore[assignment]
+
+    if McpError is not None and error_data_cls is not None:
+        class _McpStrategyResourceError(McpError, ValueError):
+            def __init__(self, err_data: Any) -> None:
+                McpError.__init__(self, err_data)
+
+        return _McpStrategyResourceError(error_data_cls(code=code, message=message))
+    return ValueError(message)
+
+
+def _surface_allowed_resource_uris(surface: Any) -> frozenset[str]:
+    list_resources_fn = getattr(surface, "list_resources", None)
+    if not callable(list_resources_fn):
+        return frozenset()
+    try:
+        items = list_resources_fn()
+    except Exception:
+        return frozenset()
+    if not isinstance(items, list):
+        return frozenset()
+    return frozenset(
+        item["uri"]
+        for item in items
+        if isinstance(item, dict) and isinstance(item.get("uri"), str)
+    )
+
+
+class _CanonicalResourceReadStream:
+    """Prevent SDK URL parsers from normalizing dot-segment or non-canonical resource URIs into valid ones."""
+
+    def __init__(self, inner: Any, surface: Any) -> None:
+        self._inner = inner
+        self._surface = surface
+        self._allowed_uris: Optional[frozenset[str]] = None
+
+    def _get_allowed_uris(self) -> frozenset[str]:
+        if self._allowed_uris is None:
+            self._allowed_uris = _surface_allowed_resource_uris(self._surface)
+        return self._allowed_uris
+
+    async def __aenter__(self) -> "_CanonicalResourceReadStream":
+        enter = getattr(self._inner, "__aenter__", None)
+        if callable(enter):
+            await enter()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        exit_fn = getattr(self._inner, "__aexit__", None)
+        if callable(exit_fn):
+            return await exit_fn(exc_type, exc, tb)
+        return False
+
+    def __aiter__(self) -> "_CanonicalResourceReadStream":
+        return self
+
+    async def __anext__(self) -> Any:
+        item = await self._inner.__anext__()
+        return self._inspect(item)
+
+    async def receive(self) -> Any:
+        item = await self._inner.receive()
+        return self._inspect(item)
+
+    async def aclose(self) -> None:
+        aclose_fn = getattr(self._inner, "aclose", None)
+        if callable(aclose_fn):
+            await aclose_fn()
+
+    def _inspect(self, item: Any) -> Any:
+        rpc_msg = getattr(item, "message", item)
+        root = getattr(rpc_msg, "root", rpc_msg)
+        if getattr(root, "method", None) != "resources/read":
+            return item
+        params = getattr(root, "params", None)
+        if not isinstance(params, dict):
+            return item
+        raw_uri = params.get("uri")
+        if not isinstance(raw_uri, str) or not raw_uri.strip():
+            return item
+        allowed_uris = self._get_allowed_uris()
+        if raw_uri in allowed_uris:
+            return item
+
+        needs_sentinel = (
+            ".." in raw_uri
+            or "/." in raw_uri
+            or "%" in raw_uri
+            or "\\" in raw_uri
+            or raw_uri != raw_uri.strip()
+            or any(ch.isspace() for ch in raw_uri)
+        )
+        if not needs_sentinel and allowed_uris:
+            try:
+                from pydantic import AnyUrl
+
+                if str(AnyUrl(raw_uri)) in allowed_uris:
+                    needs_sentinel = True
+            except Exception:
+                pass
+
+        if needs_sentinel:
+            sanitized_params = {**params, "uri": _NONCANONICAL_RESOURCE_URI_SENTINEL}
+            try:
+                root.params = sanitized_params
+            except Exception:
+                model_copy = getattr(root, "model_copy", None)
+                if callable(model_copy):
+                    new_root = model_copy(update={"params": sanitized_params})
+                    try:
+                        rpc_msg.root = new_root
+                    except Exception:
+                        pass
+        return item
+
+
+def _register_resources(server: Any, surface: McpReadOnlySurface, types: Any) -> None:
+    """Register resources/list and resources/read compatibly across mcp>=1.0.0,<2."""
+    list_resources_fn = getattr(server, "list_resources", None)
+    resource_cls = getattr(types, "Resource", None)
+    request_handlers = getattr(server, "request_handlers", None)
+    server_result_cls = getattr(types, "ServerResult", None)
+
+    if callable(list_resources_fn) and resource_cls is not None:
+        @list_resources_fn()
+        async def handle_list_resources() -> List[Any]:
+            return [
+                resource_cls(
+                    uri=desc["uri"],
+                    name=desc["name"],
+                    description=desc.get("description") or "",
+                    mimeType=desc.get("mimeType") or _STRATEGY_RESOURCE_MIME_TYPE,
+                )
+                for desc in surface.list_resources()
+            ]
+    elif (
+        isinstance(request_handlers, dict)
+        and getattr(types, "ListResourcesRequest", None) is not None
+        and getattr(types, "ListResourcesResult", None) is not None
+        and server_result_cls is not None
+        and resource_cls is not None
+    ):
+        async def legacy_list_resources_handler(_req: Any) -> Any:
+            resources = [
+                resource_cls(
+                    uri=desc["uri"],
+                    name=desc["name"],
+                    description=desc.get("description") or "",
+                    mimeType=desc.get("mimeType") or _STRATEGY_RESOURCE_MIME_TYPE,
+                )
+                for desc in surface.list_resources()
+            ]
+            return server_result_cls(types.ListResourcesResult(resources=resources))
+
+        request_handlers[types.ListResourcesRequest] = legacy_list_resources_handler
+
+    read_resource_request = getattr(types, "ReadResourceRequest", None)
+    read_resource_result_cls = getattr(types, "ReadResourceResult", None)
+    text_resource_contents_cls = getattr(types, "TextResourceContents", None)
+
+    if (
+        isinstance(request_handlers, dict)
+        and read_resource_request is not None
+        and read_resource_result_cls is not None
+        and text_resource_contents_cls is not None
+        and server_result_cls is not None
+    ):
+        async def handle_read_resource_request(req: Any) -> Any:
+            req_params = getattr(req, "params", None)
+            raw_uri = getattr(req_params, "uri", None)
+            try:
+                payload = await asyncio.to_thread(surface.read_resource, raw_uri)
+            except Exception as exc:
+                raise _build_mcp_resource_exception(exc, types) from exc
+            text = json.dumps(payload, ensure_ascii=False)
+            return server_result_cls(
+                read_resource_result_cls(
+                    contents=[
+                        text_resource_contents_cls(
+                            uri=payload["uri"],
+                            text=text,
+                            mimeType=_STRATEGY_RESOURCE_MIME_TYPE,
+                        )
+                    ]
+                )
+            )
+
+        request_handlers[read_resource_request] = handle_read_resource_request
+    elif callable(getattr(server, "read_resource", None)):
+        read_resource_fn = server.read_resource
+        try:
+            from mcp.server.lowlevel.helper_types import ReadResourceContents
+        except ImportError:
+            ReadResourceContents = None  # type: ignore[assignment]
+
+        use_helper_contents = (
+            ReadResourceContents is not None
+            and getattr(type(server), "__module__", "").startswith("mcp.")
+        )
+
+        @read_resource_fn()
+        async def handle_read_resource_fallback(uri: Any) -> Any:
+            try:
+                payload = await asyncio.to_thread(surface.read_resource, uri)
+            except Exception as exc:
+                raise _build_mcp_resource_exception(exc, types) from exc
+            text = json.dumps(payload, ensure_ascii=False)
+            if use_helper_contents:
+                return [ReadResourceContents(content=text, mime_type=_STRATEGY_RESOURCE_MIME_TYPE)]
+            return text
+
+    orig_run = getattr(server, "run", None)
+    if callable(orig_run):
+        async def guarded_run(read_stream: Any, write_stream: Any, *args: Any, **kwargs: Any) -> Any:
+            return await orig_run(
+                _CanonicalResourceReadStream(read_stream, surface),
+                write_stream,
+                *args,
+                **kwargs,
+            )
+
+        try:
+            setattr(server, "run", guarded_run)
+        except (AttributeError, TypeError):
+            pass
+
+
 def build_mcp_server(surface: McpReadOnlySurface) -> Tuple[Any, Any]:
     """Build a low-level MCP Server bound to ``surface``."""
     Server, _, types = _import_mcp_sdk()
@@ -630,6 +994,7 @@ def build_mcp_server(surface: McpReadOnlySurface) -> Tuple[Any, Any]:
         )
 
     _register_call_tool(server, handle_call_tool, types)
+    _register_resources(server, surface, types)
 
     return server, types
 

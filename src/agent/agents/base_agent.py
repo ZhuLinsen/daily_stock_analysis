@@ -232,11 +232,24 @@ class BaseAgent(ABC):
         4. Call :meth:`post_process` to produce an opinion.
         5. Append the opinion to ``ctx.opinions``.
         """
+        from src.agent.news_evidence import (
+            NewsEvidenceAccumulator, get_current_news_evidence, reset_news_evidence_scope,
+            set_news_evidence_accumulator,
+        )
+
         t0 = time.time()
         result = StageResult(stage_name=self.agent_name, status=StageStatus.RUNNING)
+        parent = get_current_news_evidence()
+        stage = None
+        token = None
 
         try:
             messages = self._build_messages(ctx)
+            # The decision prompt is assembled above, after all parallel opinions
+            # have been joined. Attribute other stages' tool calls independently.
+            if parent is not None and self.agent_name != "decision":
+                stage = NewsEvidenceAccumulator()
+                token = set_news_evidence_accumulator(stage)
 
             # Restrict tools if the agent declares a subset
             registry = self._filtered_registry()
@@ -319,6 +332,9 @@ class BaseAgent(ABC):
             result.error = str(exc)
             result.failure_reason = StageFailureReason.STAGE_FAILURE
         finally:
+            if stage is not None and parent is not None:
+                reset_news_evidence_scope(token)
+                parent.finish_stage(stage, result.opinion if result.status == StageStatus.COMPLETED else None)
             result.duration_s = round(time.time() - t0, 2)
 
         return result
@@ -378,6 +394,9 @@ class BaseAgent(ABC):
         analysis_context_pack_summary = ctx.meta.get("analysis_context_pack_summary")
         if isinstance(analysis_context_pack_summary, str) and analysis_context_pack_summary:
             messages.append({"role": "user", "content": analysis_context_pack_summary})
+        analysis_memory_section = ctx.meta.get("analysis_memory_section")
+        if isinstance(analysis_memory_section, str) and analysis_memory_section.strip():
+            messages.append({"role": "user", "content": analysis_memory_section})
 
         # Inject pre-fetched data as a synthetic assistant context
         cached_data = self._inject_cached_data(ctx)
@@ -401,6 +420,10 @@ class BaseAgent(ABC):
         import json
         parts: List[str] = []
         for key, value in ctx.data.items():
+            if (self.agent_name == "decision" and key == "intel_opinion"
+                    and any(op.raw_data is value for op in ctx.opinions)):
+                # DecisionAgent includes this exact opinion in the evidence chain.
+                continue
             if value is not None:
                 payload = (
                     sanitize_portfolio_context_for_llm(value)
@@ -447,7 +470,8 @@ class BaseAgent(ABC):
         if not self.memory.enabled or not ctx.stock_code:
             return ""
 
-        entries = self.memory.get_stock_history(ctx.stock_code, limit=3)
+        has_structured_memory = bool(str(ctx.meta.get("analysis_memory_section") or "").strip())
+        entries = [] if has_structured_memory else self.memory.get_stock_history(ctx.stock_code, limit=3)
         review = self.memory.get_decision_signal_review(ctx.stock_code)
         if not entries and review is None:
             return ""

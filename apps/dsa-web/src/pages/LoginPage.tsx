@@ -1,6 +1,5 @@
 import type React from 'react';
 import { useEffect, useRef, useState } from 'react';
-import { motion, useMotionValue, useTransform, useSpring } from "motion/react";
 import { Lock, Loader2, Cpu, TrendingUp, Network, ShieldCheck } from "lucide-react";
 import { Button, Input, ParticleBackground } from '../components/common';
 import { UiLanguageToggle } from '../components/i18n/UiLanguageToggle';
@@ -40,24 +39,29 @@ const LoginPage: React.FC = () => {
 
   const isFirstTime = setupState === 'no_password' || !passwordSet;
 
-  // 3D Tilt effect values
-  const mouseX = useMotionValue(0);
-  const mouseY = useMotionValue(0);
-
-  // Smooth out the mouse movement
-  const smoothX = useSpring(mouseX, { damping: 30, stiffness: 200 });
-  const smoothY = useSpring(mouseY, { damping: 30, stiffness: 200 });
+  const rootRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    const prefersReducedMotion =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (prefersReducedMotion) {
+      return;
+    }
+
     const handleMouseMove = (e: MouseEvent) => {
+      const node = rootRef.current;
+      if (!node || window.innerWidth <= 0 || window.innerHeight <= 0) {
+        return;
+      }
       const x = e.clientX / window.innerWidth - 0.5;
       const y = e.clientY / window.innerHeight - 0.5;
-      mouseX.set(x);
-      mouseY.set(y);
+      node.style.setProperty('--login-px', x.toFixed(4));
+      node.style.setProperty('--login-py', y.toFixed(4));
     };
-    window.addEventListener("mousemove", handleMouseMove);
+    window.addEventListener("mousemove", handleMouseMove, { passive: true });
     return () => window.removeEventListener("mousemove", handleMouseMove);
-  }, [mouseX, mouseY]);
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -86,7 +90,10 @@ const LoginPage: React.FC = () => {
   };
 
   return (
-    <div className="relative flex min-h-screen flex-col justify-center overflow-hidden bg-[var(--login-bg-main)] py-12 font-sans selection:bg-[var(--login-accent-soft)] sm:px-6 lg:px-8 [perspective:1500px]">
+    <div
+      ref={rootRef}
+      className="relative flex min-h-screen flex-col justify-center overflow-hidden bg-[var(--login-bg-main)] py-12 font-sans selection:bg-[var(--login-accent-soft)] sm:px-6 lg:px-8 [perspective:1500px]"
+    >
       {/* Dynamic Background */}
       <ParticleBackground />
 
@@ -98,42 +105,18 @@ const LoginPage: React.FC = () => {
       <div className="absolute inset-0 z-0 bg-[linear-gradient(to_right,var(--login-grid-line)_1px,transparent_1px),linear-gradient(to_bottom,var(--login-grid-line)_1px,transparent_1px)] bg-[size:24px_24px] [mask-image:var(--login-grid-mask)]" />
 
       {/* Parallax Glowing Orbs */}
-      <motion.div
-        style={{
-          x: useTransform(smoothX, [-0.5, 0.5], [-50, 50]),
-          y: useTransform(smoothY, [-0.5, 0.5], [-50, 50]),
-        }}
-        className="absolute left-[20%] top-[20%] -z-10 h-[300px] w-[300px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--login-accent-glow)] blur-[100px]"
-      />
-      <motion.div
-        style={{
-          x: useTransform(smoothX, [-0.5, 0.5], [60, -60]),
-          y: useTransform(smoothY, [-0.5, 0.5], [60, -60]),
-        }}
-        className="absolute right-[20%] bottom-[10%] -z-10 h-[400px] w-[400px] translate-x-1/2 translate-y-1/2 rounded-full bg-emerald-600/10 blur-[120px]"
-      />
+      <div className="login-parallax-orb-a absolute left-[20%] top-[20%] -z-10 h-[300px] w-[300px] rounded-full bg-[var(--login-accent-glow)] blur-[100px]" />
+      <div className="login-parallax-orb-b absolute right-[20%] bottom-[10%] -z-10 h-[400px] w-[400px] rounded-full bg-emerald-600/10 blur-[120px]" />
 
       <div className="sm:mx-auto sm:w-full sm:max-w-md relative z-10">
-        <motion.div
-          initial={{ opacity: 0, y: -20 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.5, ease: "easeOut" }}
-          className="flex flex-col items-center justify-center mb-10 relative"
-        >
+        <div className="login-enter-header flex flex-col items-center justify-center mb-10 relative">
           {/* Immersive Full-Height Background Logo */}
-          <motion.div
-            style={{
-              x: useTransform(smoothX, [-0.5, 0.5], [-8, 8]),
-              y: useTransform(smoothY, [-0.5, 0.5], [-8, 8]),
-              rotate: useTransform(smoothX, [-0.5, 0.5], [-0.5, 0.5]),
-            }}
-            className="pointer-events-none absolute -top-[20vh] -z-10 opacity-80"
-          >
+          <div className="login-parallax-logo pointer-events-none absolute -top-[20vh] -z-10 opacity-80">
             <div className="relative flex h-[120vh] w-[120vh] items-center justify-center rounded-full border border-[var(--login-accent-soft)] bg-gradient-to-br from-[var(--login-accent-soft)] to-[hsl(214_100%_20%_/_0.18)] shadow-[inset_0_0_200px_var(--login-accent-glow)] blur-[4px]">
               <Cpu className="h-[70vh] w-[70vh] text-[hsl(200_80%_22%_/_0.4)] brightness-50" />
               <TrendingUp className="absolute h-[25vh] w-[25vh] translate-x-[15vh] translate-y-[15vh] text-emerald-900/30 brightness-50" />
             </div>
-          </motion.div>
+          </div>
 
           <div className="mt-8 flex flex-col items-center">
             <h2 className="text-4xl font-extrabold tracking-tighter text-[var(--login-text-primary)] sm:text-6xl">
@@ -145,23 +128,13 @@ const LoginPage: React.FC = () => {
             </h3>
           </div>
 
-          <motion.div 
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            transition={{ delay: 0.3 }}
-            className="mt-6 flex items-center gap-2 rounded-full border border-[var(--login-accent-border)] bg-[var(--login-accent-soft)] px-3 py-1 text-[10px] font-medium text-[var(--login-accent-text)] backdrop-blur-sm"
-          >
+          <div className="login-enter-badge mt-6 flex items-center gap-2 rounded-full border border-[var(--login-accent-border)] bg-[var(--login-accent-soft)] px-3 py-1 text-[10px] font-medium text-[var(--login-accent-text)] backdrop-blur-sm">
             <Network className="h-3 w-3" />
             <span>V3.X QUANTITATIVE SYSTEM</span>
-          </motion.div>
-        </motion.div>
+          </div>
+        </div>
 
-        <motion.div
-          initial={{ opacity: 0, scale: 0.95 }}
-          animate={{ opacity: 1, scale: 1 }}
-          transition={{ duration: 0.5, delay: 0.1 }}
-          className="relative group z-20 pointer-events-auto"
-        >
+        <div className="login-enter-card relative group z-20 pointer-events-auto">
           {/* Card Border Glow */}
           <div className="pointer-events-none absolute -inset-0.5 rounded-3xl bg-gradient-to-b from-[var(--login-accent-glow)] to-[hsl(214_100%_56%_/_0.18)] opacity-50 blur-sm transition duration-1000 group-hover:opacity-100 group-hover:duration-200" />
 
@@ -226,18 +199,14 @@ const LoginPage: React.FC = () => {
               </div>
 
               {error && (
-                <motion.div
-                  initial={{ opacity: 0, height: 0 }}
-                  animate={{ opacity: 1, height: 'auto' }}
-                  className="overflow-hidden"
-                >
+                <div className="login-enter-error overflow-hidden">
                   <SettingsAlert
                     title={isFirstTime ? t('login.setupFailed') : t('login.validationFailed')}
                     message={isParsedApiError(error) ? error.message : error}
                     variant="error"
                     className="!border-[var(--login-error-border)] !bg-[var(--login-error-bg)] !text-[var(--login-error-text)]"
                   />
-                </motion.div>
+                </div>
               )}
 
               <Button
@@ -261,23 +230,115 @@ const LoginPage: React.FC = () => {
               </Button>
             </form>
           </div>
-        </motion.div>
+        </div>
 
         {/* Footer info */}
-        <motion.p 
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          transition={{ delay: 0.6 }}
-          className="mt-8 text-center font-mono text-xs uppercase tracking-wider text-[var(--login-text-muted)]"
-        >
+        <p className="login-enter-footer mt-8 text-center font-mono text-xs uppercase tracking-wider text-[var(--login-text-muted)]">
           Secure Connection Established via DSA-V3-TLS
-        </motion.p>
+        </p>
       </div>
 
       <style dangerouslySetInnerHTML={{ __html: `
         @keyframes shimmer {
           100% {
             transform: translateX(100%);
+          }
+        }
+        @keyframes loginFadeDown {
+          from {
+            opacity: 0;
+            transform: translateY(-20px);
+          }
+          to {
+            opacity: 1;
+            transform: translateY(0);
+          }
+        }
+        @keyframes loginFadeIn {
+          from {
+            opacity: 0;
+          }
+          to {
+            opacity: 1;
+          }
+        }
+        @keyframes loginCardIn {
+          from {
+            opacity: 0;
+            transform: scale(0.95);
+          }
+          to {
+            opacity: 1;
+            transform: scale(1);
+          }
+        }
+        @keyframes loginErrorIn {
+          from {
+            opacity: 0;
+            transform: translateY(-4px);
+          }
+          to {
+            opacity: 1;
+            transform: translateY(0);
+          }
+        }
+        .login-parallax-orb-a {
+          transform: translate(
+            calc(-50% + var(--login-px, 0) * 100px),
+            calc(-50% + var(--login-py, 0) * 100px)
+          );
+          transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+        }
+        .login-parallax-orb-b {
+          transform: translate(
+            calc(50% + var(--login-px, 0) * -120px),
+            calc(50% + var(--login-py, 0) * -120px)
+          );
+          transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+        }
+        .login-parallax-logo {
+          transform: translate(
+            calc(var(--login-px, 0) * 16px),
+            calc(var(--login-py, 0) * 16px)
+          ) rotate(calc(var(--login-px, 0) * 1deg));
+          transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+        }
+        .login-enter-header {
+          animation: loginFadeDown 0.5s ease-out both;
+        }
+        .login-enter-badge {
+          animation: loginFadeIn 0.3s ease-out 0.3s both;
+        }
+        .login-enter-card {
+          animation: loginCardIn 0.5s ease-out 0.1s both;
+        }
+        .login-enter-error {
+          animation: loginErrorIn 0.2s ease-out both;
+        }
+        .login-enter-footer {
+          animation: loginFadeIn 0.3s ease-out 0.6s both;
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .login-parallax-orb-a,
+          .login-parallax-orb-b,
+          .login-parallax-logo {
+            transition: none;
+          }
+          .login-parallax-orb-a {
+            transform: translate(-50%, -50%);
+          }
+          .login-parallax-orb-b {
+            transform: translate(50%, 50%);
+          }
+          .login-parallax-logo {
+            transform: none;
+          }
+          .login-enter-header,
+          .login-enter-badge,
+          .login-enter-card,
+          .login-enter-error,
+          .login-enter-footer {
+            animation: none;
           }
         }
       `}} />

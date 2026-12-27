@@ -127,6 +127,7 @@ class HistoryLoaderTestCase(unittest.TestCase):
                 "600519",
                 end_date="2026-04-15",
                 days=60,
+                min_records=60,
             )
             self.assertEqual(list(df["date"]), ["2026-04-14", "2026-04-15"])
         finally:

@@ -27,7 +27,7 @@ import logging
 import os
 import time
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime as _real_datetime, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Dict, Any
 
@@ -838,6 +838,16 @@ class LongbridgeFetcher(BaseFetcher):
                 circ_mv = round(price * circulating, 2)
 
         volume_ratio = self._compute_volume_ratio(symbol, volume)
+        provider_timestamp = None
+        raw_q_ts = getattr(q, "timestamp", None)
+        if isinstance(raw_q_ts, _real_datetime):
+            provider_timestamp = (
+                raw_q_ts.replace(tzinfo=timezone.utc).isoformat()
+                if raw_q_ts.tzinfo is None
+                else raw_q_ts.isoformat()
+            )
+        elif isinstance(raw_q_ts, (int, float)) and not isinstance(raw_q_ts, bool) and raw_q_ts > 0:
+            provider_timestamp = _real_datetime.fromtimestamp(float(raw_q_ts), tz=timezone.utc).isoformat()
 
         quote = UnifiedRealtimeQuote(
             code=stock_code,
@@ -859,6 +869,7 @@ class LongbridgeFetcher(BaseFetcher):
             pb_ratio=pb_ratio,
             total_mv=total_mv,
             circ_mv=circ_mv,
+            provider_timestamp=provider_timestamp,
         )
 
         logger.info(

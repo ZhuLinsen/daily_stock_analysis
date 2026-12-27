@@ -35,7 +35,7 @@ from tenacity import (
 )
 
 from .base import BaseFetcher, DataFetchError, RateLimitError, STANDARD_COLUMNS,is_bse_code, is_st_stock, is_kc_cy_stock, normalize_stock_code, _is_hk_market
-from .realtime_types import UnifiedRealtimeQuote, ChipDistribution
+from .realtime_types import UnifiedRealtimeQuote, ChipDistribution, chip_unavailable, chip_error_code
 from src.config import get_config
 from src.core.trading_calendar import get_effective_trading_date
 import os
@@ -1598,18 +1598,20 @@ class TushareFetcher(BaseFetcher):
         """
         if _is_us_code(stock_code):
             logger.warning(f"[Tushare] TushareFetcher does not support chip distribution for US stock {stock_code}")
-            return None
+            return chip_unavailable('Unsupported')
         
         if _is_etf_code(stock_code):
             logger.warning(f"[Tushare] TushareFetcher does not support chip distribution for ETF {stock_code}")
-            return None
+            return chip_unavailable('Unsupported')
 
         if _is_hk_market(stock_code):
             logger.warning(f"[Tushare] TushareFetcher does not support chip distribution for HK stock {stock_code}")
-            return None
+            return chip_unavailable('Unsupported')
         
-        if self._api is None or self.is_api_denied("cyq_chips"):
-            return None
+        if self._api is None:
+            return chip_unavailable("NotConfigured")
+        if self.is_api_denied("cyq_chips"):
+            return chip_unavailable("PermissionCooldown")
 
         try:
             # 19点之后才有当天数据
@@ -1643,6 +1645,7 @@ class TushareFetcher(BaseFetcher):
 
                 chip = ChipDistribution(
                     code=stock_code,
+                    source="tushare",
                     date=datetime.strptime(start_date, '%Y-%m-%d' if '-' in start_date else '%Y%m%d').strftime('%Y-%m-%d'),
                     profit_ratio=metrics['获利比例'],
                     avg_cost=metrics['平均成本'],
@@ -1661,10 +1664,11 @@ class TushareFetcher(BaseFetcher):
                 )
                 return chip
         except TusharePermissionError:
-            return None
+            return chip_unavailable("PermissionDenied")
         except Exception as e:
-            logger.warning(f"[Tushare] Failed to fetch chip distribution for {stock_code}: {e}")
-            return None
+            reason = chip_error_code(e)
+            logger.warning("Tushare chip distribution failed for %s (%s)", stock_code, reason)
+            return chip_unavailable(reason)
 
     def compute_cyq_metrics(self, df: pd.DataFrame, current_price: float) -> dict:
         """

@@ -143,7 +143,7 @@ def _is_deployment_auth_ready(spec: Any) -> bool:
         return True
     if str(getattr(spec, "api_key", "") or "").strip():
         return True
-    if getattr(spec, "auth_mode", "") in {"vertex_adc", "azure_default_credential"}:
+    if getattr(spec, "auth_mode", "") in {"vertex_adc", "azure_default_credential", "bedrock_sigv4"}:
         return True
     extra_headers = getattr(spec, "extra_headers", None) or {}
     auth_header_name = str(getattr(spec, "auth_header_name", "") or "").strip()

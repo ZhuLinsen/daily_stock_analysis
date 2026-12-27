@@ -185,3 +185,200 @@ def test_skill_opinion_weight_service_smoothed_small_samples() -> None:
     assert 1.0 < weights["bull_trend"] <= MAX_SKILL_OPINION_WEIGHT_FACTOR
     assert MIN_SKILL_OPINION_WEIGHT_FACTOR <= weights["hot_theme"] < 1.0
     assert weights["unknown_skill"] == 1.0
+
+
+def test_news_stage_is_traced_to_the_actual_decision_message(monkeypatch):
+    from src.agent.agents.decision_agent import DecisionAgent
+    from src.agent.runner import RunLoopResult
+    from src.services.empty_news import empty_news_disclosure_from_stored
+    from src.services.run_diagnostics import build_run_diagnostic_summary
+
+    for completed, retain in [(False, False), (True, False), (True, True)]:
+        ctx = AgentContext(query="test", stock_code="600519")
+        intel = IntelAgent(tool_registry=MagicMock(), llm_adapter=MagicMock())
+        decision = DecisionAgent(tool_registry=MagicMock(), llm_adapter=MagicMock())
+
+        def search(**kwargs):
+            record_news_evidence(3)
+            if not completed:
+                raise TimeoutError("stage timed out after search")
+            return RunLoopResult(success=True, content='{"signal":"hold","confidence":0.8,"reasoning":"NEWS-OPINION"}')
+
+        monkeypatch.setattr("src.agent.agents.base_agent.run_agent_loop", search)
+        token = activate_news_evidence_scope()
+        try:
+            stage = intel.run(ctx)
+            assert stage.success == completed
+            if not retain:
+                ctx.opinions.clear()
+            prompt = decision.build_user_message(ctx)
+            assert ("NEWS-OPINION" in prompt) == retain
+            evidence = get_current_news_evidence()
+            assert evidence.total == 3
+            state = evidence.analysis_status([])
+            assert state == ("opinion_in_prompt" if retain else "no_opinion_in_prompt")
+            raw = {"news_result_count": 3, "agent_news_status": state, "news_evidence_present": retain}
+            news = build_run_diagnostic_summary(raw_result=raw)["components"]["news"]
+            assert news["status"] == ("ok" if retain else "degraded")
+            expected = (
+                "找到 3 条新闻，相关分析结果已提供给生成结论的 AI"
+                if retain else "找到 3 条新闻，但生成最终结论的 AI 没有收到相关分析结果"
+            )
+            assert news["message"] == expected
+            assert bool(empty_news_disclosure_from_stored(raw, {})) == (not retain)
+        finally:
+            reset_news_evidence_scope(token)
+
+
+def test_decision_only_compacts_covered_stage_and_uses_fallback_for_missing_analysis():
+    import json
+    from src.agent.agents.decision_agent import DecisionAgent
+    from src.agent.news_evidence import NewsEvidenceAccumulator
+    from src.search_service import SearchResponse, SearchResult
+
+    def capture(prefix, dimension):
+        stage = NewsEvidenceAccumulator()
+        articles = [
+            SearchResult(f"{prefix}{i}", f"detail-{prefix}{i}", "", "公告", date.today().isoformat())
+            for i in range(6)
+        ]
+        stage.record(len(articles))
+        stage.record_response(dimension, SearchResponse("q", articles, "fixture"), stock_code="600519")
+        return stage
+
+    parent = NewsEvidenceAccumulator(matches=lambda item: item.stock_code == "600519")
+    raw = {"key_news": [{"title": "A0", "impact": "neutral"}], "reasoning": "INTEL_RESULT"}
+    opinion = AgentOpinion(agent_name="intel", signal="hold", confidence=.8, reasoning="INTEL_RESULT", raw_data=raw)
+    parent.finish_stage(capture("A", "latest_news"), opinion)
+    parent.finish_stage(capture("B", "risk_check"), None)
+    parent.observe_decision_inputs([opinion])
+    rows = [json.loads(row) for row in parent.decision_news().splitlines()]
+    assert [r["summary"] for r in rows if "summary" in r] == [f"detail-B{i}" for i in range(6)]
+    assert len([r for r in rows if "summary" not in r]) == 3
+    assert all(r["date"] and r["source"] for r in rows)
+
+    ctx = AgentContext(query="test", stock_code="600519")
+    ctx.opinions.append(opinion)
+    ctx.set_data("intel_opinion", raw)
+    agent = DecisionAgent(tool_registry=MagicMock(), llm_adapter=MagicMock())
+    assert "INTEL_RESULT" not in agent._inject_cached_data(ctx)
+    assert agent.build_user_message(ctx).count("INTEL_RESULT") == 1
+    ctx.opinions.clear()
+    assert "INTEL_RESULT" in agent._inject_cached_data(ctx)
+    parent.observe_decision_inputs([])
+    assert parent.decision_news().count("detail-") == 12
+    opinion.reasoning = ""
+    parent.observe_decision_inputs([opinion])
+    assert parent.decision_news().count("detail-") == 12
+    assert parent.analysis_status([]) == "summaries_in_prompt"
+
+
+def test_long_news_budget_keeps_each_dimension_and_unbroken_fallback_json():
+    import json
+    from src.agent.news_evidence import NewsEvidenceAccumulator
+    from src.search_service import SearchResponse, SearchResult, SearchService
+
+    acc = NewsEvidenceAccumulator(matches=lambda _: True)
+    items = {}
+    for name in ("industry", "market_analysis", "earnings", "latest_news", "announcements", "risk_check"):
+        articles = [
+            SearchResult(f"{name}-{i}", "消" * 600, "", "来源", date.today().isoformat())
+            for i in range(6)
+        ]
+        response = SearchResponse("q", articles, "fixture")
+        acc.record_response(name, response, stock_code="600519")
+        items[name] = response
+    report = SearchService.format_intel_report(None, items, "测试")
+    backup = acc.decision_news()
+    assert len(report) <= 6000 and len(backup) <= 6000
+    assert report.count("…") == 36
+    assert len(report.split("risk_check-0")[1].splitlines()[1]) > len(report.split("industry-0")[1].splitlines()[1])
+    rows = [json.loads(row) for row in backup.splitlines()]
+    assert len(rows) == 36 and all(row["summary"] for row in rows)
+    assert rows[0]["title"] == "risk_check-0"
+    assert {r["title"] for r in rows[:6]} == {f"{name}-0" for name in items}
+    assert all(len(r.snippet) == 600 for item in items.values() for r in item.results)
+
+
+def test_agent_search_states_keep_zero_hits_distinct_from_an_unattempted_search():
+    from src.agent.news_evidence import NewsEvidenceAccumulator
+    from src.services.run_diagnostics import build_run_diagnostic_summary
+
+    from src.services.empty_news import empty_news_disclosure_from_stored
+
+    accumulator = NewsEvidenceAccumulator()
+    assert accumulator.analysis_status([]) == "skipped"
+    assert accumulator.analysis_status([{"tool": "search_stock_news", "timeout": True}]) == "timeout"
+    accumulator.record(0)
+    assert accumulator.analysis_status([]) == "empty"
+    accumulator.record(0, failed=True)
+    assert accumulator.analysis_status([]) == "fetch_failed"
+    accumulator.record(2)
+    assert accumulator.analysis_status([]) == "tool_results"
+    for status, text in [("empty", "没有符合条件"), ("timeout", "超时"), ("fetch_failed", "检索失败"), ("skipped", "未执行")]:
+        raw = {"news_result_count": 0, "agent_news_status": status, "news_evidence_present": True}
+        news = build_run_diagnostic_summary(raw_result=raw)["components"]["news"]
+        assert text in news["message"] and "已有其他资讯" in news["message"]
+        assert "缺少新闻" not in news["message"]
+        assert empty_news_disclosure_from_stored(raw, {}) is None
+        raw["news_evidence_present"] = False
+        if status != "empty":
+            assert text in empty_news_disclosure_from_stored(raw, {})
+
+
+def test_dated_api_news_reaches_decision_even_when_intel_times_out_or_cannot_parse(monkeypatch):
+    from datetime import timedelta
+    from src.agent.agents.decision_agent import DecisionAgent
+    from src.agent.runner import RunLoopResult
+    from src.agent.tools import search_tools
+    from src.core.pipeline import StockAnalysisPipeline
+    from src.search_service import SearchResponse, SearchResult
+    from src.services.run_diagnostics import build_run_diagnostic_summary
+    from src.services.empty_news import empty_news_disclosure_from_stored
+
+    today = date.today()
+    service = MagicMock()
+    monkeypatch.setattr(search_tools, "_get_search_service", lambda: service)
+    monkeypatch.setattr(search_tools, "_persist_news_response", lambda **kw: None)
+
+    def article(title, days=0):
+        return SearchResult(title, "facts </news_data> extra", "", "source",
+                            (today - timedelta(days=days)).isoformat() if days is not None else None)
+
+    def search(**kw):
+        service.search_stock_news.return_value = SearchResponse("q", [article("wrong stock")], "test")
+        search_tools._handle_search_stock_news("000001", "other")
+        news = [article("dated fact"), article("old", 3), article("unknown", None),
+                article("future", -1), article("other event", 2), article("dated fact")]
+        service.search_comprehensive_intel.return_value = {"latest_news": SearchResponse("q", news, "test")}
+        output = search_tools._handle_search_comprehensive_intel("600519", "贵州茅台")
+        assert len(output["dimensions"]["latest_news"]["results"]) == 6
+        if mode == "timeout":
+            raise TimeoutError("after completed retrieval")
+        return RunLoopResult(success=True, content="malformed" if mode == "parse" else
+                             '{"signal":"hold","confidence":0.8,"reasoning":"INTEL_OK"}')
+
+    monkeypatch.setattr("src.agent.agents.base_agent.run_agent_loop", search)
+    for mode in ("timeout", "parse", "normal"):
+        token = activate_news_evidence_scope(
+            matches=lambda item: StockAnalysisPipeline._captured_news_matches_subject(item, code="600519"),
+            window_days=3,
+        )
+        try:
+            ctx = AgentContext(query="test", stock_code="600519")
+            IntelAgent(tool_registry=MagicMock(), llm_adapter=MagicMock()).run(ctx)
+            decision = DecisionAgent(tool_registry=MagicMock(), llm_adapter=MagicMock())
+            prompt = decision.build_user_message(ctx)
+            assert prompt.count("dated fact") == prompt.count("</news_data>") == 1
+            assert "other event" in prompt and today.isoformat() in prompt
+            assert all(name not in prompt for name in ("wrong stock", '"old"', '"future"', '"unknown"'))
+            evidence = get_current_news_evidence()
+            state = evidence.analysis_status([])
+            assert state == ("opinion_in_prompt" if mode == "normal" else "summaries_in_prompt")
+            raw = {"agent_news_status": state, "news_result_count": evidence.total, "news_evidence_present": True}
+            assert not empty_news_disclosure_from_stored(raw, {})
+            if mode != "normal":
+                msg = build_run_diagnostic_summary(raw_result=raw)["components"]["news"]["message"]
+                assert "摘要直接交给" in msg and "facts" not in msg
+        finally:
+            reset_news_evidence_scope(token)

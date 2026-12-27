@@ -50,7 +50,7 @@ from src.services.stock_list_parser import ParseStatus, parse_analysis_target
 from .base import BaseFetcher, DataFetchError, RateLimitError, STANDARD_COLUMNS, is_bse_code, is_st_stock, is_kc_cy_stock, normalize_stock_code
 from .board_rankings import BOARD_MOVERS_SAMPLE_SOURCE, is_broad_hotspot_board
 from .realtime_types import (
-    UnifiedRealtimeQuote, ChipDistribution, RealtimeSource,
+    UnifiedRealtimeQuote, ChipDistribution, RealtimeSource, chip_unavailable, chip_error_code,
     get_realtime_circuit_breaker, get_chip_circuit_breaker,
     safe_float, safe_int  # 使用统一的类型转换函数
 )
@@ -1942,17 +1942,17 @@ class AkshareFetcher(BaseFetcher):
         # 美股没有筹码分布数据（Akshare 不支持）
         if _is_us_code(stock_code):
             logger.debug(f"[API Skip] {stock_code} is a US stock, no chip distribution data")
-            return None
+            return chip_unavailable('Unsupported')
 
         # 港股没有筹码分布数据（stock_cyq_em 是 A 股专属接口）
         if _is_hk_code(stock_code):
             logger.debug(f"[API Skip] {stock_code} is an HK stock, no chip distribution data")
-            return None
+            return chip_unavailable('Unsupported')
 
         # ETF/指数没有筹码分布数据
         if _is_etf_code(stock_code):
             logger.debug(f"[API Skip] {stock_code} is an ETF/index, no chip distribution data")
-            return None
+            return chip_unavailable('Unsupported')
         
         try:
             # 防封禁策略
@@ -1974,9 +1974,18 @@ class AkshareFetcher(BaseFetcher):
             logger.info(f"[API Response] ak.stock_cyq_em succeeded: {len(df)} days, elapsed {api_elapsed:.2f}s")
             logger.debug(f"[API Response] Chip distribution columns: {list(df.columns)}")
             
-            # 取最新一天的数据
+            from src.services.history_loader import get_frozen_target_date
+            from .realtime_types import chip_session_date
+
+            target_date = get_frozen_target_date()
+            if target_date is not None:
+                if '日期' not in df:
+                    return chip_unavailable("ChipDateMismatch")
+                df = df[df['日期'].map(chip_session_date) == target_date]
+                if df.empty:
+                    return chip_unavailable("ChipDateMismatch")
             latest = df.iloc[-1]
-            
+
             # 使用 realtime_types.py 中的统一转换函数
             chip = ChipDistribution(
                 code=stock_code,
@@ -1991,6 +2000,8 @@ class AkshareFetcher(BaseFetcher):
                 concentration_70=safe_float(latest.get('70集中度')),
             )
             
+            if None in (chip.avg_cost, chip.profit_ratio, chip.concentration_90, chip.concentration_70):
+                return chip_unavailable("empty")
             logger.info(
                 f"[Chip Distribution] {stock_code} date={chip.date}: profit_ratio={chip.profit_ratio:.1%}, "
                 f"avg_cost={chip.avg_cost}, 90%_concentration={chip.concentration_90:.2%}, "
@@ -1999,8 +2010,9 @@ class AkshareFetcher(BaseFetcher):
             return chip
             
         except Exception as e:
-            logger.error(f"[API Error] Failed to fetch chip distribution for {stock_code}: {e}")
-            return None
+            reason = chip_error_code(e)
+            logger.warning("Chip distribution failed for %s (%s)", stock_code, reason)
+            return chip_unavailable(reason)
     
     def get_enhanced_data(self, stock_code: str, days: int = 60) -> Dict[str, Any]:
         """

@@ -53,8 +53,8 @@ log "Checking built-in screening engine availability..."
 log "Checking Futu SDK availability..."
 "${PYTHON_BIN}" -c "import futu"
 
-log "Checking fin_primitives availability..."
-"${PYTHON_BIN}" -c "import fin_primitives"
+log "Checking talib availability..."
+"${PYTHON_BIN}" -c "import talib"
 
 log "Checking MiniRacer JavaScript runtime..."
 "${PYTHON_BIN}" -c "from py_mini_racer import MiniRacer; assert MiniRacer().eval('1 + 1') == 2"
@@ -105,7 +105,7 @@ hidden_imports=(
   "src.services.screening_service"
   "src.services.screening"
   "src.services.screening.pipeline"
-  "fin_primitives"
+  "talib"
   "uvicorn.logging"
   "uvicorn.loops"
   "uvicorn.loops.auto"
@@ -128,7 +128,7 @@ cmd=("${PYTHON_BIN}" -m PyInstaller --name stock_analysis --onedir --noconfirm -
 cmd+=("--collect-all" "src.services.screening")
 cmd+=("--collect-all" "futu")
 cmd+=("--collect-all" "py_mini_racer")
-cmd+=("--collect-all" "fin_primitives")
+cmd+=("--collect-binaries" "talib")
 cmd+=("--exclude-module" "litellm" "--exclude-module" "openai" "--exclude-module" "orjson")
 cmd+=("--add-data" "src/services/screening/strategies:src/services/screening/strategies")
 cmd+=("${hidden_import_args[@]}" "main.py")
@@ -179,10 +179,10 @@ else
   exit 1
 fi
 
-if DSA_PACKAGED_IMPORT_PROBE="fin_primitives" "${packaged_entry}" >/tmp/dsa-packaged-import.log 2>&1; then
+if DSA_PACKAGED_IMPORT_PROBE="talib" "${packaged_entry}" >/tmp/dsa-packaged-import.log 2>&1; then
   cat /tmp/dsa-packaged-import.log
 else
-  echo "ERROR: packaged backend artifact cannot import fin_primitives."
+  echo "ERROR: packaged backend artifact cannot import talib."
   cat /tmp/dsa-packaged-import.log
   exit 1
 fi

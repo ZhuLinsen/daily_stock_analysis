@@ -472,8 +472,9 @@ class AnalysisTaskQueue:
         # Align per-code targets with the canonicalized code list. Index targets
         # keep their parser canonical id (lowercase ``sh000016`` / ``csi930955``)
         # so the pipeline and fetchers see the exact identity the API resolved;
-        # stock codes keep the legacy canonicalization path.
-        targets_by_index: Dict[int, Any] = {}
+        # stock codes keep the legacy canonicalization path. Keep each code and
+        # target paired so skipping blank codes cannot shift target indices.
+        canonical_entries: List[Tuple[str, Any]] = []
         for idx, code in enumerate(stock_codes):
             target = (
                 analysis_targets[idx]
@@ -481,23 +482,16 @@ class AnalysisTaskQueue:
                 else None
             )
             if target is not None and getattr(target, "asset_type", None) == "index":
-                targets_by_index[idx] = target
-
-        canonical_codes = []
-        for idx, code in enumerate(stock_codes):
-            target = targets_by_index.get(idx)
-            if target is not None:
-                canonical_codes.append(target.canonical_id)
+                canonical_entries.append((target.canonical_id, target))
             else:
                 normalized = resolve_index_stock_code_for_analysis(code)
                 if normalized:
-                    canonical_codes.append(normalized)
+                    canonical_entries.append((normalized, None))
 
         batch_cross_asset_reference_time = datetime.now(timezone.utc)
 
         with self._data_lock:
-            for idx, stock_code in enumerate(canonical_codes):
-                analysis_target = targets_by_index.get(idx)
+            for stock_code, analysis_target in canonical_entries:
                 dedupe_key = _dedupe_task_key(stock_code, analysis_target)
                 if dedupe_key in self._analyzing_stocks:
                     existing_task_id = self._analyzing_stocks[dedupe_key]

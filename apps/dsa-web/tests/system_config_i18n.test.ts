@@ -5,6 +5,7 @@ import { getFieldDescriptionZh, getFieldOptionLabelZh, getFieldTitleZh } from '.
 
 const requiredLocalizedKeys = [
   'TICKFLOW_API_KEY',
+  'HITHINK_FINANCE_API_KEY',
   'TICKFLOW_PRIORITY',
   'TICKFLOW_KLINE_ADJUST',
   'TICKFLOW_BATCH_DAILY_ENABLED',
@@ -13,6 +14,7 @@ const requiredLocalizedKeys = [
   'SEARXNG_BASE_URLS',
   'ENABLE_REALTIME_QUOTE',
   'ENABLE_CHIP_DISTRIBUTION',
+  'ENABLE_CHIP_ESTIMATE',
   'PYTDX_HOST',
   'PYTDX_PORT',
   'PYTDX_SERVERS',

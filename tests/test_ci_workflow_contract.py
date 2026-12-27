@@ -49,11 +49,15 @@ def _expand_brace_pattern(pattern: str) -> list[str]:
 def _matches_every_rule(path: str, rules: list[str]) -> bool:
     def matches(rule: str) -> bool:
         patterns = _expand_brace_pattern(rule.removeprefix("!"))
-        matched = any(
-            fnmatchcase(path, pattern)
-            or (pattern.startswith("**/") and fnmatchcase(path, pattern[3:]))
-            for pattern in patterns
-        )
+        expanded_patterns: list[str] = []
+        for pattern in patterns:
+            expanded_patterns.append(pattern)
+            if pattern.startswith("**/"):
+                expanded_patterns.append(pattern[3:])
+            if "/**/" in pattern:
+                # Match picomatch/dorny paths-filter semantics where /**/ spans zero dirs.
+                expanded_patterns.append(pattern.replace("/**/", "/"))
+        matched = any(fnmatchcase(path, pattern) for pattern in expanded_patterns)
         return not matched if rule.startswith("!") else matched
 
     return all(matches(rule) for rule in rules)
@@ -72,7 +76,7 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
     assert changes_job["outputs"]["backend"] == (
         "${{ steps.filter.outputs.backend_non_web == 'true' || "
         "steps.filter.outputs.backend_web_contract == 'true' || "
-        "(github.event_name != 'pull_request' && "
+        "(github.event_name != 'pull_request' && github.event_name != 'push' && "
         "steps.filter.outputs.backend_contract_assets == 'true') }}"
     )
     assert changes_job["outputs"]["backend_docs"] == (
@@ -131,6 +135,18 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
         "apps/dsa-desktop/**",
         "!**/*.md",
     ]
+    assert parsed_filters["futu_packaging"][1:] == [
+        "!**/*.md",
+        "!apps/dsa-desktop/tests/**",
+        "!apps/dsa-desktop/**/*.test.*",
+    ]
+    assert parsed_filters["docker"] == [
+        "{*.py,api/**,bot/**,data_provider/**,src/**,strategies/**,templates/**,apps/dsa-web/**,docker/**,requirements.txt,.dockerignore,.github/workflows/ci.yml}",
+        "!**/*.md",
+        "!apps/dsa-web/vite.config.test.ts",
+        "!apps/dsa-web/tests/**",
+        "!apps/dsa-web/e2e/**",
+    ]
     assert "docker:" in filters
     assert "docker/**" in filters
     assert set(
@@ -180,7 +196,8 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
         for step in docs_contract_job["steps"]
         if step["name"] == "✅ Docs and fixture contract tests"
     )
-    assert "grep -lE" in docs_test_step["run"]
+    assert "grep -rlE --include='test_*.py'" in docs_test_step["run"]
+    assert "tests/test_*.py" not in docs_test_step["run"]
     assert '"$grep_rc" -eq 1' in docs_test_step["run"]
     assert '"$grep_rc" -ne 0' in docs_test_step["run"]
     assert 'pytest -m "not network"' in docs_test_step["run"]
@@ -194,7 +211,7 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
     assert docker_job["needs"] == ["changes"]
     assert docker_job["if"] == (
         "needs.changes.outputs.docker == 'true' || "
-        "github.event_name != 'pull_request'"
+        "(github.event_name != 'pull_request' && github.event_name != 'push')"
     )
     assert desktop_tests_job["needs"] == ["changes"]
     assert desktop_tests_job["if"] == "needs.changes.outputs.desktop == 'true'"
@@ -240,12 +257,21 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
         "desktop-futu-package-macos",
     }
 
-    install_step = next(
+    setup_action = _workflow(".github/actions/setup-backend/action.yml")
+    assert setup_action["runs"]["using"] == "composite"
+    action_install_step = next(
         step
-        for step in backend_tests_job["steps"]
-        if step["name"] == "📦 Install dependencies"
+        for step in setup_action["runs"]["steps"]
+        if step.get("name") == "📦 Install dependencies"
     )
-    assert "uv pip install --system -r .github/requirements-ci.txt" in install_step["run"]
+    assert action_install_step["shell"] == "bash"
+    assert "uv pip install --system -r .github/requirements-ci.txt" in action_install_step["run"]
+    assert "for attempt in 1 2 3" in action_install_step["run"]
+    for job in (backend_tests_job, docs_contract_job):
+        assert any(
+            step.get("uses") == "./.github/actions/setup-backend"
+            for step in job["steps"]
+        )
     shard_step = next(
         step
         for step in backend_tests_job["steps"]
@@ -254,7 +280,7 @@ def test_heavy_ci_jobs_are_path_filtered_and_backend_tests_are_sharded() -> None
     assert shard_step["env"] == {
         "PYTEST_SPLITS": "3",
         "PYTEST_GROUP": "${{ matrix.shard }}",
-        "PYTEST_FIRST_SHARD_OVERHEAD": "33",
+        "PYTEST_FIRST_SHARD_OVERHEAD": "25",
     }
 
     requirements = _read(".github/requirements-ci.txt")
@@ -332,6 +358,48 @@ def test_docs_contract_tests_step_skips_cleanly_when_no_files_match(tmp_path: Pa
     assert "UNEXPECTED_PYTEST_CALL" not in err_res.stderr
 
 
+def test_docs_contract_tests_step_discovers_nested_fixture_tests(tmp_path: Path) -> None:
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("Bash is required to exercise docs-contract-tests discovery")
+
+    docs_job = _workflow(".github/workflows/ci.yml")["jobs"]["docs-contract-tests"]
+    step = next(
+        s for s in docs_job["steps"] if s.get("name") == "✅ Docs and fixture contract tests"
+    )
+    (tmp_path / "tests" / "agent").mkdir(parents=True)
+    (tmp_path / "tests" / "test_top.py").write_text("DOCS_REF = 'docs/guide.md'\n", encoding="utf-8")
+    (tmp_path / "tests" / "agent" / "test_fixture_consumer.py").write_text(
+        "FIXTURE = 'fixtures/agent_data_quality.json'\n", encoding="utf-8"
+    )
+    (tmp_path / "tests" / "agent" / "helper.py").write_text(
+        "FIXTURE = 'fixtures/ignored.json'\n", encoding="utf-8"
+    )
+    (tmp_path / "tests" / "agent" / "test_unrelated.py").write_text(
+        "VALUE = 1\n", encoding="utf-8"
+    )
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_py = fake_bin / "python"
+    fake_py.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+    env = os.environ | {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+    res = subprocess.run(
+        [bash, "-euo", "pipefail", "-c", step["run"]],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "Running 2 docs/fixture contract test files" in res.stdout
+    assert "tests/agent/test_fixture_consumer.py" in res.stdout
+    assert "tests/test_top.py" in res.stdout
+    assert "tests/agent/helper.py" not in res.stdout
+    assert "tests/agent/test_unrelated.py" not in res.stdout
+
+
 def test_backend_filter_covers_mixed_changes_and_shared_web_assets() -> None:
     """Model heavy-job outputs for docs-only, code, and mixed changes."""
     ci = _workflow(".github/workflows/ci.yml")
@@ -393,6 +461,9 @@ def test_backend_filter_covers_mixed_changes_and_shared_web_assets() -> None:
     assert _filter_output(["main.py"], filters["futu_packaging"]) is True
     assert _filter_output(["apps/dsa-desktop/main.js"], filters["desktop_upgrade"]) is True
     assert _filter_output(["apps/dsa-desktop/main.js"], filters["futu_packaging"]) is True
+    assert _filter_output(["apps/dsa-desktop/tests/main.test.js"], filters["futu_packaging"]) is False
+    assert _filter_output(["apps/dsa-desktop/preload.test.js"], filters["futu_packaging"]) is False
+    assert _filter_output(["apps/dsa-desktop/tests/main.test.js"], filters["desktop_code"]) is True
     assert _filter_output(["src/brokers/futu/client.py"], filters["futu_packaging"]) is True
     assert outputs(["requirements.txt"]) == (True, False, True, False, False, True)
     assert outputs(["docker/Dockerfile"]) == (True, False, True, False, False, False)
@@ -409,6 +480,46 @@ def test_backend_filter_covers_mixed_changes_and_shared_web_assets() -> None:
     assert outputs(["apps/dsa-web/src/App.tsx"]) == (False, False, True, True, True, False)
     assert outputs(["apps/dsa-web/package-lock.json"]) == (False, False, True, True, True, False)
     assert outputs(["apps/dsa-web/src/pages/__tests__/PortfolioPage.test.tsx"]) == (
+        False,
+        False,
+        True,
+        True,
+        False,
+        False,
+    )
+    assert outputs(["apps/dsa-web/src/components/layout/__tests__/DesktopUpdateIndicator.test.tsx"]) == (
+        False,
+        False,
+        True,
+        True,
+        False,
+        False,
+    )
+    assert outputs(["apps/dsa-web/src/App.test.tsx"]) == (
+        False,
+        False,
+        True,
+        True,
+        False,
+        False,
+    )
+    assert outputs(["apps/dsa-web/src/locales/settingsHelp.test.ts"]) == (
+        False,
+        False,
+        True,
+        True,
+        False,
+        False,
+    )
+    assert outputs(["apps/dsa-web/vite.config.ts"]) == (
+        False,
+        False,
+        True,
+        True,
+        True,
+        False,
+    )
+    assert outputs(["apps/dsa-web/vite.config.test.ts"]) == (
         False,
         False,
         False,
@@ -512,6 +623,24 @@ def test_release_workflow_unifies_atomic_publish_and_native_arm64() -> None:
     assert set(jobs["pre-release-gate"]["needs"]) == {"validate-release"}
     assert jobs["pre-release-gate"]["strategy"]["fail-fast"] == "false"
     assert jobs["pre-release-gate"]["strategy"]["matrix"]["shard"] == ["1", "2", "3"]
+    # Manual workflow_dispatch re-releases check out historical tags that predate local composite actions.
+    assert not any(
+        step.get("uses") == "./.github/actions/setup-backend"
+        for step in jobs["pre-release-gate"]["steps"]
+    )
+    release_install_step = next(
+        step
+        for step in jobs["pre-release-gate"]["steps"]
+        if step.get("name") == "Install backend gate dependencies"
+    )
+    assert "uv pip install --system -r .github/requirements-ci.txt" in release_install_step["run"]
+    assert "for attempt in 1 2 3" in release_install_step["run"]
+    release_shard_step = next(
+        step
+        for step in jobs["pre-release-gate"]["steps"]
+        if step.get("name") == "Run backend gate shard ${{ matrix.shard }}/3 before publish"
+    )
+    assert release_shard_step["env"]["PYTEST_FIRST_SHARD_OVERHEAD"] == "23"
     assert set(jobs["docker-build"]["needs"]) == {
         "validate-release",
         "pre-release-gate",

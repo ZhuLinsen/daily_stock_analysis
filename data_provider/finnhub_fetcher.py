@@ -201,6 +201,13 @@ class FinnhubFetcher(BaseFetcher):
         if high and low and prev_close and prev_close > 0:
             amplitude = round((high - low) / prev_close * 100, 2)
 
+        provider_timestamp = None
+        raw_ts = data.get('t')
+        if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and raw_ts > 0:
+            from datetime import timezone as _tz
+
+            provider_timestamp = datetime.fromtimestamp(float(raw_ts), tz=_tz.utc).isoformat()
+
         return UnifiedRealtimeQuote(
             code=symbol,
             source=RealtimeSource.FALLBACK,
@@ -216,6 +223,7 @@ class FinnhubFetcher(BaseFetcher):
             high=high,
             low=low,
             pre_close=prev_close,
+            provider_timestamp=provider_timestamp,
         )
 
     def get_stock_name(self, stock_code: str) -> Optional[str]:

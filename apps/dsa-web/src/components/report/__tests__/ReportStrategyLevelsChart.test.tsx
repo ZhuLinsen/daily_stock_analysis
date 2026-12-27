@@ -16,6 +16,8 @@ vi.mock('recharts', () => ({
   ResponsiveContainer: ({ children }: { children: React.ReactNode }) => <div data-testid="recharts-container">{children}</div>,
   ComposedChart: ({ children }: { children: React.ReactNode }) => <div data-testid="composed-chart">{children}</div>,
   CartesianGrid: () => null,
+  usePlotArea: () => null,
+  useYAxisScale: () => undefined,
   XAxis: () => null,
   YAxis: () => null,
   Legend: () => null,

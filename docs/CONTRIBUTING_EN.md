@@ -14,6 +14,13 @@ Thank you for your interest in contributing! All kinds of contributions are welc
 2. Create a new Issue using the **Feature Request** template.
 3. Describe your use case and expected behavior in detail.
 
+### Following up on inactive issues
+
+After 30 days without activity, an issue receives a reminder. It can close automatically 14 days later. Update the issue description, reply or edit a comment to keep it active.
+Issues labeled `bug`, `enhancement`, `help wanted`, `good first issue`, `security` or `pinned` are exempt, as are local issues referenced in an open PR title or body. Include a reference such as `Refs #123` in the PR.
+
+Manual runs of **Stale Issues & PRs** preview changes by default. Select `apply_changes` to write them. Daily scheduled runs apply changes automatically.
+
 ## 🔧 Submitting Code
 
 ### Setting Up the Development Environment
@@ -51,7 +58,15 @@ Use the PR title to describe what changes when it lands. Explain who benefits, w
 Following mainstream open-source practices (such as Ghostty, LLVM, curl, and the Rust ecosystem), this project takes a **"welcome assistance, require human ownership, keep friction low"** approach:
 
 - **Human review & ownership are required**: AI-assisted coding and test drafting are welcome, but the human submitter must **read and understand every line of the `git diff`**, verify key behavior, be able to explain the changes without AI, and take full responsibility for correctness and follow-up maintenance.
-- **No unnecessary bureaucracy for genuine contributors**: We do not require lengthy AI questionnaires, special commit trailers (please do not add AI `Co-Authored-By` trailers), or rigid prose-checking CI gates—simply complete the brief AI disclosure and human-review checkbox in the PR template.
+- **Author exemption**. Only PRs opened by ZhuLinsen are exempt from the checkbox, label and automatic closure. The workflow uses the GitHub user ID of the PR author. Maintainer edits do not exempt another author's PR. For a shared commit, each other open PR targeting main must still pass.
+- **Required for other authors**. After reviewing the changes yourself, check the human review box in the PR description. Keep the template wording or replace that line with the English equivalent below. Missing, unchecked or duplicate declarations fail `human-review`. Saving an edit rechecks the description without a new commit. Review any further changes yourself. Please omit AI `Co-Authored-By` trailers.
+
+  ```markdown
+  - [ ] **Human review (required)**: I have read and understood every line of the final `git diff`, can explain the change independently, and take maintenance responsibility.
+  ```
+
+- **Automatic rechecks**. PR events trigger `Human review signal` without write permissions. On the default branch, `Human review declaration` reads the current authors and descriptions of open PRs from GitHub and publishes `human-review`. Merge conflicts or a first-time contributor awaiting workflow approval can delay this check. Maintainers can run the latter workflow manually on `main` to refresh statuses without closing PRs.
+- **Seven-day grace period**. For non-exempt PRs targeting `main`, including existing PRs and drafts, the clock starts when the bot adds `needs-human-review`. Completing the declaration removes the label and cancels the timer. Pushes and comments alone do not reset it. The daily check at 02:17 UTC closes PRs still missing the declaration after seven full days. You can reopen after completing the declaration. This rule does not apply to issues.
 - **PRs that may be closed directly without deep review**:
   1. Unreviewed autonomous AI PRs, or drive-by bots/agents batch-opening PRs across open issues;
   2. Commercial/promotional PRs, links with marketing tracking parameters (e.g. `utm_*`), or undisclosed transmission of user data to third-party services;
@@ -87,7 +102,7 @@ docs: update README deployment section
 - Write all runtime `logger.*` / `logging.*` messages in concise English; keep user-facing reports, notifications, and bot replies localized.
 - Add docstrings to functions and classes.
 - Add comments for non-obvious logic.
-- Update relevant documentation when adding new features.
+- Update module docs when changing user-visible contracts, config keys, or deployment steps; small bug fixes and non-contract tweaks do **not** need to append entries to `docs/full-guide.md` / `docs/full-guide_EN.md` (this avoids cross-PR merge conflicts and can be rolled up at release time).
 
 ### CI Checks
 
@@ -101,6 +116,7 @@ PRs that only change ordinary `docs/**`, non-governance Markdown, or `LICENSE` k
 | `docker-build` | Docker image build and key module import smoke test | ✅ |
 | `web-gate` | Path-based Web lint, build, tests and Playwright screenshots in the `web-ui-evidence-<head SHA>` artifact | ✅ (when triggered) |
 | `pr-review` | Automatic PR triggering is temporarily paused. Maintainers can still run it by PR number through `workflow_dispatch`; it reads PR metadata and diff through the GitHub API and never checks out or executes fork PR code. | ❌ (advisory) |
+| `pr-labeler` | Runs automatically via the GitHub API on PR open/update to apply path and size labels without checking out or executing fork PR code. | ❌ (advisory) |
 
 `./scripts/test.sh code` and `./scripts/test.sh yfinance` remain available and run the same pytest cases as offline CI. Install the test dependencies from `.github/requirements-ci.txt` first.
 
@@ -147,6 +163,6 @@ Priority areas (ordered by priority; see [README](../README.md) for core entry p
 
 Feel free to:
 - Open an Issue for discussion.
-- Browse existing Issues and Discussions.
+- Browse existing Issues.
 
 Thank you for contributing! 🎉

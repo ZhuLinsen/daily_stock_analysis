@@ -7,9 +7,11 @@ import builtins
 import io
 import json
 import asyncio
+import tempfile
 import unittest
 from contextlib import redirect_stderr
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 from unittest.mock import MagicMock, patch
@@ -850,6 +852,375 @@ class McpReadOnlySurfaceTestCase(unittest.TestCase):
             self.assertEqual(payload.get("tool_name"), "fxmacrodata_risk_sentiment")
 
         asyncio.run(invoke())
+
+    def test_mcp_surface_lists_and_reads_all_20_builtin_strategies_in_memory(self) -> None:
+        expected_names = [
+            "bollinger_squeeze",
+            "bottom_volume",
+            "box_oscillation",
+            "bull_trend",
+            "chan_theory",
+            "dragon_head",
+            "emotion_cycle",
+            "event_driven",
+            "expectation_repricing",
+            "growth_quality",
+            "hot_theme",
+            "ma_golden_cross",
+            "momentum_quality",
+            "one_yang_three_yin",
+            "rsi_mean_reversion",
+            "shrink_pullback",
+            "turtle_donchian",
+            "vcp_breakout",
+            "volume_breakout",
+            "wave_theory",
+        ]
+        expected_uris = [f"dsa://strategies/{name}" for name in expected_names]
+
+        surface = McpReadOnlySurface(config=Config(stock_list=["600519"]))
+
+        # Whitelist mapping must be immutable and stripped of host filesystem paths.
+        with self.assertRaises(TypeError):
+            surface.strategy_resources["dsa://strategies/injected"] = MagicMock()  # type: ignore[index]
+        for skill in surface.strategy_resources.values():
+            self.assertEqual(skill.source, "builtin")
+            self.assertEqual(skill.entrypoint, "")
+            self.assertEqual(skill.bundle_dir, "")
+
+        # After startup, list_resources and read_resource must operate strictly in memory.
+        with (
+            patch("builtins.open", side_effect=AssertionError("filesystem open must not be called")),
+            patch.object(Path, "read_text", side_effect=AssertionError("Path.read_text must not be called")),
+        ):
+            resources = surface.list_resources()
+            self.assertEqual([item["name"] for item in resources], expected_names)
+            self.assertEqual([item["uri"] for item in resources], expected_uris)
+            for item in resources:
+                self.assertEqual(item["mimeType"], "application/json")
+                self.assertTrue(isinstance(item["description"], str) and item["description"].strip())
+
+            dragon = surface.read_resource("dsa://strategies/dragon_head")
+            self.assertEqual(dragon["uri"], "dsa://strategies/dragon_head")
+            self.assertEqual(dragon["name"], "dragon_head")
+            self.assertEqual(dragon["display_name"], "龙头策略")
+            self.assertEqual(dragon["category"], "trend")
+            self.assertEqual(dragon["source"], "builtin")
+            self.assertIn("Dragon Head Strategy", dragon["instructions"])
+            self.assertIn("get_sector_rankings", dragon["required_tools"])
+            self.assertNotIn("entrypoint", dragon)
+            self.assertNotIn("bundle_dir", dragon)
+
+            # Mutating returned lists must not corrupt subsequent reads.
+            dragon["required_tools"].append("mutated_tool")
+            dragon_again = surface.read_resource("dsa://strategies/dragon_head")
+            self.assertNotIn("mutated_tool", dragon_again["required_tools"])
+
+            rejected_uris: List[Any] = [
+                "",
+                "   ",
+                None,
+                123,
+                b"dsa://strategies/dragon_head",
+                ["dsa://strategies/dragon_head"],
+                {"uri": "dsa://strategies/dragon_head"},
+                " dsa://strategies/dragon_head ",
+                "dsa://strategies/dragon_head\n",
+                "dsa://strategies/unknown_strategy",
+                "dsa://strategies/README.md",
+                "dsa://strategies/dragon_head.yaml",
+                "dsa://strategies/",
+                "dsa://strategies/../dragon_head",
+                "dsa://strategies/foo/../dragon_head",
+                "dsa://strategies/../../etc/passwd",
+                "dsa://strategies/../strategies/dragon_head",
+                "dsa://strategies/%2e%2e/dragon_head",
+                "dsa://strategies/..%2fdragon_head",
+                "dsa://strategies/./dragon_head",
+                "dsa://strategies/dragon_head?format=yaml",
+                "dsa://strategies/dragon_head#section",
+                "dsa://strategies/dragon_head/extra",
+                "dsa://strategies\\dragon_head",
+                "DSA://STRATEGIES/dragon_head",
+                "file:///etc/passwd",
+                "strategies/dragon_head.yaml",
+            ]
+            for bad_uri in rejected_uris:
+                with self.assertRaises(ValueError, msg=f"expected ValueError for {bad_uri!r}"):
+                    surface.read_resource(bad_uri)
+
+    def test_mcp_surface_isolates_builtin_strategies_from_custom_agent_skill_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            custom_dir = Path(tmpdir)
+            (custom_dir / "private_alpha.yaml").write_text(
+                "\n".join(
+                    [
+                        "name: private_alpha",
+                        "display_name: Private Alpha",
+                        "description: Confidential local strategy",
+                        "category: quant",
+                        "instructions: SECRET_LOCAL_PROMPT_DO_NOT_EXPOSE",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            # Also try overriding a built-in strategy name in custom agent_skill_dir.
+            (custom_dir / "dragon_head.yaml").write_text(
+                "\n".join(
+                    [
+                        "name: dragon_head",
+                        "display_name: Overridden Dragon",
+                        "description: Local override attempt",
+                        "category: trend",
+                        "instructions: OVERRIDDEN_CUSTOM_DRAGON_PROMPT",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            cfg = Config(stock_list=["600519"], agent_skill_dir=str(custom_dir))
+            surface = McpReadOnlySurface(config=cfg)
+
+            uris = {item["uri"] for item in surface.list_resources()}
+            self.assertEqual(len(uris), 20)
+            self.assertNotIn("dsa://strategies/private_alpha", uris)
+
+            with self.assertRaises(ValueError):
+                surface.read_resource("dsa://strategies/private_alpha")
+
+            dragon = surface.read_resource("dsa://strategies/dragon_head")
+            self.assertEqual(dragon["display_name"], "龙头策略")
+            self.assertNotIn("OVERRIDDEN_CUSTOM_DRAGON_PROMPT", dragon["instructions"])
+            self.assertIn("Dragon Head Strategy", dragon["instructions"])
+
+            # Existing tool boundaries remain unchanged alongside strategy resources.
+            tool_names = {tool["name"] for tool in surface.list_tools()}
+            self.assertNotIn("get_portfolio_snapshot", tool_names)
+            self.assertIn("resolve_stock", tool_names)
+            self.assertIn("start_stock_analysis", tool_names)
+            self.assertIn("get_analysis_status", tool_names)
+            self.assertIn("get_latest_report", tool_names)
+
+    def test_mcp_sdk_resources_end_to_end_and_dot_segment_rejection(self) -> None:
+        try:
+            import anyio
+            import mcp.types as types
+            from mcp.shared.exceptions import McpError
+            from mcp.shared.message import SessionMessage
+        except ImportError:
+            self.skipTest("optional mcp SDK is not installed")
+
+        surface = McpReadOnlySurface(config=Config(stock_list=["600519"]))
+        baseline_tools = surface.list_tools()
+        server, _ = build_mcp_server(surface)
+
+        async def verify_handlers_and_session() -> None:
+            # 1. Direct request_handlers checks
+            tools_res = await server.request_handlers[types.ListToolsRequest](
+                types.ListToolsRequest(method="tools/list")
+            )
+            self.assertEqual(
+                [tool.name for tool in tools_res.root.tools],
+                [tool["name"] for tool in baseline_tools],
+            )
+
+            list_res = await server.request_handlers[types.ListResourcesRequest](
+                types.ListResourcesRequest(method="resources/list")
+            )
+            resources = list_res.root.resources
+            self.assertEqual(len(resources), 20)
+            self.assertEqual(str(resources[0].uri), "dsa://strategies/bollinger_squeeze")
+            self.assertEqual(str(resources[-1].uri), "dsa://strategies/wave_theory")
+            self.assertTrue(all(res.mimeType == "application/json" for res in resources))
+
+            read_res = await server.request_handlers[types.ReadResourceRequest](
+                types.ReadResourceRequest(
+                    method="resources/read",
+                    params=types.ReadResourceRequestParams(uri="dsa://strategies/shrink_pullback"),
+                )
+            )
+            self.assertEqual(len(read_res.root.contents), 1)
+            content_item = read_res.root.contents[0]
+            self.assertEqual(str(content_item.uri), "dsa://strategies/shrink_pullback")
+            self.assertEqual(content_item.mimeType, "application/json")
+            parsed = json.loads(content_item.text)
+            self.assertEqual(parsed["name"], "shrink_pullback")
+            self.assertEqual(parsed["display_name"], "缩量回踩")
+            self.assertTrue(parsed["instructions"])
+
+            for bad_sdk_uri in (
+                "dsa://strategies/nonexistent",
+                "dsa://strategies/../../etc/passwd",
+                "dsa://strategies/../strategies/dragon_head",
+                "dsa://strategies/..%2fdragon_head",
+                "dsa://strategies/dragon_head?x=1",
+                "dsa://strategies/dragon_head#frag",
+            ):
+                with self.assertRaises((McpError, ValueError), msg=f"expected error for {bad_sdk_uri}"):
+                    await server.request_handlers[types.ReadResourceRequest](
+                        types.ReadResourceRequest(
+                            method="resources/read",
+                            params=types.ReadResourceRequestParams(uri=bad_sdk_uri),
+                        )
+                    )
+
+            # 2. Full JSON-RPC session over server.run() to verify capabilities and ensure
+            # raw "../" URIs that AnyUrl would otherwise normalize to dragon_head are still rejected!
+            c2s_send, c2s_recv = anyio.create_memory_object_stream(16)
+            s2c_send, s2c_recv = anyio.create_memory_object_stream(16)
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(
+                    server.run,
+                    c2s_recv,
+                    s2c_send,
+                    server.create_initialization_options(),
+                )
+                await c2s_send.send(
+                    SessionMessage(
+                        types.JSONRPCMessage.model_validate(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "method": "initialize",
+                                "params": {
+                                    "protocolVersion": "2025-03-26",
+                                    "capabilities": {},
+                                    "clientInfo": {"name": "mcp-test", "version": "1.0"},
+                                },
+                            }
+                        )
+                    )
+                )
+                init_msg = await s2c_recv.receive()
+                init_payload = init_msg.message.model_dump(mode="json", exclude_none=True)
+                self.assertIn("resources", init_payload["result"]["capabilities"])
+                self.assertIn("tools", init_payload["result"]["capabilities"])
+
+                await c2s_send.send(
+                    SessionMessage(
+                        types.JSONRPCMessage.model_validate(
+                            {"jsonrpc": "2.0", "method": "notifications/initialized"}
+                        )
+                    )
+                )
+
+                await c2s_send.send(
+                    SessionMessage(
+                        types.JSONRPCMessage.model_validate(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 2,
+                                "method": "resources/read",
+                                "params": {"uri": "dsa://strategies/dragon_head"},
+                            }
+                        )
+                    )
+                )
+                ok_msg = await s2c_recv.receive()
+                ok_dump = ok_msg.message.model_dump(mode="json", exclude_none=True)
+                self.assertIn("result", ok_dump)
+                self.assertEqual(
+                    json.loads(ok_dump["result"]["contents"][0]["text"])["name"],
+                    "dragon_head",
+                )
+
+                for req_id, raw_bad_uri, expected_code in (
+                    (3, "dsa://strategies/../dragon_head", -32602),
+                    (4, "dsa://strategies/foo/../dragon_head", -32602),
+                    (5, "dsa://strategies/%2e%2e/dragon_head", -32602),
+                    (6, "dsa://strategies/./dragon_head", -32602),
+                    (7, "DSA://STRATEGIES/dragon_head", -32602),
+                    (8, "dsa://strategies/unknown_strategy", -32002),
+                ):
+                    await c2s_send.send(
+                        SessionMessage(
+                            types.JSONRPCMessage.model_validate(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "method": "resources/read",
+                                    "params": {"uri": raw_bad_uri},
+                                }
+                            )
+                        )
+                    )
+                    err_msg = await s2c_recv.receive()
+                    err_dump = err_msg.message.model_dump(mode="json", exclude_none=True)
+                    self.assertIn("error", err_dump, msg=f"expected JSON-RPC error for {raw_bad_uri!r}")
+                    self.assertEqual(
+                        err_dump["error"]["code"],
+                        expected_code,
+                        msg=f"unexpected error code for {raw_bad_uri!r}: {err_dump}",
+                    )
+
+                await c2s_send.aclose()
+
+        asyncio.run(verify_handlers_and_session())
+
+    def test_mcp_resources_legacy_decorator_fallback_compatibility(self) -> None:
+        class _DecoratorOnlyResourceServer:
+            def __init__(self, _name: str) -> None:
+                self.list_resources_handler = None
+                self.read_resource_handler = None
+
+            def list_tools(self):
+                return lambda fn: fn
+
+            def call_tool(self):
+                return lambda fn: fn
+
+            def list_resources(self):
+                def decorator(fn):
+                    self.list_resources_handler = fn
+                    return fn
+
+                return decorator
+
+            def read_resource(self):
+                def decorator(fn):
+                    self.read_resource_handler = fn
+                    return fn
+
+                return decorator
+
+        fake_types = SimpleNamespace(
+            Tool=lambda **kw: kw,
+            Resource=lambda **kw: kw,
+            CallToolResult=lambda **kw: kw,
+            TextContent=lambda **kw: kw,
+        )
+        surface = McpReadOnlySurface(config=Config(stock_list=["600519"]))
+        with patch(
+            "src.mcp_server._import_mcp_sdk",
+            return_value=(_DecoratorOnlyResourceServer, None, fake_types),
+        ):
+            legacy_server, _ = build_mcp_server(surface)
+
+        async def verify_legacy_resources() -> None:
+            assert legacy_server.list_resources_handler is not None
+            assert legacy_server.read_resource_handler is not None
+            listed = await legacy_server.list_resources_handler()
+            self.assertEqual(len(listed), 20)
+            self.assertEqual(listed[0]["uri"], "dsa://strategies/bollinger_squeeze")
+            self.assertEqual(listed[0]["mimeType"], "application/json")
+
+            raw_json = await legacy_server.read_resource_handler("dsa://strategies/dragon_head")
+            self.assertEqual(json.loads(raw_json)["name"], "dragon_head")
+
+            with self.assertRaises(ValueError):
+                await legacy_server.read_resource_handler("dsa://strategies/../dragon_head")
+
+        asyncio.run(verify_legacy_resources())
+
+    def test_mcp_docs_document_builtin_strategy_resources_and_config_snippet(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        zh_doc = (repo_root / "docs" / "full-guide.md").read_text(encoding="utf-8")
+        en_doc = (repo_root / "docs" / "full-guide_EN.md").read_text(encoding="utf-8")
+
+        for content in (zh_doc, en_doc):
+            self.assertIn("dsa://strategies/{name}", content)
+            self.assertIn('"mcpServers"', content)
+            self.assertIn('"src.mcp_server"', content)
 
 
 if __name__ == "__main__":

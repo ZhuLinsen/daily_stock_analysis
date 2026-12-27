@@ -343,11 +343,12 @@ def _build_chip_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisContextBl
         )
 
     source = _source_text(chip.get("source"))
+    status = ContextFieldStatus.ESTIMATED if source == "local_estimate_baostock" else ContextFieldStatus.AVAILABLE
     return AnalysisContextBlock(
-        status=ContextFieldStatus.AVAILABLE,
+        status=status,
         items={
             key: AnalysisContextItem(
-                status=ContextFieldStatus.AVAILABLE,
+                status=status,
                 value=value,
                 source=source,
             )

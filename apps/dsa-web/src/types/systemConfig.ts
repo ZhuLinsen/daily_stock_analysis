@@ -230,6 +230,7 @@ export interface SchedulerStatusResponse {
   lastRunAt?: string | null;
   lastSuccessAt?: string | null;
   lastError?: string | null;
+  lastWarning?: string | null;
   lastSkippedAt?: string | null;
   lastSkipReason?: string | null;
 }

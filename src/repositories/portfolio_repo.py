@@ -48,6 +48,45 @@ class PortfolioRepository:
     def __init__(self, db_manager: Optional[DatabaseManager] = None):
         self.db = db_manager or DatabaseManager.get_instance()
 
+    def get_ledger_scope_info(self) -> Tuple[Optional[str], List[str]]:
+        """Return (current_ledger_scope, verified_ancestor_scopes) for portfolio accounts."""
+        info_getter = getattr(self.db, "get_ledger_scope_info", None)
+        if callable(info_getter):
+            raw = info_getter()
+            if isinstance(raw, tuple) and len(raw) == 2:
+                scope, ancestors = raw
+                clean_scope = scope.strip() if isinstance(scope, str) and scope.strip() else None
+                clean_ancestors = (
+                    [item.strip() for item in ancestors if isinstance(item, str) and item.strip()]
+                    if isinstance(ancestors, list)
+                    else []
+                )
+                return clean_scope, clean_ancestors
+        getter = getattr(self.db, "get_database_fingerprint", None)
+        if callable(getter):
+            value = getter()
+            if isinstance(value, str) and value.strip():
+                return value.strip(), []
+        return None, []
+
+    def get_ledger_scope(self) -> Optional[str]:
+        """Return the opaque database-level identity scope for portfolio accounts."""
+        scope, _ = self.get_ledger_scope_info()
+        return scope
+
+    def _begin_ledger_mutation_in_session(self, session: Any) -> Any:
+        begin_fn = getattr(self.db, "begin_portfolio_ledger_mutation_in_session", None)
+        if callable(begin_fn):
+            return begin_fn(session)
+        return None
+
+    def _finish_ledger_mutation_in_session(self, session: Any, pre_state: Any) -> None:
+        if pre_state is None:
+            return
+        finish_fn = getattr(self.db, "finish_portfolio_ledger_mutation_in_session", None)
+        if callable(finish_fn):
+            finish_fn(session, pre_state)
+
     # ------------------------------------------------------------------
     # Account CRUD
     # ------------------------------------------------------------------
@@ -61,6 +100,9 @@ class PortfolioRepository:
         owner_id: Optional[str] = None,
     ) -> PortfolioAccount:
         with self.db.get_session() as session:
+            if getattr(self.db, "_is_sqlite_engine", False):
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            pre_state = self._begin_ledger_mutation_in_session(session)
             row = PortfolioAccount(
                 owner_id=owner_id,
                 name=name,
@@ -70,6 +112,8 @@ class PortfolioRepository:
                 is_active=True,
             )
             session.add(row)
+            session.flush()
+            self._finish_ledger_mutation_in_session(session, pre_state)
             session.commit()
             session.refresh(row)
             return row
@@ -106,27 +150,39 @@ class PortfolioRepository:
 
     def update_account(self, account_id: int, fields: Dict[str, Any]) -> Optional[PortfolioAccount]:
         with self.db.get_session() as session:
+            if getattr(self.db, "_is_sqlite_engine", False):
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            pre_state = self._begin_ledger_mutation_in_session(session)
             row = session.execute(
                 select(PortfolioAccount).where(PortfolioAccount.id == account_id).limit(1)
             ).scalar_one_or_none()
             if row is None:
+                session.rollback()
                 return None
             for key, value in fields.items():
                 setattr(row, key, value)
             row.updated_at = datetime.now()
+            session.flush()
+            self._finish_ledger_mutation_in_session(session, pre_state)
             session.commit()
             session.refresh(row)
             return row
 
     def deactivate_account(self, account_id: int) -> bool:
         with self.db.get_session() as session:
+            if getattr(self.db, "_is_sqlite_engine", False):
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            pre_state = self._begin_ledger_mutation_in_session(session)
             row = session.execute(
                 select(PortfolioAccount).where(PortfolioAccount.id == account_id).limit(1)
             ).scalar_one_or_none()
             if row is None:
+                session.rollback()
                 return False
             row.is_active = False
             row.updated_at = datetime.now()
+            session.flush()
+            self._finish_ledger_mutation_in_session(session, pre_state)
             session.commit()
             return True
 
@@ -145,7 +201,10 @@ class PortfolioRepository:
             raise
 
         try:
+            pre_state = self._begin_ledger_mutation_in_session(session)
             yield session
+            session.flush()
+            self._finish_ledger_mutation_in_session(session, pre_state)
             session.commit()
         except OperationalError as exc:
             session.rollback()

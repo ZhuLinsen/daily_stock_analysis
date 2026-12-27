@@ -175,6 +175,7 @@ daily_stock_analysis/
 | `TICKPLUS_API_KEY` | [TickPlus（首选推荐）](http://www.tickplus.org/register?reg=5433cf922395) A 股 / ETF 日 K、实时指标和名称查询，失败自动回退，详见 [接入说明](tickplus.md) | 推荐 |
 | `TICKPLUS_PRIORITY` | TickPlus 普通日 K 优先级（同值时优先于内置源）；不影响已登记指数路由；默认 `0` | 可选 |
 | `TICKFLOW_API_KEY` | [TickFlow](https://tickflow.org) API Key；可选，用于 A 股日 K、实时行情、股票列表/名称与大盘复盘增强；失败或权限不足时自动回退。 | 可选 |
+| `HITHINK_FINANCE_API_KEY` | 可选。普通 A 股股票不复权历史日 K，固定优先级 `100`。默认排在腾讯（默认 `5`）之后；其他源优先级大于 `100` 时排到 HiThink 前面。指数、ETF、港股和美股仍走原路由；未配置则不注册。不覆盖库里已有的其他来源日线 | 可选 |
 | `MX_APIKEY` / `MX_PRIORITY` | 妙想（东方财富 MX_API）补充数据源：在东财公开接口失败/限流时兜底获取筹码分布与个股资金流。**严格 opt-in 的第三方能力**：需用户自备 Key（妙想 Skills 页面），限时免费/会员配额策略可能调整、不承诺长期免费；未配置则不启用、行为不变。`MX_PRIORITY` 默认 `6`。GitHub Actions 需在 Secrets 配置 `MX_APIKEY` | 可选 |
 | `LONGBRIDGE_OAUTH_CLIENT_ID` | [Longbridge OpenAPI](https://open.longbridge.com/) OAuth client_id；留空且无 Legacy Access Token 时会兼容使用 `LONGBRIDGE_APP_KEY` | 可选 |
 | `LONGBRIDGE_OAUTH_TOKEN_CACHE_B64` | OAuth token 缓存文件的 base64 内容，供 GitHub Actions / Docker 等 headless 环境恢复 SDK token 缓存 | 可选 |
@@ -196,7 +197,7 @@ daily_stock_analysis/
 
 妙想资金流仅使用明确的主力净流入金额指标；收盘价、占比及缺失金额不会作为资金流回退值。最新交易日金额缺失时保持未知，5/10 日窗口包含缺失金额时不输出合计，不使用更早日期补位。
 
-> **GitHub Actions：** 仓库自带 `00-daily-analysis.yml` 已把 `TUSHARE_TOKEN`、`TICKFLOW_API_KEY` / `TICKFLOW_*` 和上表中的 `LONGBRIDGE_*` 映射到任务环境。TickFlow 的 API Key 建议放在 **Secrets**，优先级、复权和批量开关可放在 **Variables** 或 **Secrets**。Longbridge OAuth 方式需要一个 client_id（优先 `LONGBRIDGE_OAUTH_CLIENT_ID`；留空且无 Legacy Access Token 时使用 `LONGBRIDGE_APP_KEY` 兼容），并把本机 `~/.longbridge/openapi/tokens/<client_id>` 文件 base64 后保存为 Secret `LONGBRIDGE_OAUTH_TOKEN_CACHE_B64`；Legacy 方式仍可配置 `LONGBRIDGE_APP_KEY`、`LONGBRIDGE_APP_SECRET`、`LONGBRIDGE_ACCESS_TOKEN`。可选接入点变量（如 `LONGBRIDGE_REGION`）可放在 **Variables** 或 **Secrets**。
+> **GitHub Actions：** 仓库自带 `00-daily-analysis.yml` 已把 `TUSHARE_TOKEN`、`TICKFLOW_API_KEY` / `TICKFLOW_*`、`HITHINK_FINANCE_API_KEY` 和上表中的 `LONGBRIDGE_*` 映射到任务环境。TickFlow 与 HiThink 的 API Key 建议放在 **Secrets**，TickFlow 的优先级、复权和批量开关可放在 **Variables** 或 **Secrets**。Longbridge OAuth 方式需要一个 client_id（优先 `LONGBRIDGE_OAUTH_CLIENT_ID`；留空且无 Legacy Access Token 时使用 `LONGBRIDGE_APP_KEY` 兼容），并把本机 `~/.longbridge/openapi/tokens/<client_id>` 文件 base64 后保存为 Secret `LONGBRIDGE_OAUTH_TOKEN_CACHE_B64`；Legacy 方式仍可配置 `LONGBRIDGE_APP_KEY`、`LONGBRIDGE_APP_SECRET`、`LONGBRIDGE_ACCESS_TOKEN`。可选接入点变量（如 `LONGBRIDGE_REGION`）可放在 **Variables** 或 **Secrets**。
 
 > **TUSHARE_HTTP_URL 在每日 workflow 中的映射：** `00-daily-analysis.yml` 已显式映射 `TUSHARE_HTTP_URL`（采用 `vars.TUSHARE_HTTP_URL || secrets.TUSHARE_HTTP_URL` 优先级，与仓库现有 `TICKFLOW_PRIORITY` 等非敏感配置取值策略一致）。该地址属"接入地址"配置而非凭据，建议放 **Variables** 便于团队 review 与版本可审计。注意：真实的优先级是 `vars` 非空即胜出，**Secrets 中的同名变量无法覆盖非空 Variables**，两者中只有 vars 为空时 secrets 才被采用，请按这个真实语义做安全建模。GitHub 把 Variables 与 Secrets 设计为两套独立的写权限模型：任何对 repository Variables 有写权限的人或自动化，都可以在不读取、不修改 Secrets 的情况下，通过设置一个非空 Variable 来改写运行时端点（包括将 `TUSHARE_TOKEN` 和完整请求体指向攻击者控制的地址）；Secrets 仅保护值的机密性，并不自动提供"端点完整性"或"优先级覆盖"保障。如确需对端点施加更强的访问控制，请使用 GitHub Environment protection rules、CODEOWNERS、branch protection 或独立的部署审批流程，**不要把"只放 Secrets 而 Variables 留空"当作防改护栏**。未设置或留空时 fetcher 仍走官方 `http://api.tushare.pro` 端点，不会因为本变量缺失而报错。
 
@@ -402,6 +403,10 @@ daily_stock_analysis/
 
 > 行为说明：搜索服务与社交舆情服务为可选增强链路。任一服务初始化失败时，系统会记录 warning 并降级为跳过该服务，仅影响对应环节，不会阻塞技术面主链路和主任务流。
 
+### 确定性估值指标
+
+个股分析提示词与 Agent 工具 `get_stock_info` 会基于现有 `fundamental_context` 和当前价，用纯代码计算参考估值指标：PEG、格雷厄姆数、DDM 参考价值/空间、PE 估值带（低/中/高）。固定假设为：DDM 要求回报率 8%；DDM 以净利润同比作为长期股息增长假设代理并限制在 0%~6%，净利润同比缺失时按 0% 零增长情景计算并明确标注（`ddm_growth_basis=zero_growth_assumption`），不代表真实长期增速；PE 估值带中心倍数以净利润同比锚定并限制在 8~40 倍（`center_clamped` 标记是否触发限制，`raw_center_pe` 保留原始锚定值），上下沿为该中心倍数的 0.8x/1.2x 实际区间，不是额外限制。实时行情被会话校验判定为失效或未核实时，不使用其价格、PE、PB 与价格派生股息率参与估值，相关字段输出 N/A。LLM 只负责解读，不得自行编造；这些数值是条件参考，不是目标价或投资建议。
+
 ### 新闻检索可解释排序（Issue #1356）
 
 `search_stock_news` 对每条候选新闻会计算「可解释相关度」并落地为 3 类标签：
@@ -452,8 +457,9 @@ Flex Web Service token 只能下载预先配置的 Flex 报表，不能下单、
 | `TICKPLUS_API_KEY` | [TickPlus（首选推荐）](http://www.tickplus.org/register?reg=5433cf922395) A 股 / ETF 日 K、实时指标和名称查询，失败自动回退，详见 [接入说明](tickplus.md) | - | 可选 |
 | `TICKPLUS_PRIORITY` | TickPlus 普通日 K 优先级（同值时优先于内置源）；不影响已登记指数路由 | `0` | 可选 |
 | `TICKFLOW_API_KEY` | TickFlow API Key；可选，用于 A 股日 K、实时行情、股票列表/名称与大盘复盘增强；失败或权限不足时自动回退。 | - | 可选 |
+| `HITHINK_FINANCE_API_KEY` | 可选的普通 A 股股票不复权历史日 K，固定优先级 `100`。默认排在腾讯（默认 `5`）之后；其他源优先级大于 `100` 时排到 HiThink 前面。指数、ETF、港股和美股不变；未配置则不注册。不覆盖库里已有的其他来源日线 | - | 可选 |
 | `TICKFLOW_PRIORITY` | TickFlow 普通 A 股日 K 数据源优先级；数字越小越早尝试，默认 `2`；未配置 API Key 时不启用；已登记指数使用独立固定链，不读取本变量；不影响实时行情。 | `2` | 可选 |
-| `TENCENT_PRIORITY` | 腾讯直连普通 A 股日 K 数据源优先级；数字越小越早尝试，默认 `5`，作为通用链路最终兜底；已登记指数使用独立固定链，不读取本变量；不影响实时行情。 | `5` | 可选 |
+| `TENCENT_PRIORITY` | 腾讯直连普通 A 股日 K 数据源优先级；数字越小越早尝试，默认 `5`。未配置 HiThink 时，腾讯是内置日线源的最后一家；配置 `HITHINK_FINANCE_API_KEY` 后，HiThink 固定优先级 `100`，默认排在腾讯之后。已登记指数使用独立固定链，不读取本变量；不影响实时行情。 | `5` | 可选 |
 | `TICKFLOW_KLINE_ADJUST` | TickFlow 日 K 复权模式：`none`、`forward`、`backward`、`forward_additive`、`backward_additive`。 | `none` | 可选 |
 | `TICKFLOW_BATCH_DAILY_ENABLED` | 是否启用 TickFlow 批量日 K 预取；权限不足会短期缓存失败状态，并继续走常规回退。 | `true` | 可选 |
 | `TICKFLOW_BATCH_SIZE` | TickFlow 日 K 与实时行情批量请求的单批最大标的数。 | `100` | 可选 |
@@ -467,7 +473,8 @@ Flex Web Service token 只能下载预先配置的 Flex 报表，不能下单、
 | `LONGBRIDGE_*`（可选） | 见官方 [环境变量](https://open.longbridge.com/zh-CN/docs/getting-started#环境变量)；另有 `LONGBRIDGE_STATIC_INFO_TTL_SECONDS` 与 `LONGBRIDGE_CONNECTION_COOLDOWN_SECONDS` | - | 可选 |
 | `ENABLE_REALTIME_QUOTE` | 启用实时行情（关闭后使用历史收盘价分析） | `true` | 可选 |
 | `ENABLE_REALTIME_TECHNICAL_INDICATORS` | 盘中实时技术面：启用时用实时价计算 MA5/MA10/MA20 与多头排列（Issue #234）；关闭则用昨日收盘 | `true` | 可选 |
-| `ENABLE_CHIP_DISTRIBUTION` | 启用筹码分布分析（该接口不稳定，云端部署建议关闭）。GitHub Actions 用户需在 Repository Variables 中设置 `ENABLE_CHIP_DISTRIBUTION=true` 方可启用；workflow 默认关闭。 | `true` | 可选 |
+| `ENABLE_CHIP_DISTRIBUTION` | 启用筹码分布分析。报告「运行状态」按来源说明权限、断连、冷却、未配置或数据不足。连续两次连接失败后该来源暂停 60 秒，仍尝试其他来源。分析已确定目标交易日时，会核对筹码日期。日期缺失或不符时继续尝试其他来源，均不匹配时不使用筹码。同次分析的 Agent 可复用同一标的、同一交易日的有效预取结果。预取尝试完所有可用来源仍无数据时，同一分析中该标的当日的工具查询会暂缓 60 秒，其他标的、交易日和新分析不受这次暂缓影响。运行状态会区分关闭、指数跳过和获取失败，能匹配输入来源时展示交易日。接口不稳定，云端部署建议关闭。GitHub Actions 用户需在 Repository Variables 中设置 `ENABLE_CHIP_DISTRIBUTION=true` 方可启用；workflow 默认关闭。 | `true` | 可选 |
+| `ENABLE_CHIP_ESTIMATE` | 需开启筹码分析并确定目标交易日。仅当沪深 A 股直接来源都不可用时，从 BaoStock 查询不复权日线和换手率。先查 1460 个自然日，期初未换手权重超过 1% 时按需补到 2920、4380 天，上市时间短时提前停止。至少 60 个成交日，交易日连续，目标日须有成交，最终未知权重超过 10% 时不出数。按除权参考价对齐，停牌日不换手。主指标按全周期换手衰减，用日成交均价作为三角分布峰值，加权成本单独用成交均价计算。最近至多 210 个成交日的四价均值、150 档算法仅用于对照获利比例。报告注明估算、日期和来源，无法还原真实持仓。`data/chip_history/` 按股票缓存原始行情，每次重取最近一周并补缺，30 天后重新拉取，缓存不可写时仍可计算。Actions 定时运行需在 Variables 同时开启两个开关。 | `false` | 可选 |
 | `ENABLE_EASTMONEY_PATCH` | 东财接口补丁：东财接口频繁失败（如 RemoteDisconnected、连接被关闭）时建议设为 `true`，注入 NID 令牌与随机 User-Agent 以降低被限流概率 | `false` | 可选 |
 | `REALTIME_SOURCE_PRIORITY` | 实时行情源优先级，逗号分隔；Actions 未设置此 Variable 时保留空值，由运行时按已配置的 Key 自动选择 TickPlus / Tushare / 免费源；显式配置保持用户顺序。需要显式加入 `tickflow` 才会使用 TickFlow 实时行情。 | 见 `.env.example` | 可选 |
 | `ENABLE_FUNDAMENTAL_PIPELINE` | 基本面聚合总开关；关闭时仅返回 `not_supported` 块，不改变原分析链路 | `true` | 可选 |
@@ -551,6 +558,7 @@ AkShare 优先使用东财行情，缺少有效价格时继续尝试新浪。若
 | `DAILY_MARKET_CONTEXT_ENABLED` | 将当日大盘环境摘要注入个股分析 Prompt，并在高风险/退潮环境下软化激进买入建议；默认开启，设为 `false` 后仍可运行大盘复盘 | `true` |
 | `MARKET_REVIEW_REGION` | 大盘复盘市场区域：cn(A股)、hk(港股)、us(美股)、jp(日股)、kr(韩股)、tw(台股)、au(澳股，ASX `.AX`，详见 [澳股支持](asx_support.md))、both(全部七个市场 `cn,hk,us,jp,kr,tw,au`)，支持逗号子集（如 cn,tw） | `cn` |
 | `MARKET_REVIEW_COLOR_SCHEME` | 大盘复盘指数涨跌颜色：`green_up`=绿涨红跌（默认），`red_up`=红涨绿跌 | `green_up` |
+| `MARKET_SENTIMENT_NARRATIVE_ENABLED` | A 股收盘情绪快照 LLM 叙述层（Issue #1939，backend-only 键，不出现在 Web 设置页）：开启后可通过 `POST /api/v1/market-sentiment/narratives` 为已有快照手动生成 `analysis`/`next_day_watch`/`risk_notes` 叙述字段；开启本身不自动调用 LLM，仅手动触发时消耗一次调用的 token；LLM 只解释规则指标、不修改数值，详见 [A股收盘情绪快照](market-sentiment-snapshot.md) | `false` |
 | `TRADING_DAY_CHECK_ENABLED` | 交易日检查：默认 `true`，非交易日跳过执行；设为 `false` 或使用 `--force-run` 可强制执行（Issue #373） | `true` |
 | `SCHEDULE_ENABLED` | 启用定时任务 | `false` |
 | `SCHEDULE_TIME` | 定时执行时间 | `18:00` |
@@ -561,6 +569,8 @@ AkShare 优先使用东财行情，缺少有效价格时继续尝试新浪。若
 | `SAVE_CONTEXT_SNAPSHOT` | 保存分析历史 `context_snapshot`；设为 `false` 时新历史不保存 enhanced_context、market_phase_summary、AnalysisContextPack overview 或诊断快照，但不关闭当次 Prompt 低敏摘要 | `true` |
 
 `PER_STOCK_TIMEOUT_SECONDS` 适用于 CLI、每日 GitHub Actions、定时分析及 Bot 批量分析。Web 和桌面的交互式分析请求通过 API 分析队列直接运行单股任务，使用该队列的执行机制。
+
+内置调度器以单线程执行时（`MAX_WORKERS=1`），跳过可选的批量预取，逐只按需取数，避免预取占住唯一的执行槽。若单股请求本身长时间不退出，后续股票仍可能跳过。
 
 同一进程内，单股分析达到单股时限后，槽位要等工作线程及其在途调用退出后才可复用，下一批分析也受此限制。预取数据使用同一个超时上限，所有槽位都忙时跳过预取。已经启动的其他标的各自计时，仍可正常完成。若剩余标的全在排队，等待空闲槽位达到单股时限后跳过这些标的。取消时会清理已启动的本地生成命令，在途请求返回后会再次检查取消状态。设为 `0` 可关闭批量超时隔离。完整撤销点位、新闻和风险摘要的改动需要回滚相关代码。
 
@@ -1288,6 +1298,8 @@ WECOM_AIBOT_PUSH_CHAT_ID=          # 主动推送目标会话 chatid（单聊=�
 
 ### 飞书
 
+飞书和 Lark 的 Stream 会话回复在使用普通交互卡片时，会先转换完整表格，再按标题层级（含 ATX `#` 与 Setext `===`/`---`）、分隔线章节、段落、宽表微卡片记录、闭合代码块与行逐级分页（单页可容纳的个股章节、宽表微卡片记录与闭合代码块保持完整，跨页时整块移至下一页）。每页正文受 `FEISHU_MAX_BYTES` 限制，含转义和 @ 提及的卡片请求体另限 30,000 字节。分页优先保留页码；仅在预留页码会拆开原本可完整放下的章节、记录或单行时省略页码，只有单个章节、记录或单行本身超过预算时才向下一级或字符边界拆分。若连单个字符都放不下，发送前会返回失败。
+
 Webhook 和 App Bot 交互卡片可附带 Web 工作台按钮。优先读取 `FEISHU_CARD_WEB_URL`，留空时读取 `DSA_WEB_URL`。填写收件人可访问的 `http://` 或 `https://` 地址，两项均清空即可停用按钮。`FEISHU_MAX_BYTES` 控制每页正文预算。分页还会检查完整 JSON 请求体，Webhook 限为 20,000 字节，App Bot 限为 30,000 字节。若工作台 URL 过长导致卡片无法分页，发送时会省略按钮。[飞书自定义机器人指南](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot) · [飞书消息 API](https://open.feishu.cn/document/server-docs/im-v1/message/create)
 
 > ⚠️ **关键区分**：`FEISHU_WEBHOOK_SECRET`（Webhook 签名密钥）和 `FEISHU_APP_SECRET`（飞书应用 Secret）是两个完全不同的配置，不能互换。
@@ -1654,8 +1666,12 @@ python main.py --debug
 ```
 
 日志文件位置：
-- 常规日志：`logs/stock_analysis_YYYYMMDD.log`
-- 调试日志：`logs/stock_analysis_debug_YYYYMMDD.log`
+- 常规日志：`logs/stock_analysis_YYYYMMDD.log`（Web / API / Docker 内置定时 worker 独立写入 `logs/stock_analysis_worker_<id>_YYYYMMDD.log`，均匹配 `logs/stock_analysis_*.log`）
+- 调试日志：`logs/stock_analysis_debug_YYYYMMDD.log`（内置定时 worker 对应 `logs/stock_analysis_worker_<id>_debug_YYYYMMDD.log`）
+
+首次调度时才会创建 worker 文件。每个调度器实例使用独立标识，重启服务后请重新匹配文件名。日志中的查询参数密钥、常见 Webhook/Bark/Bot 路径凭据与 Bearer Token 会被遮盖。文件打开、写入或轮转失败时，父进程会提示检查目录权限和磁盘空间，并在调度设置页及 `GET /api/v1/system/scheduler/status` 的内存字段 `last_warning`（下次 worker 启动时清除）展示告警，子进程在有可用控制台时继续输出。
+
+定位定时任务卡点时，在同一份 worker 日志中按股票代码查找 `stage`。批量预取使用 `[batch]`。行情准备、实时行情、新闻、模型和 Agent 等步骤先记录 `event=start`，退出时记录 `event=end elapsed_ms=…`。若任务超时，检查超时前仍未结束的步骤。结束只代表调用已退出，是否成功请结合后续分析结果判断。
 
 调试日志默认保留项目自身 DEBUG 信息（可通过 `LOG_LEVEL=DEBUG` 开启），底层采用原生 HTTPX + SSE 传输层，避免第三方 SDK 产生按 token 的冗余噪音日志。
 
@@ -1680,6 +1696,10 @@ python main.py --debug
 该项调整会影响可操作决策的运行时落盘与提示词约束链路，但不变更 LLM 模型、LiteLLM 路由、Provider/Key 及其兼容边界，不影响配置保存/清理语义。
 兼容性核验结论：除配置和模型侧语义外，该决策稳定性链路覆盖 `src/analyzer.py`、`src/core/pipeline.py`、`src/core/backtest_engine.py`、`src/report_language.py` 及 `src/agent` 决策路径的运行时行为，建议复核报告决策类型映射与回测入口联动。
 核验路径：相关逻辑在上述运行时路径与对应测试（`tests/test_backtest_engine.py`、`tests/test_analyzer_news_prompt.py`、`tests/test_decision_stability.py`、`tests/test_agent_pipeline.py` 等）中生效；未在 `src/config.py`、`src/report.py`、存储/持久化链路新增配置字段或清理逻辑。
+
+### 历史分析参考
+
+个股分析链路（标准生成、`AGENT_ARCH=single` 的 `AgentExecutor` 与 `AGENT_ARCH=multi` 的 Agent 路径）在生成报告前会读取该股票近 30 天内最近 3 条已保存的分析历史，仅把结构化字段（日期、评分、白名单枚举动作、买入参考价、止损位、目标位）作为「历史分析参考」注入提示词，并排除本轮 `query_id`。旧 LLM 自由文本不会进入提示词；历史查询复用历史列表的代码别名规则（含指数新旧代码、A 股交易所前后缀与港股裸码/显式代码），并保留 ETF 的原始价位精度；索引注册表不可用时显式代码只匹配原始存储拼写。历史仅作连续性参考、不构成买卖依据；提示词不要求且在报告正文中禁止模型描述与历史建议的变化，避免与后续风控改写建议产生冲突。`AGENT_ARCH=multi` 下若开启 `AGENT_MEMORY_ENABLED`，`BaseAgent` 仍会消费 `AgentMemory` 的决策信号复盘；此时不再重复注入旧的同股历史列表，避免与结构化历史参考重复。策略问股/自由对话路径本次不接入该段落。无历史记录或读取失败时该段落自动省略，不新增配置项、不改数据库结构。
 
 ### 建议动作 Taxonomy（#1390 P0）
 
@@ -1839,7 +1859,7 @@ FastAPI 提供 RESTful API 服务，支持配置管理和触发分析。
 - 🗂️ **大盘复盘任务可见性** - 首页触发大盘复盘后会返回 `task_id` 并轮询 `GET /api/v1/analysis/status/{task_id}`，在进行中/完成/失败场景给出可见反馈，失败时直接透出报错内容
 - 🗂️ **市场复盘历史独立入口** - 大盘复盘历史通过专用入口与普通个股历史隔离；建议通过 `stock_code=MARKET` + `report_type=market_review` 直接查询与回放大盘复盘记录
 - **阅读报告表格** - 个股完整报告和大盘复盘中的 Markdown 表格会在单元格内折行显示长文本。列数较多时，可横向滚动查看其余列。
-- **价格点位图** - 在 Web 或桌面端打开已保存的个股报告，点击「狙击点位」卡片右上角的「价格点位图」后才会按需请求日线行情。默认展示最近 `60D`（支持切换 `20D` / `40D` / `60D` / `全部`，其中`全部`指本次日线响应返回的全部交易日），叠加 MA5、MA20、可选主图叠加层（MA60、BOLL，默认关闭）、默认关闭的附图指标面板（`RSI(14)` / `MACD` / `KDJ`）、定量诊断徽标（盈亏比、RSI、BOLL 带宽/收口、MACD、MA20 乖离、年化波动、最大回撤、ATR%）以及可解析的理想买入、二次买入、止损、止盈点位。若报告保存价与当前行情出现明显价格尺度差异，为避免把复权行情与旧报告点位错误叠加，图表会保留行情走势并隐藏参考线，同时给出提示；若单日缺失开盘/高低价（接口以 `0.0` 哨兵保留有效收盘价，不输出非法 `null`）、底层数据源仅返回收盘价回填的合成 OHLC（`ohlc_synthesized=true`）或未复权历史（`price_adjustment=unadjusted`），图表会自动隐藏伪造开盘/高低价区间或暂停跨日衍生统计与技术指标曲线并给出状态提示（历史接口对实测 `0.0` 涨跌幅与零成交予以保留，对缺失列、窗口首条无前收基准及非有限值返回 `null`。yfinance 已把缺失成交量补成零，无法确认的零量及其估算成交额均返回 `null`，不影响平盘涨跌幅）。行情为空或加载失败时可点击「重新加载」。此功能无需配置。
+- **价格点位图** - 在 Web 或桌面端打开已保存的个股报告，点击「狙击点位」卡片右上角的「价格点位图」后才会按需请求日线行情。默认展示最近 `60D`（支持切换 `20D` / `40D` / `60D` / `全部`，其中`全部`指本次日线响应返回的全部交易日），叠加 MA5、MA20、可选主图叠加层（MA60、BOLL，默认关闭）、默认关闭的附图指标面板（`RSI(14)` / `MACD` / `KDJ`）、定量诊断徽标（盈亏比、RSI、BOLL 带宽/收口、MACD、MA20 乖离、年化波动、最大回撤、ATR%）以及可解析的理想买入、二次买入、止损、止盈点位。图表右侧的点位标签会错开排布，引导线仍指向真实价位；图表过窄时可从上方标记读取点位。当少数交易日的极端价格使主图走势过于平坦时，主图自动聚焦主要价格区间，保留线性纵轴、全部日期、最新收盘及策略点位；超出范围的价格通过箭头和带日期的列表显示真实数值，主动启用的 MA60 与 BOLL 始终完整纳入纵轴；默认 MA5、MA20 最多只有 5% 的有效值可超出聚焦范围（显示指标名称及数量，最新有效值保留），否则扩展纵轴。若扩展后无法显著改善价格走势的可读性，则使用完整纵轴并显示说明。点击「显示完整价格范围」可恢复完整线性纵轴；无明显离群值的行情保留完整范围。当最新收盘与策略价位集中在完整总览价格范围的一小部分且参考线过密时，下方自动显示使用独立线性价格轴的细节图，刻度精度随价格范围调整；总览与细节图仅合并数值完全相同的点位，保留相近但不相等的真实价位；细节图留白按价位簇的跨度计算而非标的绝对价格。若价差小于线条宽度，交错虚线的可见线段仍位于各自真实价位，避免相互遮住；窄屏用编号引导线和可换行图例标明真实价位及名称。可切换为仅显示总览；行情、指标及价位本身不变。若报告保存价与当前行情出现明显价格尺度差异，为避免把复权行情与旧报告点位错误叠加，图表会保留行情走势并隐藏参考线，同时给出提示；若单日缺失开盘/高低价（接口以 `0.0` 哨兵保留有效收盘价，不输出非法 `null`）、底层数据源仅返回收盘价回填的合成 OHLC（`ohlc_synthesized=true`）或未复权历史（`price_adjustment=unadjusted`），图表会自动隐藏伪造开盘/高低价区间或暂停跨日衍生统计与技术指标曲线并给出状态提示（历史接口对实测 `0.0` 涨跌幅与零成交予以保留，对缺失列、窗口首条无前收基准及非有限值返回 `null`。yfinance 已把缺失成交量补成零，无法确认的零量及其估算成交额均返回 `null`，不影响平盘涨跌幅）。行情为空或加载失败时可点击「重新加载」。此功能无需配置。
 - 🧾 **市场复盘历史可复用** - 大盘复盘任务会持久化到分析历史，`report_type` 为 `market_review`，可直接通过历史列表/详情打开对应 Markdown 或详情页，不会重新触发分析重算
 - 🧭 **市场位置卡片** - A 股普通分析报告会展示市场题材层和个股位置层，区分大盘主线、主关联题材、题材阶段、个股位置和缺失证据
 - 🧩 **输入数据块可见** - 普通分析报告会在历史详情、同步响应和 completed 任务状态中返回低敏 `AnalysisContextPack` overview，Web 报告页在策略点位和资讯之后默认折叠展示数据块状态、来源、缺失原因和降级摘要
@@ -1847,7 +1867,7 @@ FastAPI 提供 RESTful API 服务，支持配置管理和触发分析。
 - 🧠 **会话级 Skill 选择** - 问股会话会持久化当前 Skill 选择；刷新或切换会话时恢复各自选择，新会话继续使用服务器默认 Skill
 - **发送会话到通知渠道** - 在问股页点击「发送」后，只要有一个渠道发送成功，页面就会提示成功。如果降噪规则跳过发送，页面会说明原因。如果所有渠道都发送失败，可查看服务日志后重试。如果尚未配置渠道，请前往设置添加。
 - **长会话快速回到底部** - 在问股页上滑回看历史消息时，消息区右下角会浮现「回到底部」按钮（离底期间若有新消息或新进度到达则切换为「有新消息」，临时进度消失且没有新增回复时恢复原文案），点击即可平滑滚回会话底部。手机上，顶部的下载图标可导出会话，旁边的「发送」用于通知推送。
-- 📈 **回测验证** - 评估历史分析准确率，查询方向胜率与模拟收益
+- 📈 **回测验证** - 评估历史分析准确率，查询方向胜率与模拟收益；展开明细行点击「查看分析工作台」会携带 `/?stock=<code>&recordId=<analysisHistoryId>`（及快照 `queryId`/`createdAt` 指纹，亦支持 `/?recordId=<id>`）直达当次被评估的历史报告快照并在已加载的历史列表中高亮对应行（原记录已删除、同股/异股复用主键或标的与参数不匹配时提示并回退至该股票最新有效报告或空状态）
 - 🔗 **API 文档** - 访问 `/docs` 查看 Swagger UI
 
 ### 与本变更相关的产品行为
@@ -1917,11 +1937,13 @@ FastAPI 提供 RESTful API 服务，支持配置管理和触发分析。
 > 说明：该端点若返回 `task_id`，WebUI 会轮询 `GET /api/v1/analysis/status/{task_id}` 展示状态。运行中响应会随数据采集、资讯检索、等待大模型生成、报告落库与推送等阶段单调推进 `progress` 百分比，并在 `TaskStatus.message` 中返回当前阶段说明（Web/桌面端会按当前界面语言本地化已知阶段文案，不随 `REPORT_LANGUAGE` 混语）。状态为 `completed` 时给出完成提示（报告已生成并按配置推送），状态为 `failed` 时在前端错误区域显示 `error` 原因。
 > 说明：`GET /api/v1/history/{record_id}/diagnostics` 支持历史记录主键 ID 或 `query_id`，返回 `normal/degraded/failed/unknown` 摘要、关键链路组件和可复制的脱敏 `copy_text`；旧报告缺少诊断快照时返回 `unknown`，不影响报告读取。
 > 说明：`GET /api/v1/history` 的列表摘要可按 `stock_code` 分页查询同一股票历史，并返回趋势判断、分析摘要、模型名与分析时价格/涨跌幅等可选字段；旧记录缺少快照字段时返回空值。`created_at` 与 `/api/v1/history/stocks` 的 `last_analysis_time` 使用带服务器时区偏移的 ISO 8601 时间戳；日期筛选仍按服务器本地日期解释。Web 报告页的“历史趋势”抽屉复用该接口加载同股历史。
-> Web 首页和历史趋势的近 30 天、近 90 天筛选，均从上海当天的日期向前推算日历天数。
+> Web 首页和历史趋势的近 30 天、近 90 天筛选，均从上海当天的日期向前推算日历天数；抽屉按同一标的代码等价变体（如港股 `HK`/`HK.`/`.HK`、美股 `.US`、注册指数与美股指数常见别名）汇聚历史，并基于首页原子快照展示“最新较上次”的分差、结构化动作对比与间隔天数变化条（大盘复盘、首页同标的记录不足 2 条或无可比分差/结构化动作时自动隐藏）。
 > 说明：`GET /api/v1/usage/dashboard` 复用 `llm_usage` 审计表，不新增配置项或数据库迁移。接口仅返回已落库的调用次数、Prompt/Completion/Total Token 聚合、模型维度用量和最近调用记录，不推导模型上下文窗口或 provider 元数据。
 > 说明（Issue #1520）：列表中的模型名展示字段仅来源于历史快照中的 `model_used`，仅用于历史回溯展示，不影响运行时模型模型路由（`litellm_model`、`llm_model_list`）、Provider、Base URL 与配置迁移/清理语义。回退方式为回退本次提交，现网历史查询/抽屉/接口链路兼容性保持不变。
 > 说明：历史详情、同步分析响应和 completed 任务状态会在 `report.details.analysis_context_pack_overview` 返回低敏输入数据块 overview；其中同步分析响应依赖本次已持久化的 `analysis_history.context_snapshot`，`SAVE_CONTEXT_SNAPSHOT=false` 时新记录不保证返回 overview。`details.context_snapshot` 会剥离该顶层字段，不返回完整 `AnalysisContextPack` 或 Prompt summary。
 > 问股状态：`POST /api/v1/agent/chat`、`/chat/stream` 由服务端会话快照确定主对象，不把 `context.stock_code` 当作事实；报告 hint 只有完整 canonical／股票或指数类型一致才复用。detail、accepted 和 non-stream 响应提供 `active_stock_context`（code/name/canonical/type）、`session_state_version`、`session_generation`；消息、显式 Skill 与股票在同一接受事务提交，执行消费该快照而不回写股票。明确切股清除旧对象的附带数据；比较只扩大本轮明确 scope。金融缩写／交易所片段误作股票参数仍被真实 scope guard 拒绝，工具名称仍精确匹配。缺少对象的普通策略问题使用空股票 scope，歧义或无法确认的切股返回普通澄清。`context.report_language` 仍优先于全局 `REPORT_LANGUAGE`。已知 generation 可随请求发送，冲突在 SSE 返回 `session_state_conflict`、non-stream 返回 409；请刷新后手动重试，不自动重发。旧 API 新字段全缺时 Web 显示未确认，不从文本推测；部分字段缺失是协议错误。旧历史和非破坏升级／回滚见 [LLM 配置指南](LLM_CONFIG_GUIDE.md)。
+> “不分析贵州茅台，分析五粮液”只会选中五粮液。
+> 支持用 Analyze AAPL 或 Please analyze AAPL in depth 明确指定问股对象。
 
 > Skill 会话状态：顶层 `skills` 是请求选择的唯一来源。省略／`null` 沿用已保存选择，未选择时使用运行时配置默认；显式 `[]` 保存清空并使用内置默认，不启用配置中的非空 Skill。非空列表按现有 catalog 清理去重，混合条目保留有效项，全无效则继承且不写空状态。`context.skills/strategies` 被移除。接受事务同时写消息、显式 Skill 与股票，成功才发 accepted；detail 的 `session_state.selected_skill_ids` 仍分别返回未选择 `null`、清空 `[]` 或已保存列表。Web 区分保存值与待提交草稿；未操作的追问省略选择，冲突不把草稿冒充已保存。删除会话同时删除状态。
 > 说明：`POST /api/v1/backtest/run` 新增 `analysis_date_from` / `analysis_date_to`（`YYYY-MM-DD`）请求参数用于按历史分析日期筛选候选；若 `analysis_date_from > analysis_date_to`，接口返回 400 `invalid_params`。
@@ -2054,7 +2076,12 @@ A: 检查是否启用了 Actions，以及 cron 表达式是否正确（注意是
 多 Agent 开启 `AGENT_MEMORY_ENABLED=true` 后，历史摘要仅针对最近 3 条历史分析附上当前 `BACKTEST_ENGINE_VERSION` 已完成的 5 日和 20 日收益（且仅在回测股票代码及分析日期与对应记录匹配时关联）。只有 `BACKTEST_EVAL_WINDOW_DAYS` 指定窗口的回测方向与展示信号一致时，摘要才给出方向对错并注明窗口。缺少对应结果时保留历史信号，不借用其他版本、期限或股票的判定。
 
 - `get_daily_history` 会先尝试复用本地 `stock_daily` 日线缓存；缓存新鲜且至少覆盖首页默认的 30 条记录时，不再重复请求外部数据源。
-- `get_daily_history` 的 `volume_ratio` 在前期均量非正、无法计算时为 `null`（首根日线仍为 `1.0`）。趋势分析的五日量比缺少有效分母时也返回空值，避免误判为缩量；前期均量为正且当日成交量为零时，量比仍为零。旧缓存中已有的有限量比保留原值。首次读取与命中缓存时，缺失的日涨跌幅（例如长桥首根日线的 `pct_chg`）均返回 `null`。价格或成交量恒定时，`get_volume_analysis` 的量价相关系数返回 `null`，其余指标照常返回。
+- 日线缓存区分真实零成交和缺失成交量。缺失日仍保留价格，依赖该日成交量的完整窗口指标显示为不可用。SQLite 启动时为 `stock_daily` 补充可空的 `volume_provenance` 和 `ohlc_provenance` 列，旧数据不回填。历史占位零值无法自动还原，需重新获取对应日线。回退到旧版时可保留这两列。
+- `get_daily_history` 的 `volume_ratio` 在前期均量非正、无法计算时为 `null`（首根日线有有效成交量时为 `1.0`，成交量缺失或为负时为 `null`）。趋势分析的五日量比缺少有效分母时也返回空值，避免误判为缩量；前期均量为正且当日成交量为零时，量比仍为零。美股常规交易时段盘中（未完成日线）不再用当日累计成交量直接除以过去 5 个完整交易日均量，而是按 XNYS 交易日历将当日已完成 5 分钟 K 线与前 5 个符合条件的常规交易日同一开盘后时间窗口对齐计算盘中同期量比（RVOL at Time，当对齐截止时刻晚于提前收盘日收盘时刻时自动跳过该日）；开盘不足 5 分钟或分钟数据缺失时显式标记「盘中量能无法判断」并跳过 15 分技术量能评分，盘后与非交易时段保持完整日线口径。旧缓存中已有的有限量比保留原值。首次读取与命中缓存时，缺失的日涨跌幅（例如长桥首根日线的 `pct_chg`）均返回 `null`。价格或成交量恒定时，`get_volume_analysis` 的量价相关系数返回 `null`，其余指标照常返回。
+- `calculate_ma` 默认请求 250 个交易日。自定义均线周期且省略 `days` 时，按最长周期取数，至少请求 120 个交易日。显式指定 `days` 可限制窗口。缓存或首个数据源历史不足时，会尝试其他可用来源。均线从最近一根日线向前计算连续有效收盘价的条数，量化因子统计窗口内有效收盘价的总数。优先使用满足要求的单一来源，均不足时选有效条数更多的序列，同等覆盖时取较新结果。请查看 `data_date` 和 `is_stale` 确认数据日期。
+- 日线缓存通过 `stock_daily_close_gap` 单独保存行情源明确返回但缺少收盘价的日期。补齐行情后相应标记会清除。升级前缓存中已被过滤的日期需要重新取数才可识别，周末和停牌日不会自动算作缺值。
+- 历史不足或窗口内缺少收盘价时，对应均线返回 `null`，不参与排列判断。没有可计算的均线时，`ma_alignment` 返回“数据不足”，`total_ma_count` 为 0。
+- `get_volume_analysis` 计算上涨日和下跌日均量时排除平盘日和缺少前收盘价的首日。只有窗口内同时出现上涨日和下跌日，才会比较两组均量。
 - 当 Agent 请求的天数多于本地缓存记录数时，工具会返回实际可用记录，并通过 `partial_cache=true`、`requested_days`、`actual_records` 标明这是部分缓存命中。
 - 缓存缺失或过期时，工具仍会按原逻辑从数据源获取日线数据；获取成功后会 best-effort 写回 `stock_daily`，保存失败不会阻断 Agent 回复。
 - `search_stock_news` 与 `search_comprehensive_intel` 成功返回后会 best-effort 写入 `news_intel`，复用现有 URL / fallback key 去重逻辑。
@@ -2076,7 +2103,7 @@ A: 检查是否启用了 Actions，以及 cron 表达式是否正确（注意是
 | `macd_cross` | `bullish_cross` / `bearish_cross` | `fast_period`、`slow_period`、`signal_period` | DIF/DEA 边缘金叉或死叉 |
 | `kdj_cross` | `bullish_cross` / `bearish_cross` | `period`、`k_period`、`d_period` | K/D 边缘金叉或死叉 |
 | `cci_threshold` | `above` / `below` | `period`、`threshold` | CCI 边缘上穿或下穿阈值 |
-| `portfolio_stop_loss` | `mode=near|breach` | - | 账户级止损接近或触发 |
+| `portfolio_stop_loss` | `mode=near` 或 `mode=breach` | - | 账户级止损。按剩余成本与股数的精确比值计算均价，循环小数也不提前舍入。先筛选达到接近阈值的持仓计入 near，再将其中达到止损阈值的持仓计入 breach。接近系数不大于 1 时，所有达到止损阈值的持仓都计入 near |
 | `portfolio_concentration` | - | - | 账户级 symbol 集中度 |
 | `portfolio_drawdown` | - | - | 账户级最大回撤告警 |
 | `portfolio_price_stale` | - | - | 持仓价格 stale 或 missing |
@@ -2125,6 +2152,11 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 
 ### 使用行为说明
 
+- FIFO 按批次、平均成本法按持仓处理部分卖出后的余量。小于 0.00000001 股时清零，恰好等于该值时按旧版浮点运算顺序回放此前的买入、拆股和卖出，以判断是否清零。保留的余量按精确股数参与后续拆股和卖出校验。
+- 持仓页选中的账户视角（单账户或全部账户）与成本口径（`fifo` / `avg`）会保存在本地偏好中：Web 端使用浏览器 `localStorage`，Electron 桌面端在 IPC 可用时仅使用应用数据目录 `<appDir>/portfolio-preferences.json` 作为单一真源（跨端口重启及 Windows NSIS 应用内自动升级均自动保留）；如需手动重置，可在页面切回“全部账户”与 `FIFO`，或分别清理桌面端 `<appDir>/portfolio-preferences.json` / Web 端 `dsa.portfolio.selectedAccount`、`dsa.portfolio.costMethod`、`dsa.portfolio.retiredAccount` 与 `dsa.portfolio.advancedAccount` 键。单账户偏好保存完整账户指纹（含后端绑定存储路径与账本流水演进链的 `ledgerScope` 以及 `id`、名称、券商、市场、基准币种与 `createdAt`），恢复前先校验活跃账户列表：同一账本正常记账或升级原子替换文件后仍自动匹配恢复；若已保存账户被删除、归档，或切换/覆写到了独立演进的其他数据库或备份克隆账本，会安全回退到只读的“全部账户”视图并展示可见提示（页面内主动归档当前账户同样回退到只读“全部账户”，绝不静默切换或持久化未选中的其他写入目标；Web 端通过独立退役标记键实现无锁并发安全，桌面端串行化读写队列与 CAS 校验避免覆盖另一窗口或未出队的新选择）；账户列表短暂失败时可就地点击“重试加载账户”恢复且不会把未查询流水误显为空；本地存储或桌面偏好文件写入失败时会展示可见警告并尽量清理旧偏好，同时在当前会话保留最新选择，防止旧偏好在切页后悄悄复活。
+- 刷新页面以及录入流水、实际提交 CSV 或删除流水前，系统会重新校验账户列表。账本只保留最近 256 次变更的版本记录。如果其他客户端批量导入后，原选择已超出可验证范围，页面会退回只读的“全部账户”。请核对账本后重新选择账户。
+- 交易已提交时，后续读取偏好失败不影响记账结果。若界面提示无法重新校验账户，请刷新账户列表并核对流水，避免重复录入。
+- SQLite 首次启用账本版本跟踪时会完整校验一次流水。之后读取账户或录入交易只需核对版本。备份和恢复时请保留完整数据库，包括 `portfolio_ledger_revision` 表与触发器。用旧版程序或外部工具直接修改流水后，需重新选择账户。 通过 SQL 脚本重建数据库也可能触发完整校验并要求重新选择账户。请先停止写入再替换数据库文件。
 - CSV 导入内建 `huatai`、`citic`、`cmb` 解析器；若券商列表接口失败，Web 端会自动回退到这些内建选项。
 - 交易数量、价格、手续费、税费、现金金额、每股股息和拆并股比例必须是有限数值；手工事件 API 对 `NaN`、`Infinity`、`1e309` 等非有限输入返回 `422`。CSV 识别出的交易行若含非有限数值或费税合计溢出，解析、`dry_run` 和正式提交均返回带行号/字段的 `400`，整份上传不会写入；请修正文件后重试。空白可选费用仍按原有零值规则处理。本校验不清理历史账本，也不改变超卖、去重或忙碌行的处理方式。
 - 导入流程会先把 CSV 解析成标准化记录，再逐条提交到持仓账本；遇到忙碌行会计入 `failed_count`，不会因为单行冲突让整批请求整体失败。
@@ -2147,7 +2179,7 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 
 ## 只读 MCP Stdio 服务（可选）
 
-外部 AI 客户端（如 Claude Code、Cursor、Codex、Gemini CLI）可通过可选的只读 stdio MCP 服务接入 DSA 的行情、历史报告和异步分析能力。
+外部 AI 客户端（如 Claude Code、Cursor、Codex、Gemini CLI）可通过可选的只读 stdio MCP 服务接入 DSA 的行情、历史报告、异步分析能力与内置分析策略资源。
 
 1. 安装可选依赖（不影响核心运行与 Docker 镜像体积）：
 
@@ -2161,10 +2193,27 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
    python -m src.mcp_server
    ```
 
-   如需额外暴露宏观工具（`fxmacrodata_*`），可追加 `--include-macro`。
+   如需额外暴露宏观工具（`fxmacrodata_*`），可追加 `--include-macro`。极简 `mcpServers` 配置示例：
+
+   ```json
+   {
+     "mcpServers": {
+       "daily-stock-analysis": {
+         "command": "python",
+         "args": ["-m", "src.mcp_server"],
+         "cwd": "/path/to/daily_stock_analysis"
+       }
+     }
+   }
+   ```
+
+内置策略只读资源（MCP `resources`）：
+- 通过 `resources/list` 与 `resources/read` 暴露仓库内置的 20 套分析策略（`strategies/*.yaml`），按策略名排序，固定只读 URI 形如 `dsa://strategies/{name}`（例如 `dsa://strategies/dragon_head`、`dsa://strategies/shrink_pullback`），MIME 类型为 `application/json`。
+- 读取单条资源返回结构化 JSON（含 `uri`、`name`、`display_name`、`description`、`category`、`core_rules`、`required_tools`、`aliases`、`market_regimes`、`instructions`、`source`），方便外部 Agent 直接复用 DSA 的策略评估框架。
 
 默认安全边界：
 - 仅开放 `ToolSurface` 中声明为 `read_only=True` 的工具，以及 `resolve_stock`（支持单个 `query` 或批量 `queries`，最多 20 条）、`start_stock_analysis`、`get_analysis_status`、`get_latest_report`。
+- 策略 `resources` 仅从内存中的内置策略白名单（`SkillManager.load_builtin_skills()`）精确查表，绝不拼接文件系统路径；不暴露用户自定义 `AGENT_SKILL_DIR` 目录，也不允许同名自定义策略覆盖内置资源，任意未注册或含 `../` 等非规范语法的 URI 均直接拒绝。
 - 批量调用 `resolve_stock` 时（如 `{"queries": ["600519", "sh000016", "csi999999"]}`），即使包含未识别项也会返回 `{"ok": true, "results": [...], "total": 3, "resolved_count": 2, "unresolved_count": 1}`：顶层 `ok` 仅表示批次处理完成，单项是否成功以 `results` 中各元素的 `ok` 为准。
 - 默认关闭 `get_portfolio_snapshot` 与所有写配置能力；`start_stock_analysis` 默认 `notify=False`，避免外部 Agent 自动触发群推送。
 - `start_stock_analysis` 会消耗模型调用额度并保存本地分析报告；部分行情与检索工具可能更新本地缓存。

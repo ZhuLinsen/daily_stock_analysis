@@ -112,7 +112,7 @@ docker-compose -f ./docker/docker-compose.yml ps
 
 ### 修改端口（可选）
 
-默认端口是 8000。如果想改用其他端口，在 `.env` 里设置：
+默认端口是 8000。如果想改用其他端口，在 `.env` 里设置 `API_PORT`（Docker Compose 中优先于 `WEBUI_PORT`，兼容既有部署）；若未设置 `API_PORT`，Compose 也会读取 `.env` 中的 `WEBUI_PORT`：
 
 ```env
 API_PORT=8888
@@ -242,7 +242,7 @@ sudo firewall-cmd --reload
 检查访问地址里的端口是否和 `.env` / 启动命令里设置的端口一致。
 
 - 直接部署：默认 8000，可通过 `WEBUI_PORT=xxxx` 修改
-- Docker：默认 8000，可通过 `API_PORT=xxxx` 修改
+- Docker：默认 8000，可通过 `API_PORT=xxxx` 修改（优先于 `WEBUI_PORT`）；未设置 `API_PORT` 时也会读取 `WEBUI_PORT=xxxx`
 
 ### 5. 页面能打开，但 UI 元素异常变大 / 布局错乱
 
