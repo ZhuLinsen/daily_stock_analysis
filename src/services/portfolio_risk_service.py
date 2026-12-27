@@ -235,6 +235,18 @@ class PortfolioRiskService:
 
         return matches
 
+    @staticmethod
+    def _has_later_close(payload: dict, snapshot_date: date) -> bool:
+        """A live snapshot may include a close beyond its server date."""
+        positions = payload.get("positions", [])
+        if not isinstance(positions, list):
+            return True
+        cutoff = snapshot_date.isoformat()
+        return any(
+            isinstance(position, dict) and str(position.get("price_date") or "") > cutoff
+            for position in positions
+        )
+
     def _ensure_drawdown_snapshot_window(
         self,
         *,
@@ -274,10 +286,13 @@ class PortfolioRiskService:
                 saved_prices = None
                 if row is not None:
                     payload = self._snapshot_payload(row)
-                    inputs = payload.get("fx_inputs")
-                    if inputs is not None and matches(inputs):
-                        continue
-                    saved_prices = self.portfolio_service.snapshot_prices(payload)
+                    # A later exchange close cannot be reused for a historical valuation.
+                    # Keep the original row as the write guard even when rebuilding its prices.
+                    if current_date == as_of_date or not self._has_later_close(payload, current_date):
+                        inputs = payload.get("fx_inputs")
+                        if inputs is not None and matches(inputs):
+                            continue
+                        saved_prices = self.portfolio_service.snapshot_prices(payload)
                 self.portfolio_service.get_portfolio_snapshot(
                     account_id=aid,
                     as_of=current_date,
@@ -553,6 +568,8 @@ class PortfolioRiskService:
             # Recheck the rows actually used, including days skipped in the
             # backfill pass. Cross-account conversions use this same read view.
             payload = self._snapshot_payload(row)
+            if row.snapshot_date < as_of_date and self._has_later_close(payload, row.snapshot_date):
+                raise SnapshotChanged("Historical snapshot acquired a later close during drawdown calculation")
             if not matches(payload.get("fx_inputs") or []):
                 raise FxQuoteChanged("FX changed during drawdown calculation")
             if row.fx_stale and payload.get("fx_fallback") is not False:

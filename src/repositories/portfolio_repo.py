@@ -16,6 +16,7 @@ from sqlalchemy import and_, case, delete, desc, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, OperationalError
 
+from src.core.trading_calendar import was_cached_before_close
 from src.storage import (
     DatabaseManager,
     PortfolioAccount,
@@ -28,6 +29,8 @@ from src.storage import (
     PortfolioTrade,
     StockDaily,
 )
+
+from src.repositories._write_tx import run_repo_write
 
 logger = logging.getLogger(__name__)
 
@@ -804,22 +807,27 @@ class PortfolioRepository:
         close = self.get_latest_close_with_date(symbol=symbol, as_of=as_of)
         return close[0] if close is not None else None
 
-    def get_latest_close_with_date(self, symbol: str, as_of: date) -> Optional[Tuple[float, date]]:
+    def get_latest_close_with_date(
+        self, symbol: str, as_of: date, *, market: Optional[str] = None, completed: Optional[date] = None,
+    ) -> Optional[Tuple[float, date]]:
+        # A later session may only have a partial bar. Stream candidates in
+        # reverse date order so a gap never hides the last usable close.
         with self.db.get_session() as session:
-            row = session.execute(
-                select(StockDaily)
-                .where(
-                    and_(
-                        StockDaily.code == symbol,
-                        StockDaily.date <= as_of,
-                    )
-                )
+            rows = session.execute(
+                select(StockDaily.close, StockDaily.date, StockDaily.updated_at)
+                .where(StockDaily.code == symbol, StockDaily.date <= as_of, StockDaily.close > 0)
                 .order_by(desc(StockDaily.date))
-                .limit(1)
-            ).scalar_one_or_none()
-            if row is None or row.close is None:
-                return None
-            return float(row.close), row.date
+                .execution_options(yield_per=8)
+            )
+            for price, day, updated_at in rows:
+                # Preserve same-day valuation before close. Once a session has
+                # ended, its intraday cache cannot stand in for the final bar.
+                if completed is not None and day <= completed and was_cached_before_close(
+                    symbol, day, updated_at, market=market,
+                ):
+                    continue
+                return float(price), day
+            return None
 
     def save_fx_rate(
         self,
@@ -832,11 +840,12 @@ class PortfolioRepository:
         is_stale: bool = False,
         preserve_valid: bool = False,
     ) -> None:
-        with self.db.get_session() as session:
+        def _write(session: Any) -> None:
             self._write_fx_rate(
                 session, from_currency, to_currency, rate_date, rate, source, is_stale, preserve_valid=preserve_valid,
             )
-            session.commit()
+
+        run_repo_write(self.db, "save_portfolio_fx_rate", _write)
 
     def save_fx_history(
         self, from_currency: str, to_currency: str, requested: date, quotes: Dict[date, float],

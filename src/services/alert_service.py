@@ -497,7 +497,7 @@ class AlertService:
         try:
             # ``days=20`` asks for ~40 calendar days (~28 sessions); the shared
             # helper keeps the prior 20 sessions as the baseline, like EventMonitor.
-            latest_vol, avg_vol = measure_volume_spike(df["volume"])
+            latest_vol, avg_vol = measure_volume_spike(df)
         except (TypeError, ValueError, IndexError) as exc:
             return self._evaluation_error(
                 rule,
@@ -505,11 +505,11 @@ class AlertService:
                 data_source="daily_data",
                 data_timestamp=self._extract_daily_timestamp(df),
             )
-        if avg_vol <= 0:
+        if latest_vol is None or avg_vol is None:
             return self._not_triggered(
                 rule,
                 latest_vol,
-                "Average volume is not available",
+                "Latest volume is not available" if latest_vol is None else "Average volume is not available",
                 record_status="degraded",
                 data_source="daily_data",
                 data_timestamp=self._extract_daily_timestamp(df),

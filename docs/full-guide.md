@@ -473,7 +473,8 @@ Flex Web Service token 只能下载预先配置的 Flex 报表，不能下单、
 | `LONGBRIDGE_*`（可选） | 见官方 [环境变量](https://open.longbridge.com/zh-CN/docs/getting-started#环境变量)；另有 `LONGBRIDGE_STATIC_INFO_TTL_SECONDS` 与 `LONGBRIDGE_CONNECTION_COOLDOWN_SECONDS` | - | 可选 |
 | `ENABLE_REALTIME_QUOTE` | 启用实时行情（关闭后使用历史收盘价分析） | `true` | 可选 |
 | `ENABLE_REALTIME_TECHNICAL_INDICATORS` | 盘中实时技术面：启用时用实时价计算 MA5/MA10/MA20 与多头排列（Issue #234）；关闭则用昨日收盘 | `true` | 可选 |
-| `ENABLE_CHIP_DISTRIBUTION` | 启用筹码分布分析。报告「运行状态」按来源说明权限、断连、冷却、未配置或数据不足。连续两次连接失败后该来源暂停 60 秒，仍尝试其他来源。同次分析的 Agent 可复用同一标的、同一交易日的有效预取结果。接口不稳定，云端部署建议关闭。GitHub Actions 用户需在 Repository Variables 中设置 `ENABLE_CHIP_DISTRIBUTION=true` 方可启用；workflow 默认关闭。 | `true` | 可选 |
+| `ENABLE_CHIP_DISTRIBUTION` | 启用筹码分布分析。报告「运行状态」按来源说明权限、断连、冷却、未配置或数据不足。连续两次连接失败后该来源暂停 60 秒，仍尝试其他来源。分析已确定目标交易日时，会核对筹码日期。日期缺失或不符时继续尝试其他来源，均不匹配时不使用筹码。同次分析的 Agent 可复用同一标的、同一交易日的有效预取结果。预取尝试完所有可用来源仍无数据时，同一分析中该标的当日的工具查询会暂缓 60 秒，其他标的、交易日和新分析不受这次暂缓影响。运行状态会区分关闭、指数跳过和获取失败，能匹配输入来源时展示交易日。接口不稳定，云端部署建议关闭。GitHub Actions 用户需在 Repository Variables 中设置 `ENABLE_CHIP_DISTRIBUTION=true` 方可启用；workflow 默认关闭。 | `true` | 可选 |
+| `ENABLE_CHIP_ESTIMATE` | 需开启筹码分析并确定目标交易日。仅当沪深 A 股直接来源都不可用时，从 BaoStock 查询不复权日线和换手率。先查 1460 个自然日，期初未换手权重超过 1% 时按需补到 2920、4380 天，上市时间短时提前停止。至少 60 个成交日，交易日连续，目标日须有成交，最终未知权重超过 10% 时不出数。按除权参考价对齐，停牌日不换手。主指标按全周期换手衰减，用日成交均价作为三角分布峰值，加权成本单独用成交均价计算。最近至多 210 个成交日的四价均值、150 档算法仅用于对照获利比例。报告注明估算、日期和来源，无法还原真实持仓。`data/chip_history/` 按股票缓存原始行情，每次重取最近一周并补缺，30 天后重新拉取，缓存不可写时仍可计算。Actions 定时运行需在 Variables 同时开启两个开关。 | `false` | 可选 |
 | `ENABLE_EASTMONEY_PATCH` | 东财接口补丁：东财接口频繁失败（如 RemoteDisconnected、连接被关闭）时建议设为 `true`，注入 NID 令牌与随机 User-Agent 以降低被限流概率 | `false` | 可选 |
 | `REALTIME_SOURCE_PRIORITY` | 实时行情源优先级，逗号分隔；Actions 未设置此 Variable 时保留空值，由运行时按已配置的 Key 自动选择 TickPlus / Tushare / 免费源；显式配置保持用户顺序。需要显式加入 `tickflow` 才会使用 TickFlow 实时行情。 | 见 `.env.example` | 可选 |
 | `ENABLE_FUNDAMENTAL_PIPELINE` | 基本面聚合总开关；关闭时仅返回 `not_supported` 块，不改变原分析链路 | `true` | 可选 |
@@ -1297,6 +1298,8 @@ WECOM_AIBOT_PUSH_CHAT_ID=          # 主动推送目标会话 chatid（单聊=�
 
 ### 飞书
 
+飞书和 Lark 的 Stream 会话回复在使用普通交互卡片时，会先转换完整表格，再按标题层级（含 ATX `#` 与 Setext `===`/`---`）、分隔线章节、段落、宽表微卡片记录、闭合代码块与行逐级分页（单页可容纳的个股章节、宽表微卡片记录与闭合代码块保持完整，跨页时整块移至下一页）。每页正文受 `FEISHU_MAX_BYTES` 限制，含转义和 @ 提及的卡片请求体另限 30,000 字节。分页优先保留页码；仅在预留页码会拆开原本可完整放下的章节、记录或单行时省略页码，只有单个章节、记录或单行本身超过预算时才向下一级或字符边界拆分。若连单个字符都放不下，发送前会返回失败。
+
 Webhook 和 App Bot 交互卡片可附带 Web 工作台按钮。优先读取 `FEISHU_CARD_WEB_URL`，留空时读取 `DSA_WEB_URL`。填写收件人可访问的 `http://` 或 `https://` 地址，两项均清空即可停用按钮。`FEISHU_MAX_BYTES` 控制每页正文预算。分页还会检查完整 JSON 请求体，Webhook 限为 20,000 字节，App Bot 限为 30,000 字节。若工作台 URL 过长导致卡片无法分页，发送时会省略按钮。[飞书自定义机器人指南](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot) · [飞书消息 API](https://open.feishu.cn/document/server-docs/im-v1/message/create)
 
 > ⚠️ **关键区分**：`FEISHU_WEBHOOK_SECRET`（Webhook 签名密钥）和 `FEISHU_APP_SECRET`（飞书应用 Secret）是两个完全不同的配置，不能互换。
@@ -1698,6 +1701,8 @@ python main.py --debug
 
 个股分析链路（标准生成、`AGENT_ARCH=single` 的 `AgentExecutor` 与 `AGENT_ARCH=multi` 的 Agent 路径）在生成报告前会读取该股票近 30 天内最近 3 条已保存的分析历史，仅把结构化字段（日期、评分、白名单枚举动作、买入参考价、止损位、目标位）作为「历史分析参考」注入提示词，并排除本轮 `query_id`。旧 LLM 自由文本不会进入提示词；历史查询复用历史列表的代码别名规则（含指数新旧代码、A 股交易所前后缀与港股裸码/显式代码），并保留 ETF 的原始价位精度；索引注册表不可用时显式代码只匹配原始存储拼写。历史仅作连续性参考、不构成买卖依据；提示词不要求且在报告正文中禁止模型描述与历史建议的变化，避免与后续风控改写建议产生冲突。`AGENT_ARCH=multi` 下若开启 `AGENT_MEMORY_ENABLED`，`BaseAgent` 仍会消费 `AgentMemory` 的决策信号复盘；此时不再重复注入旧的同股历史列表，避免与结构化历史参考重复。策略问股/自由对话路径本次不接入该段落。无历史记录或读取失败时该段落自动省略，不新增配置项、不改数据库结构。
 
+在单 Agent 或多 Agent 个股分析中，开启 `AGENT_MEMORY_ENABLED=true` 会为同一批历史记录补充已完成的回测结果。系统核对记录 ID、股票代码、分析日期和 `BACKTEST_ENGINE_VERSION`，按百分比列出已有的 5 日、20 日收益。仅当 `BACKTEST_EVAL_WINDOW_DAYS` 对应的回测方向与显示的动作一致时，才标注该窗口的方向判断是否命中。查不到匹配结果时仍保留原摘要。此功能只读取已有回测，默认关闭，标准生成路径保持原样。
+
 ### 建议动作 Taxonomy（#1390 P0）
 
 个股报告在保留 `operation_advice` 自由文本的同时，新增可选 `action` / `action_label` 字段，作为 Web 历史列表、同股历史、StockBar 和回测结果行的结构化展示辅助。`decision_type` 仍保持旧的 `buy|hold|sell` 三态统计口径；`action` 为空时不会改写既有 `decision_type` 推断链。
@@ -1934,7 +1939,7 @@ FastAPI 提供 RESTful API 服务，支持配置管理和触发分析。
 > 说明：该端点若返回 `task_id`，WebUI 会轮询 `GET /api/v1/analysis/status/{task_id}` 展示状态。运行中响应会随数据采集、资讯检索、等待大模型生成、报告落库与推送等阶段单调推进 `progress` 百分比，并在 `TaskStatus.message` 中返回当前阶段说明（Web/桌面端会按当前界面语言本地化已知阶段文案，不随 `REPORT_LANGUAGE` 混语）。状态为 `completed` 时给出完成提示（报告已生成并按配置推送），状态为 `failed` 时在前端错误区域显示 `error` 原因。
 > 说明：`GET /api/v1/history/{record_id}/diagnostics` 支持历史记录主键 ID 或 `query_id`，返回 `normal/degraded/failed/unknown` 摘要、关键链路组件和可复制的脱敏 `copy_text`；旧报告缺少诊断快照时返回 `unknown`，不影响报告读取。
 > 说明：`GET /api/v1/history` 的列表摘要可按 `stock_code` 分页查询同一股票历史，并返回趋势判断、分析摘要、模型名与分析时价格/涨跌幅等可选字段；旧记录缺少快照字段时返回空值。`created_at` 与 `/api/v1/history/stocks` 的 `last_analysis_time` 使用带服务器时区偏移的 ISO 8601 时间戳；日期筛选仍按服务器本地日期解释。Web 报告页的“历史趋势”抽屉复用该接口加载同股历史。
-> Web 首页和历史趋势的近 30 天、近 90 天筛选，均从上海当天的日期向前推算日历天数。
+> Web 首页和历史趋势的近 30 天、近 90 天筛选，均从上海当天的日期向前推算日历天数；抽屉按同一标的代码等价变体（如港股 `HK`/`HK.`/`.HK`、美股 `.US`、注册指数与美股指数常见别名）汇聚历史，并基于首页原子快照展示“最新较上次”的分差、结构化动作对比与间隔天数变化条（大盘复盘、首页同标的记录不足 2 条或无可比分差/结构化动作时自动隐藏）。
 > 说明：`GET /api/v1/usage/dashboard` 复用 `llm_usage` 审计表，不新增配置项或数据库迁移。接口仅返回已落库的调用次数、Prompt/Completion/Total Token 聚合、模型维度用量和最近调用记录，不推导模型上下文窗口或 provider 元数据。
 > 说明（Issue #1520）：列表中的模型名展示字段仅来源于历史快照中的 `model_used`，仅用于历史回溯展示，不影响运行时模型模型路由（`litellm_model`、`llm_model_list`）、Provider、Base URL 与配置迁移/清理语义。回退方式为回退本次提交，现网历史查询/抽屉/接口链路兼容性保持不变。
 > 说明：历史详情、同步分析响应和 completed 任务状态会在 `report.details.analysis_context_pack_overview` 返回低敏输入数据块 overview；其中同步分析响应依赖本次已持久化的 `analysis_history.context_snapshot`，`SAVE_CONTEXT_SNAPSHOT=false` 时新记录不保证返回 overview。`details.context_snapshot` 会剥离该顶层字段，不返回完整 `AnalysisContextPack` 或 Prompt summary。
@@ -2071,7 +2076,8 @@ A: 检查是否启用了 Actions，以及 cron 表达式是否正确（注意是
 ## Agent 工具数据缓存与持久化
 
 - `get_daily_history` 会先尝试复用本地 `stock_daily` 日线缓存；缓存新鲜且至少覆盖首页默认的 30 条记录时，不再重复请求外部数据源。
-- `get_daily_history` 的 `volume_ratio` 在前期均量非正、无法计算时为 `null`（首根日线仍为 `1.0`）。趋势分析的五日量比缺少有效分母时也返回空值，避免误判为缩量；前期均量为正且当日成交量为零时，量比仍为零。美股常规交易时段盘中（未完成日线）不再用当日累计成交量直接除以过去 5 个完整交易日均量，而是按 XNYS 交易日历将当日已完成 5 分钟 K 线与前 5 个符合条件的常规交易日同一开盘后时间窗口对齐计算盘中同期量比（RVOL at Time，当对齐截止时刻晚于提前收盘日收盘时刻时自动跳过该日）；开盘不足 5 分钟或分钟数据缺失时显式标记「盘中量能无法判断」并跳过 15 分技术量能评分，盘后与非交易时段保持完整日线口径。旧缓存中已有的有限量比保留原值。首次读取与命中缓存时，缺失的日涨跌幅（例如长桥首根日线的 `pct_chg`）均返回 `null`。价格或成交量恒定时，`get_volume_analysis` 的量价相关系数返回 `null`，其余指标照常返回。
+- 日线缓存区分真实零成交和缺失成交量。缺失日仍保留价格，依赖该日成交量的完整窗口指标显示为不可用。SQLite 启动时为 `stock_daily` 补充可空的 `volume_provenance` 和 `ohlc_provenance` 列，旧数据不回填。历史占位零值无法自动还原，需重新获取对应日线。回退到旧版时可保留这两列。
+- `get_daily_history` 的 `volume_ratio` 在前期均量非正、无法计算时为 `null`（首根日线有有效成交量时为 `1.0`，成交量缺失或为负时为 `null`）。趋势分析的五日量比缺少有效分母时也返回空值，避免误判为缩量；前期均量为正且当日成交量为零时，量比仍为零。美股常规交易时段盘中（未完成日线）不再用当日累计成交量直接除以过去 5 个完整交易日均量，而是按 XNYS 交易日历将当日已完成 5 分钟 K 线与前 5 个符合条件的常规交易日同一开盘后时间窗口对齐计算盘中同期量比（RVOL at Time，当对齐截止时刻晚于提前收盘日收盘时刻时自动跳过该日）；开盘不足 5 分钟或分钟数据缺失时显式标记「盘中量能无法判断」并跳过 15 分技术量能评分，盘后与非交易时段保持完整日线口径。旧缓存中已有的有限量比保留原值。首次读取与命中缓存时，缺失的日涨跌幅（例如长桥首根日线的 `pct_chg`）均返回 `null`。价格或成交量恒定时，`get_volume_analysis` 的量价相关系数返回 `null`，其余指标照常返回。
 - `calculate_ma` 默认请求 250 个交易日。自定义均线周期且省略 `days` 时，按最长周期取数，至少请求 120 个交易日。显式指定 `days` 可限制窗口。缓存或首个数据源历史不足时，会尝试其他可用来源。均线从最近一根日线向前计算连续有效收盘价的条数，量化因子统计窗口内有效收盘价的总数。优先使用满足要求的单一来源，均不足时选有效条数更多的序列，同等覆盖时取较新结果。请查看 `data_date` 和 `is_stale` 确认数据日期。
 - 日线缓存通过 `stock_daily_close_gap` 单独保存行情源明确返回但缺少收盘价的日期。补齐行情后相应标记会清除。升级前缓存中已被过滤的日期需要重新取数才可识别，周末和停牌日不会自动算作缺值。
 - 历史不足或窗口内缺少收盘价时，对应均线返回 `null`，不参与排列判断。没有可计算的均线时，`ma_alignment` 返回“数据不足”，`total_ma_count` 为 0。
@@ -2157,7 +2163,8 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 - 删除账户使用软删除语义：默认账户列表、快照、风险、录入入口和事件列表不再显示该账户，但交易、现金流水和公司行动不会被物理清理；如需纠正单条流水，需在账户归档前使用事件列表里的删除修正入口。
 - 交易去重优先使用账户内唯一的 `trade_uid`，缺失时回退到基于日期、代码、方向、数量、价格、费用、税费、币种的确定性哈希。
 - 手工录入和 CSV 提交卖单时，会在同一事务内校验交易日及后续持仓。若补录导致已有卖单超卖，回滚本次写入。手工 API 返回 `409 portfolio_oversell`，错误信息包含实际超卖的日期。CSV 将该行计入 `failed_count`。并发写入冲突仍可能返回 `409 portfolio_busy`。
-- 持仓快照的 `positions[]` 会返回 `price_source`、`price_date`、`price_stale`、`price_available` 等价格元信息；当天快照默认会先尝试实时行情，实时价不可用或非正值时再回退到 `as_of` 当天或之前最近的历史收盘价；传入 `include_realtime=false` 时会跳过实时行情并直接使用本地历史收盘价回退路径，Web 持仓页用该模式优先渲染持仓列表，避免外部实时行情源变慢时阻塞首屏。历史 `as_of` 快照不会拉取实时价，也不会再把成本价静默当作现价；缺价持仓会标记 `price_available=false` 并从市值与未实现盈亏汇总中排除。
+- 持仓快照的 `positions[]` 返回 `price_source`、`price_date`、`price_stale` 和 `price_available`。当前快照优先使用实时正价。实时价不可用或传入 `include_realtime=false` 时，系统从 `as_of` 当天向前查找有效报价，Web 持仓页首屏使用此模式。若交易所已收盘而服务器仍在前一天，当前快照也可使用该次收盘价，账本和汇率仍以 `as_of` 为限。早于服务器当天的历史快照以指定日期的交易所当地日末为准，不取实时价或后续报价。
+- 周末、节假日和下次收盘前，最近已完成交易日的收盘价仍有效。交易所尚未收盘时，更新的盘中报价也不会因服务器跨日而过期。到达市场收盘时点（含提前收盘及竞价规则）后，系统跳过收盘前写入的盘中缓存、空价和非正价。缺少新收盘价时，仍用上一笔有效价格估值并标记 `price_stale=true`。没有可用价格时，标记 `price_available=false`，不以成本价替代，也不计入市值与未实现盈亏汇总。日历不可用时按自然日判断。批量分析按批次参考时间处理持仓代码和同市场别名。
 - 手动刷新按供应商当地日期保存请求日及此前 7 天内每天的有效收盘汇率。同一币对的报价一起提交，按币对计数。周一同时取到周五和周一报价时，两天都入库，周末估值可沿用周五报价。当天日线可能仍是盘中值。后续刷新可用同一供应商返回的同日报价修正它。历史回填保留有效手工报价及其他来源的有效报价。请求日和历史日的在线报价均按取数请求的发起时间排序。即使汇率不变，后发请求的确认也能阻止先发请求覆盖它。
 - 回撤的 `fx_stale` 表示汇率滞后，`fx_fallback` 表示使用了缺失或不可靠的汇率回退。周日沿用周五有效报价时，汇率徽标显示“过期”，有至少两个估值点时仍显示回撤和告警。缺价或使用不可靠回退时，回撤显示为不可用。旧接口未返回 `fx_fallback` 时，页面仍按 `fx_stale` 判断。
 - 估值优先使用有效报价。同日正反向汇率均有效时，手工报价优先。在线报价优先选日期已核实且最近确认的一笔，条件相同时选直接报价。

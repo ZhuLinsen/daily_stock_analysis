@@ -16,12 +16,14 @@
 
 import inspect
 import logging
+import math
 import random
 import time
 from threading import BoundedSemaphore, Event, RLock, Thread
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Optional, List, Tuple, Dict, Any
 
@@ -250,12 +252,13 @@ def _is_meaningful_chip_distribution(chip: Any) -> bool:
     if chip is None:
         return False
     avg_cost = _coerce_chip_metric(getattr(chip, "avg_cost", None))
+    profit_ratio = _coerce_chip_metric(getattr(chip, "profit_ratio", None))
     concentration_90 = _coerce_chip_metric(getattr(chip, "concentration_90", None))
     concentration_70 = _coerce_chip_metric(getattr(chip, "concentration_70", None))
     return (
         avg_cost is not None
         and avg_cost > 0
-        and _coerce_chip_metric(getattr(chip, "profit_ratio", None)) is not None
+        and profit_ratio is not None and 0 <= profit_ratio <= 1
         and concentration_90 is not None and concentration_90 >= 0
         and concentration_70 is not None and concentration_70 >= 0
     )
@@ -414,6 +417,241 @@ def derive_pct_chg_with_missing_dates(
     raw_pct_chg = sanitized_close.pct_change(fill_method=None) * 100.0
     missing_dates = collect_missing_pct_chg_dates(dates, raw_pct_chg, closes=close_series)
     return raw_pct_chg, missing_dates
+
+
+VOLUME_PROVENANCE_OBSERVED = "observed"
+VOLUME_PROVENANCE_MISSING = "missing"
+OHLC_PROVENANCE_OBSERVED = "observed"
+OHLC_PROVENANCE_IMPUTED = "imputed"
+VALID_VOLUME_PROVENANCE = frozenset({
+    VOLUME_PROVENANCE_OBSERVED,
+    VOLUME_PROVENANCE_MISSING,
+})
+VALID_OHLC_PROVENANCE = frozenset({
+    OHLC_PROVENANCE_OBSERVED,
+    OHLC_PROVENANCE_IMPUTED,
+})
+
+
+def normalize_iso_date_str(value: Any) -> Optional[str]:
+    """Normalize a date-like value to exchange-local ``YYYY-MM-DD`` without UTC shift."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if len(text) >= 10 and text[4] == "-" and text[7] == "-":
+            try:
+                return date.fromisoformat(text[:10]).isoformat()
+            except ValueError:
+                pass
+        parsed = pd.to_datetime(text, errors="coerce")
+        if pd.isna(parsed):
+            return None
+        return parsed.date().isoformat()
+    parsed = pd.to_datetime(value, errors="coerce")
+    if pd.isna(parsed):
+        return None
+    return parsed.date().isoformat()
+
+
+def normalize_iso_date_set(values: Any) -> frozenset[str]:
+    """Normalize an iterable of date-like values to a frozenset of ``YYYY-MM-DD`` strings."""
+    if values is None or isinstance(values, (bytes, bytearray)):
+        return frozenset()
+    if isinstance(values, str):
+        normalized = normalize_iso_date_str(values)
+        return frozenset({normalized}) if normalized else frozenset()
+    result = set()
+    try:
+        iterator = iter(values)
+    except TypeError:
+        normalized = normalize_iso_date_str(values)
+        return frozenset({normalized}) if normalized else frozenset()
+    for item in iterator:
+        normalized = normalize_iso_date_str(item)
+        if normalized is not None:
+            result.add(normalized)
+    return frozenset(result)
+
+
+def _is_finite_number(value: Any, *, non_negative: bool = False) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not math.isfinite(numeric):
+        return False
+    return numeric >= 0.0 if non_negative else True
+
+
+def extract_volume_missing_dates(df: Optional[pd.DataFrame]) -> frozenset[str]:
+    """Return ISO dates whose volume is known missing on ``df``.
+
+    Genuine observed zero (``0.0``) is NOT treated as missing unless the date is
+    explicitly marked via ``volume_missing_dates``, ``volume_unavailable``, or a
+    ``volume_provenance == 'missing'`` column.
+    """
+    if df is None or getattr(df, "empty", True):
+        return frozenset()
+    attrs = getattr(df, "attrs", None) or {}
+    missing = set(normalize_iso_date_set(attrs.get("volume_missing_dates")))
+    if "date" not in df.columns:
+        return frozenset(missing)
+
+    iso_dates = df["date"].map(normalize_iso_date_str)
+    if bool(attrs.get("volume_unavailable")) or "volume" not in df.columns:
+        missing.update(d for d in iso_dates.tolist() if d is not None)
+        return frozenset(missing)
+
+    raw_vol = df["volume"]
+    if raw_vol.dtype == object:
+        raw_vol = raw_vol.mask(raw_vol.map(lambda v: isinstance(v, bool)), np.nan)
+    vol = pd.to_numeric(raw_vol, errors="coerce")
+    invalid_mask = vol.isna() | ~np.isfinite(vol) | (vol < 0)
+
+    if "volume_provenance" in df.columns:
+        prov_missing = df["volume_provenance"].map(
+            lambda v: isinstance(v, str) and v.strip().lower() == VOLUME_PROVENANCE_MISSING
+        )
+        invalid_mask = invalid_mask | prov_missing
+
+    if bool(invalid_mask.any()):
+        missing.update(d for d in iso_dates.loc[invalid_mask].tolist() if d is not None)
+    return frozenset(missing)
+
+
+def effective_volume_series(df: Optional[pd.DataFrame]) -> pd.Series:
+    """Return float volume series with known-missing entries masked to ``NaN``.
+
+    Genuine observed ``0.0`` stays ``0.0``; missing/non-finite/negative values and
+    dates marked via ``volume_missing_dates`` / ``volume_unavailable`` /
+    ``volume_provenance == 'missing'`` become ``NaN``.
+    """
+    if df is None or getattr(df, "empty", True):
+        return pd.Series(dtype=float)
+    attrs = getattr(df, "attrs", None) or {}
+    if bool(attrs.get("volume_unavailable")) or "volume" not in df.columns:
+        return pd.Series(np.nan, index=df.index, dtype=float)
+
+    raw_vol = df["volume"]
+    if raw_vol.dtype == object:
+        raw_vol = raw_vol.mask(raw_vol.map(lambda v: isinstance(v, bool)), np.nan)
+    vol = pd.to_numeric(raw_vol, errors="coerce").astype(float)
+    invalid_mask = vol.isna() | ~np.isfinite(vol) | (vol < 0)
+
+    if "volume_provenance" in df.columns:
+        prov_missing = df["volume_provenance"].map(
+            lambda v: isinstance(v, str) and v.strip().lower() == VOLUME_PROVENANCE_MISSING
+        )
+        invalid_mask = invalid_mask | prov_missing
+
+    missing_dates = normalize_iso_date_set(attrs.get("volume_missing_dates"))
+    if missing_dates and "date" in df.columns:
+        iso_dates = df["date"].map(normalize_iso_date_str)
+        invalid_mask = invalid_mask | iso_dates.isin(missing_dates)
+
+    return vol.mask(invalid_mask, np.nan)
+
+
+def extract_daily_provenance_attrs(df: Optional[pd.DataFrame]) -> Dict[str, Any]:
+    """Pre-extract normalized provenance metadata from ``df.attrs`` for batch row resolution."""
+    attrs = getattr(df, "attrs", None) or {}
+    raw_vp = attrs.get("volume_provenance")
+    raw_op = attrs.get("ohlc_provenance")
+    return {
+        "volume_unavailable": bool(attrs.get("volume_unavailable")),
+        "amount_unavailable": bool(attrs.get("amount_unavailable")),
+        "volume_missing_dates": normalize_iso_date_set(attrs.get("volume_missing_dates")),
+        "volume_observed_dates": normalize_iso_date_set(attrs.get("volume_observed_dates")),
+        "amount_missing_dates": normalize_iso_date_set(attrs.get("amount_missing_dates")),
+        "ohlc_synthesized": attrs.get("ohlc_synthesized"),
+        "ohlc_imputed_dates": normalize_iso_date_set(attrs.get("ohlc_imputed_dates")),
+        "ohlc_observed_dates": normalize_iso_date_set(attrs.get("ohlc_observed_dates")),
+        "volume_provenance": raw_vp.strip().lower() if isinstance(raw_vp, str) else None,
+        "ohlc_provenance": raw_op.strip().lower() if isinstance(raw_op, str) else None,
+    }
+
+
+def resolve_daily_row_provenance(
+    df: Optional[pd.DataFrame],
+    row: Dict[str, Any],
+    row_date_iso: Optional[str],
+    *,
+    provenance_attrs: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve ``(volume_provenance, ohlc_provenance)`` for one daily bar row.
+
+    Tri-state semantics for refresh:
+    - Known missing / non-finite / negative volume always resolves to ``"missing"``.
+    - Known observed volume (including genuine observed ``0.0``) resolves to ``"observed"``
+      only when provenance metadata confirms it.
+    - Known imputed vs observed OHLC resolves to ``"imputed"`` / ``"observed"`` only when
+      provenance metadata confirms it.
+    - When incoming provenance is unknown (e.g. plain DataFrame without provenance attrs
+      or columns), returns ``None`` so refreshes do not retain stale provenance or
+      fabricate ``"observed"``.
+    """
+    meta = provenance_attrs if provenance_attrs is not None else extract_daily_provenance_attrs(df)
+
+    # --- Volume provenance ---
+    raw_row_vp = row.get("volume_provenance")
+    row_vp = raw_row_vp.strip().lower() if isinstance(raw_row_vp, str) else None
+    has_valid_volume = _is_finite_number(row.get("volume"), non_negative=True)
+
+    if not has_valid_volume:
+        volume_prov: Optional[str] = VOLUME_PROVENANCE_MISSING
+    elif meta["volume_unavailable"] or (row_date_iso and row_date_iso in meta["volume_missing_dates"]):
+        volume_prov = VOLUME_PROVENANCE_MISSING
+    elif row_vp in VALID_VOLUME_PROVENANCE:
+        volume_prov = row_vp
+    elif row_vp == "unknown":
+        volume_prov = None
+    elif row_date_iso and row_date_iso in meta["volume_observed_dates"]:
+        volume_prov = VOLUME_PROVENANCE_OBSERVED
+    elif meta["volume_provenance"] in VALID_VOLUME_PROVENANCE:
+        volume_prov = meta["volume_provenance"]
+    else:
+        volume_prov = None
+
+    # --- OHLC provenance ---
+    raw_row_op = row.get("ohlc_provenance")
+    row_op = raw_row_op.strip().lower() if isinstance(raw_row_op, str) else None
+
+    if row_op in VALID_OHLC_PROVENANCE:
+        ohlc_prov: Optional[str] = row_op
+    elif row_op == "unknown":
+        ohlc_prov = None
+    elif meta["ohlc_synthesized"] is True:
+        ohlc_prov = OHLC_PROVENANCE_IMPUTED
+    elif row_date_iso and row_date_iso in meta["ohlc_imputed_dates"]:
+        ohlc_prov = OHLC_PROVENANCE_IMPUTED
+    elif row_date_iso and row_date_iso in meta["ohlc_observed_dates"]:
+        ohlc_prov = OHLC_PROVENANCE_OBSERVED
+    elif meta["ohlc_synthesized"] is False:
+        all_ohlc_finite = all(
+            _is_finite_number(row.get(col))
+            for col in ("open", "high", "low", "close")
+        )
+        ohlc_prov = OHLC_PROVENANCE_OBSERVED if all_ohlc_finite else None
+    elif meta["ohlc_provenance"] in VALID_OHLC_PROVENANCE:
+        ohlc_prov = meta["ohlc_provenance"]
+    else:
+        ohlc_prov = None
+
+    return volume_prov, ohlc_prov
 
 
 class BaseFetcher(ABC):
@@ -605,7 +843,8 @@ class BaseFetcher(ABC):
             # Step 4: 计算技术指标
             df = self._calculate_indicators(df)
             if preserved_attrs:
-                df.attrs.update(preserved_attrs)
+                for attr_key, attr_val in preserved_attrs.items():
+                    df.attrs.setdefault(attr_key, attr_val)
 
             elapsed = time.time() - request_start
             logger.info(
@@ -642,31 +881,107 @@ class BaseFetcher(ABC):
         处理：
         1. 确保日期列格式正确
         2. 数值类型转换
-        3. 去除空值行
-        4. 按日期排序
+        3. 仅去除缺失有效收盘价/日期的行（保留有效 OHLC 但缺成交量的行）
+        4. 按日期排序并维护成交量与 OHLC 来源元信息
         """
+        attrs_backup = dict(getattr(df, "attrs", {}))
         df = df.copy()
         
         # 确保日期列为 datetime 类型
         if 'date' in df.columns:
-            df['date'] = pd.to_datetime(df['date'])
+            df['date'] = pd.to_datetime(df['date'], errors='coerce')
         
         # 数值列类型转换
         numeric_cols = ['open', 'high', 'low', 'close', 'volume', 'amount', 'pct_chg']
         for col in numeric_cols:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors='coerce')
+
+        # 非有限收盘价视为缺失；负值或非有限成交量视为缺失（保留该行 OHLC 价格）
+        if 'close' in df.columns:
+            df['close'] = df['close'].replace([float('inf'), float('-inf')], float('nan'))
+        if 'volume' in df.columns:
+            vol_series = df['volume'].replace([float('inf'), float('-inf')], float('nan'))
+            df['volume'] = vol_series.mask(vol_series < 0, float('nan'))
         
-        # 去除关键列为空的行
-        # Keep evidence of provider-reported gaps without persisting incomplete OHLCV rows.
         self._remember_close_gaps(df)
-        missing_close_dates = df.attrs.get("missing_close_dates")
-        df = df.dropna(subset=['close', 'volume'])
+        attrs_backup.update(df.attrs)
+        # 仅去除关键价格/日期列为空的行；有效 OHLC 行即使缺 volume 也必须保留
+        drop_subset = [col for col in ('date', 'close') if col in df.columns]
+        if drop_subset:
+            df = df.dropna(subset=drop_subset)
         
         # 按日期升序排序
-        df = df.sort_values('date', ascending=True).reset_index(drop=True)
-        if missing_close_dates:
-            df.attrs["missing_close_dates"] = missing_close_dates
+        if 'date' in df.columns:
+            df = df.sort_values('date', ascending=True).reset_index(drop=True)
+        else:
+            df = df.reset_index(drop=True)
+
+        # 恢复并补齐成交量与 OHLC 溯源元信息
+        df.attrs = dict(attrs_backup)
+        if 'date' in df.columns and not df.empty:
+            iso_dates = [normalize_iso_date_str(v) for v in df['date'].tolist()]
+            valid_dates = {d for d in iso_dates if d is not None}
+
+            existing_vol_missing = normalize_iso_date_set(attrs_backup.get("volume_missing_dates")) & valid_dates
+            existing_ohlc_imputed = normalize_iso_date_set(attrs_backup.get("ohlc_imputed_dates")) & valid_dates
+            vol_unavailable = bool(attrs_backup.get("volume_unavailable")) or ('volume' not in df.columns)
+            ohlc_synthesized = bool(attrs_backup.get("ohlc_synthesized"))
+            explicit_vol_prov = (
+                attrs_backup.get("volume_provenance").strip().lower()
+                if isinstance(attrs_backup.get("volume_provenance"), str)
+                else None
+            )
+            explicit_ohlc_prov = (
+                attrs_backup.get("ohlc_provenance").strip().lower()
+                if isinstance(attrs_backup.get("ohlc_provenance"), str)
+                else None
+            )
+
+            vol_missing = set(existing_vol_missing)
+            vol_observed = set()
+            ohlc_imputed = set(valid_dates) if ohlc_synthesized else set(existing_ohlc_imputed)
+            ohlc_observed = set()
+
+            has_ohlc_cols = all(col in df.columns for col in ('open', 'high', 'low', 'close'))
+            for idx, d in enumerate(iso_dates):
+                if d is None:
+                    continue
+                if vol_unavailable or d in existing_vol_missing:
+                    vol_missing.add(d)
+                else:
+                    vol_val = df['volume'].iloc[idx]
+                    if pd.isna(vol_val) or not _is_finite_number(vol_val, non_negative=True):
+                        vol_missing.add(d)
+                    elif explicit_vol_prov != "unknown":
+                        vol_observed.add(d)
+
+                if d not in ohlc_imputed and explicit_ohlc_prov != "unknown" and has_ohlc_cols:
+                    if all(
+                        _is_finite_number(df[col].iloc[idx])
+                        for col in ('open', 'high', 'low', 'close')
+                    ):
+                        ohlc_observed.add(d)
+
+            if vol_missing:
+                df.attrs["volume_missing_dates"] = frozenset(vol_missing)
+            else:
+                df.attrs.pop("volume_missing_dates", None)
+
+            if vol_observed:
+                df.attrs["volume_observed_dates"] = frozenset(vol_observed)
+            else:
+                df.attrs.pop("volume_observed_dates", None)
+
+            if ohlc_imputed:
+                df.attrs["ohlc_imputed_dates"] = frozenset(ohlc_imputed)
+            else:
+                df.attrs.pop("ohlc_imputed_dates", None)
+
+            if ohlc_observed:
+                df.attrs["ohlc_observed_dates"] = frozenset(ohlc_observed)
+            else:
+                df.attrs.pop("ohlc_observed_dates", None)
         
         return df
     
@@ -678,7 +993,9 @@ class BaseFetcher(ABC):
         - MA5, MA10, MA20: 移动平均线
         - Volume_Ratio: 量比（今日成交量 / 5日平均成交量）
         """
+        attrs_backup = dict(getattr(df, "attrs", {}))
         df = df.copy()
+        df.attrs = dict(attrs_backup)
         
         # 移动平均线
         df['ma5'] = df['close'].rolling(window=5, min_periods=1).mean()
@@ -688,18 +1005,32 @@ class BaseFetcher(ABC):
         # 量比：当日成交量 / 5日平均成交量
         # 注意：此处的 volume_ratio 是“日线成交量 / 前5日均量(shift 1)”的相对倍数，
         # 与部分交易软件口径的“分时量比（同一时刻对比）”不同，含义更接近“放量倍数”。
-        prior_avg = df['volume'].rolling(window=5, min_periods=1).mean().shift(1)
-        ratio = df['volume'] / prior_avg.where(prior_avg > 0)
-        # 首根日线沿用 1.0；已知均量非正时无法计算，保留缺失值。
+        # 使用有效成交量序列：已知缺失成交量（含 yfinance 零值歧义）置为 NaN，
+        # 真实观测到的 0 保留为 0.0；前向 5 日窗口若含缺失成交量，不静默缩窗替代。
+        eff_vol = effective_volume_series(df)
+        prior_count = eff_vol.rolling(window=5, min_periods=1).count().shift(1)
+        expected_prior_count = pd.Series(
+            [min(idx, 5) for idx in range(len(df))],
+            index=df.index,
+            dtype=float,
+        )
+        prior_avg = eff_vol.rolling(window=5, min_periods=1).mean().shift(1)
+        prior_avg = prior_avg.where(prior_count == expected_prior_count)
+        ratio = eff_vol / prior_avg.where(prior_avg > 0)
+        # 首根日线在成交量有效时沿用 1.0；已知缺失成交量或均量非正时保留缺失值。
         df['volume_ratio'] = ratio.replace([float('inf'), float('-inf')], float('nan'))
         if not df.empty:
-            df.iloc[0, df.columns.get_loc('volume_ratio')] = 1.0
+            if pd.notna(eff_vol.iloc[0]):
+                df.iloc[0, df.columns.get_loc('volume_ratio')] = 1.0
+            else:
+                df.iloc[0, df.columns.get_loc('volume_ratio')] = float('nan')
         
         # 保留2位小数
         for col in ['ma5', 'ma10', 'ma20', 'volume_ratio']:
             if col in df.columns:
                 df[col] = df[col].round(2)
-        
+
+        df.attrs = dict(attrs_backup)
         return df
     
     @staticmethod
@@ -3502,7 +3833,8 @@ class DataFetcherManager:
         if is_suffix_market_symbol(stock_code, "au"):
             return None
 
-        from .realtime_types import chip_error_code, fetch_chip_with_reason, get_chip_circuit_breaker
+        from .realtime_types import chip_error_code, chip_session_date, fetch_chip_with_reason, get_chip_circuit_breaker
+        from src.services.history_loader import get_frozen_target_date
         from src.services.run_diagnostics import record_chip_skip
         from src.config import get_config
 
@@ -3510,15 +3842,32 @@ class DataFetcherManager:
 
         # 如果筹码分布功能被禁用，直接返回 None
         if not config.enable_chip_distribution:
+            record_chip_skip("pipeline", "Disabled")
             logger.debug(f"[chip distribution] disabled, skipping {stock_code}")
             return None
 
         circuit_breaker = get_chip_circuit_breaker()
+        target_date = get_frozen_target_date()
 
         pending_failure: Optional[Dict[str, Any]] = None
-        # 直接遍历管理器已经按 priority 排好序的数据源列表
-        providers = self._get_fetchers_snapshot()
+        # Preserve direct source priority. Estimating from daily bars is always opt-in and last.
+        providers = sorted(self._get_fetchers_snapshot(), key=lambda f: f.name == "BaostockFetcher")
+        mx_key = getattr(config, "mx_apikey", None)
+        mx_missing = (
+            (not isinstance(mx_key, str) or not mx_key.strip())
+            and not any(provider.name == "MiaoxiangFetcher" for provider in providers)
+            and _market_tag(stock_code) == "cn"
+        )
         for fetcher in providers:
+            if fetcher.name == "BaostockFetcher":
+                if getattr(config, "enable_chip_estimate", False) is not True:
+                    continue
+                from .chip_estimate import supports_estimate
+
+                if not supports_estimate(stock_code):
+                    continue
+                if mx_missing:
+                    record_chip_skip("MiaoxiangFetcher", "NotConfigured")
             # 只处理实现了筹码分布逻辑的数据源
             if not hasattr(fetcher, 'get_chip_distribution'):
                 continue
@@ -3582,6 +3931,13 @@ class DataFetcherManager:
                         chip, reason = fetch_chip_with_reason(fetch_chip, stock_code)
                         raise_if_stock_cancelled()
                         usable = _is_meaningful_chip_distribution(chip)
+                        # Validate before recording success so an out-of-session
+                        # result cannot stop fallback or leak through a tool retry.
+                        if usable and target_date is not None:
+                            if chip_session_date(chip.date) != target_date:
+                                usable, reason = False, "ChipDateMismatch"
+                            elif chip.date != target_date.isoformat():
+                                chip = replace(chip, date=target_date.isoformat())
                     except Exception as exc:
                         if is_current_stock_cancelled():
                             circuit_breaker.record_inconclusive(source_key, probe_token=probe_token)
@@ -3624,8 +3980,8 @@ class DataFetcherManager:
                     )
                     if chip is not None:
                         logger.warning(
-                            "[chip distribution] %s returned incomplete or placeholder fields, trying next source",
-                            fetcher_name,
+                            "[chip distribution] %s returned unusable data (%s), trying next source",
+                            fetcher_name, reason,
                         )
             except Exception as e:
                 # 已发出调用的标识在锁内已结算；这里仅归还尚未使用的名额。
@@ -3661,12 +4017,7 @@ class DataFetcherManager:
         if pending_failure is not None:
             record_provider_run(**pending_failure)
         raise_if_stock_cancelled()
-        mx_key = getattr(config, "mx_apikey", None)
-        if (
-            (not isinstance(mx_key, str) or not mx_key.strip())
-            and not any(provider.name == "MiaoxiangFetcher" for provider in providers)
-            and _market_tag(stock_code) == "cn"
-        ):
+        if mx_missing:
             record_chip_skip("MiaoxiangFetcher", "NotConfigured")
         logger.warning(f"[chip distribution] {stock_code} all sources failed")
         return None

@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from src.services.empty_news import persisted_news_result_state
+
 logger = logging.getLogger(__name__)
 
 _CURRENT_CONTEXT: ContextVar[Optional["RunDiagnosticContext"]] = ContextVar(
@@ -1198,6 +1200,104 @@ def _reconcile_daily_provider_with_analysis_input(
     )
 
 
+def provider_failure_reason(error: Any) -> Optional[str]:
+    """Only return fixed labels. Never echo a vendor response, URL or API key."""
+    value = str(error or "").lower().replace("_", " ")
+    if re.search(r"余额不足|insufficient (?:balance|credits)|out of credits", value):
+        return "余额不足"
+    if re.search(r"(?:配额|额度)已用(?:尽|完)|quota (?:exceeded|exhausted)|exceeded (?:your )?(?:current )?quota|usage limit (?:exceeded|reached)", value):
+        return "额度已用尽"
+    if re.search(r"\b429\b|rate.?limit|too many requests|限流|频率达到限制", value):
+        return "请求过于频繁，已限流"
+    if re.search(r"\b401\b|invalid api.?key|api.?key ?无效|unauthorized|身份验证失败", value):
+        return "身份验证失败，请检查密钥"
+    if re.search(r"\b403\b|forbidden|permission denied|权限不足|无权限|访问被拒绝", value):
+        return "访问被拒绝，请检查权限"
+    if re.search(r"timeout|timed out|超时", value):
+        return "请求超时"
+    if re.search(r"connectionerror|connection (?:reset|refused)|连接失败", value):
+        return "连接失败"
+    return None
+
+
+def _reconcile_news_history(
+    component: RunDiagnosticComponent, snapshot: Dict[str, Any], raw: Dict[str, Any], llm_runs: List[Dict[str, Any]],
+) -> RunDiagnosticComponent:
+    """Handle older records that kept the count separately from the initial input."""
+    count, known = persisted_news_result_state(raw, snapshot)
+    agent = str(raw.get("data_sources") or "").startswith("agent:") or any(
+        run.get("call_type") == "agent_analysis" for run in llm_runs
+    )
+    label = component.label
+    if not known:
+        if agent:
+            return _component("news", label, "unknown", "这份报告未记录分析期间是否检索了新闻")
+        return component
+    evidence = raw.get("news_evidence_present")
+    included = raw.get("news_context_in_prompt") if not agent else None
+    if count is None:
+        if included is True and evidence is True:
+            return _component("news", label, "ok", "未配置实时检索，其他资讯已写入分析提示词")
+        if evidence is True:
+            return _component("news", label, "ok", "未配置实时检索，分析已有其他新闻资料")
+        return _component("news", label, "not_configured", "未配置新闻检索渠道")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        return _component("news", label, "unknown", "未记录有效的新闻检索条数")
+    details = {"record_count": count}
+    stage = raw.get("agent_news_status")
+    if count and stage == "opinion_in_prompt":
+        return _component("news", label, "ok", f"找到 {count} 条新闻，相关分析结果已提供给生成结论的 AI", details)
+    if count and stage == "summaries_in_prompt":
+        return _component("news", label, "ok", f"找到 {count} 条新闻，已将筛选后的摘要直接交给生成结论的 AI 分析", details)
+    if count and stage == "tool_results":
+        return _component("news", label, "ok", f"找到 {count} 条新闻，搜索结果已返回给发起搜索的 AI", details)
+    if count and stage == "no_opinion_in_prompt":
+        suffix = "，另有其他资讯" if evidence is True else ""
+        return _component("news", label, "degraded", f"找到 {count} 条新闻，但生成最终结论的 AI 没有收到相关分析结果{suffix}", details)
+    if not count and isinstance(stage, str):
+        reason = {
+            "skipped": "本次 Agent 未执行新闻检索", "timeout": "新闻检索超时",
+            "fetch_failed": "新闻检索失败", "empty": "新闻检索完成，没有符合条件的新闻",
+        }.get(stage)
+        if reason:
+            suffix = "，已有其他资讯" if evidence is True else "，本次分析缺少新闻"
+            status = "skipped" if stage == "skipped" and evidence is True else "degraded"
+            return _component("news", label, status, reason + suffix, details)
+    if included is True and evidence is True:
+        text = f"检索到 {count} 条新闻，已将筛选后的摘要写入分析提示词" if count else "实时检索无结果，其他资讯已写入分析提示词"
+        return _component("news", label, "ok", text, details)
+    if count and included is False:
+        return _component("news", label, "degraded", f"检索到 {count} 条新闻，但新闻内容未写入分析提示词", details)
+    if count == 0 and evidence is True and component.status in {"unknown", "degraded"}:
+        return _component("news", label, "ok", "实时检索计数为 0，分析已有其他新闻资料", details)
+    if count == component.details.get("record_count") and not (
+        agent and count > 0 and component.details.get("analysis_input_status") and evidence is not False
+    ):
+        return component
+    if not count:
+        return _component("news", label, "degraded", "分析期间未获取到可用新闻，未记录具体检索状态", details)
+    if evidence is False:
+        return _component("news", label, "degraded", f"检索到 {count} 条新闻，但未传入本次分析", details)
+    return _component("news", label, "ok", f"分析期间检索到 {count} 条新闻", details)
+
+
+def _source_failures(runs: List[Dict[str, Any]]) -> str:
+    messages = []
+    for run in runs:
+        if run.get("success") is not False:
+            continue
+        reason = provider_failure_reason(run.get("error_message_sanitized")) or provider_failure_reason(
+            run.get("error_type")
+        )
+        if not reason:
+            continue
+        provider = sanitize_diagnostic_text(run.get("provider"), max_length=40) or "数据源"
+        message = f"{provider} {reason}"
+        if message not in messages:
+            messages.append(message)
+    return "；".join(messages[:4])
+
+
 def _provider_component(
     *,
     key: str,
@@ -1214,6 +1314,7 @@ def _provider_component(
 
     successes = [run for run in runs if run.get("success") is True]
     failures = [run for run in runs if run.get("success") is False]
+    reasons = _source_failures(failures)
     last_run = runs[-1]
     if successes:
         success_run = successes[-1]
@@ -1234,14 +1335,14 @@ def _provider_component(
                 key,
                 label,
                 "degraded",
-                f"{label}{provider} 成功，前置数据源失败后已继续",
+                f"{reasons}；{provider} 已获取{label}" if reasons else f"{label}{provider} 成功，前置数据源失败后已继续",
                 details,
             )
         return _component(
             key,
             label,
             "ok",
-            f"{label}{provider} 成功",
+            f"来源为 {provider}",
             details,
         )
 
@@ -1254,7 +1355,7 @@ def _provider_component(
         key,
         label,
         "failed",
-        f"{label}失败：{message}",
+        f"{label}失败：{reasons or message}",
         {
             "attempts": len(runs),
             "provider": last_run.get("provider"),
@@ -1267,6 +1368,12 @@ def _chip_component(runs: List[Dict[str, Any]], skipped: Dict[str, Any]) -> Opti
     reasons = {
         "PermissionDenied": "接口权限不足",
         "PermissionCooldown": "权限不足，接口冷却中",
+        "IncompleteSessions": "交易日缺失或无法核对日历",
+        "InvalidBars": "日线或复权数据异常",
+        "InvalidTurnover": "换手率缺失或异常",
+        "InsufficientHistory": "交易样本或累计换手不足",
+        "Suspended": "目标交易日停牌",
+        "ChipDateMismatch": "交易日不匹配或日期缺失",
         "ConnectionFailure": "连接中断或超时",
         "CircuitOpen": "暂时熔断，跳过请求",
         "NotConfigured": "未配置",
@@ -1275,7 +1382,8 @@ def _chip_component(runs: List[Dict[str, Any]], skipped: Dict[str, Any]) -> Opti
         "CancelledError": "已取消",
         "ok": "获取成功",
     }
-    names = {"AkshareFetcher": "AkShare", "TushareFetcher": "Tushare", "MiaoxiangFetcher": "东方财富妙想"}
+    names = {"AkshareFetcher": "AkShare", "TushareFetcher": "Tushare", "MiaoxiangFetcher": "东方财富妙想",
+             "BaostockFetcher": "本地估算（BaoStock 日线）"}
     outcomes = {}
     # Show each source once. Never interpolate provider error text into the report.
     for run in runs:
@@ -1290,19 +1398,31 @@ def _chip_component(runs: List[Dict[str, Any]], skipped: Dict[str, Any]) -> Opti
         if provider in names:
             outcomes.setdefault(provider, reason)
     if not outcomes:
+        if skipped.get("pipeline") == "Disabled":
+            return _component("chip", "筹码分布", "skipped", "已关闭筹码分布，本次未请求数据源")
+        if skipped.get("pipeline") == "Unsupported":
+            return _component("chip", "筹码分布", "skipped", "指数不适用筹码分布，本次未请求数据源")
         return None
     supported = [reason for reason in outcomes.values() if reason != "NotConfigured"]
     if supported and all(reason == "Unsupported" for reason in supported):
         return _component("chip", "筹码分布", "skipped", "当前标的不支持筹码分布")
     messages = []
-    for provider, reason in outcomes.items():
+    for provider in sorted(outcomes, key=lambda name: name == "BaostockFetcher"):
+        reason = outcomes[provider]
         label = reasons.get(str(reason), "获取失败")
+        if provider == "TushareFetcher" and reason in ("PermissionDenied", "PermissionCooldown"):
+            label = f"cyq_chips {label}"
         if provider == "MiaoxiangFetcher" and reason == "NotConfigured":
             label = "未配置 MX_APIKEY"
+        if provider == "BaostockFetcher" and reason == "ok":
+            messages.append(names[provider])
+            continue
         messages.append(f"{names[provider]} {label}")
-    success = "ok" in outcomes.values()
-    status = "ok" if success and len(outcomes) == 1 else "degraded"
-    return _component("chip", "筹码分布", status, "；".join(messages))
+    successful = [names[provider] for provider, reason in outcomes.items() if reason == "ok"]
+    status = "ok" if successful and len(outcomes) == 1 and "BaostockFetcher" not in outcomes else "degraded"
+    if not successful:
+        messages.insert(0, "未获取到可用筹码")
+    return _component("chip", "筹码分布", status, "；".join(messages), {"successful_sources": successful})
 
 
 def _news_component(context_snapshot: Dict[str, Any], raw_result: Dict[str, Any]) -> RunDiagnosticComponent:
@@ -1535,8 +1655,50 @@ def build_run_diagnostic_summary(
         "history": _history_component(diagnostics, report_saved),
     }
 
+    components["news"] = _reconcile_news_history(components["news"], snapshot, raw, llm_runs)
+    # Unscoped stock searches can be post-analysis lookups for the related-news list.
+    news_runs = [
+        run for run in provider_runs
+        if run.get("data_type") == "news_search"
+        and run.get("operation") in ("search_comprehensive_intel", "agent_search_stock_news")
+    ]
+    if news_runs:
+        news = components["news"]
+        reasons = _source_failures(news_runs)
+        if (news.details.get("record_count") == 0 and not raw.get("agent_news_status")
+                and raw.get("news_evidence_present") is not True):
+            outcome = None
+            if all(run.get("success") is False for run in news_runs):
+                outcome = "分析期间未获取到可用新闻"
+            elif not any(run.get("record_count") for run in news_runs):
+                outcome = "检索后没有符合条件的新闻"
+            if outcome:
+                news.message = outcome
+        if reasons:
+            news.message = f"{reasons}。{news.message}"
     chip = _chip_component(provider_runs, _as_dict(diagnostics.get("chip_skips")))
     if chip is not None:
+        # Never attach a primary source's date to a later, unrelated tool lookup.
+        payload = _as_dict(snapshot.get("chip_distribution_raw"))
+        source = {"akshare": "AkShare", "tushare": "Tushare", "miaoxiang": "东方财富妙想",
+                  "local_estimate_baostock": "本地估算（BaoStock 日线）"}.get(
+            str(payload.get("source") or "").lower()
+        )
+        if source and source in chip.details.get("successful_sources", []):
+            from data_provider.realtime_types import chip_session_date
+
+            session = chip_session_date(payload.get("date"))
+            if session:
+                chip.details.update(provider=source, trade_date=session.isoformat())
+                estimated = payload.get("source") == "local_estimate_baostock"
+                if estimated:
+                    chip.details["analysis_input_status"] = "estimated"
+                    days = payload.get("estimate_sessions")
+                    scope = "全周期" if payload.get("recent_sessions") else "近"
+                    window = f"，{scope} {days} 个交易日" if type(days) is int and 0 < days <= 4380 else ""
+                    chip.message = chip.message.replace(source, f"本地估算（BaoStock 日线，{session.isoformat()}{window}）")
+                else:
+                    chip.message = chip.message.replace(f"{source} 获取成功", f"{source} 获取成功（交易日 {session.isoformat()}）")
         components["chip"] = chip
 
     has_evidence = bool(snapshot or raw or diagnostics or report_saved is not None)

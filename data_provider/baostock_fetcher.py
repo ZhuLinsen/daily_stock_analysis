@@ -765,6 +765,41 @@ class BaostockFetcher(BaseFetcher):
             logger.warning(f"Cannot determine market for stock {code}, defaulting to SZ")
             return f"sz.{code}"
     
+    def get_chip_distribution(self, stock_code: str):
+        """Fetch history only for the optional last-resort estimate."""
+        from src.core.trading_calendar import get_effective_trading_date
+        from src.services.history_loader import get_frozen_target_date
+        from .chip_estimate import FIELDS, supports_estimate
+        from .chip_history import estimate_from_history
+        from .realtime_types import chip_unavailable
+
+        target = get_frozen_target_date()
+        if not supports_estimate(stock_code):
+            return chip_unavailable("Unsupported")
+        if target is None or target > get_effective_trading_date("cn"):
+            return chip_unavailable("ChipDateMismatch")
+
+        def fetch(start, end):
+            raise_if_stock_cancelled()
+            cursor = bs.query_history_k_data_plus(
+                code=self._convert_stock_code(stock_code), fields=FIELDS, frequency="d",
+                start_date=start.isoformat(), end_date=end.isoformat(), adjustflag="3",
+            )
+            check_baostock_pagination_complete(cursor)
+            rows = []
+            while True:
+                raise_if_stock_cancelled()
+                if not cursor.next():
+                    break
+                rows.append(dict(zip(cursor.fields, cursor.get_row_data(), strict=True)))
+            raise_if_stock_cancelled()
+            check_baostock_pagination_complete(cursor)
+            return rows
+
+        raise_if_stock_cancelled()
+        with self._baostock_session() as bs:
+            return estimate_from_history(stock_code, target, fetch)
+
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=30),

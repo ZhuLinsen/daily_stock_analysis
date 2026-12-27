@@ -9,6 +9,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from sqlalchemy import and_, delete, desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
 
+from src.repositories._write_tx import finalize_detached_row, run_repo_write
 from src.storage import DatabaseManager, IntelligenceItem, IntelligenceSource, INTELLIGENCE_ITEM_NULL_SCOPE_VALUE
 
 
@@ -19,12 +20,12 @@ class IntelligenceRepository:
         self.db = db_manager or DatabaseManager.get_instance()
 
     def create_source(self, fields: Dict[str, Any]) -> IntelligenceSource:
-        with self.db.get_session() as session:
+        def _write(session: Any) -> IntelligenceSource:
             row = IntelligenceSource(**fields)
             session.add(row)
-            session.commit()
-            session.refresh(row)
-            return row
+            return finalize_detached_row(session, row)
+
+        return run_repo_write(self.db, "create_intelligence_source", _write)
 
     def get_source(self, source_id: int) -> Optional[IntelligenceSource]:
         with self.db.get_session() as session:
@@ -39,7 +40,7 @@ class IntelligenceRepository:
             ).scalar_one_or_none()
 
     def update_source_enabled(self, source_id: int, enabled: bool) -> None:
-        with self.db.get_session() as session:
+        def _write(session: Any) -> None:
             row = session.execute(
                 select(IntelligenceSource).where(IntelligenceSource.id == source_id).limit(1)
             ).scalar_one_or_none()
@@ -47,7 +48,8 @@ class IntelligenceRepository:
                 return
             row.enabled = bool(enabled)
             row.updated_at = datetime.now()
-            session.commit()
+
+        run_repo_write(self.db, "update_intelligence_source_enabled", _write)
 
     def list_sources(
         self,
@@ -92,7 +94,7 @@ class IntelligenceRepository:
         error: Optional[str] = None,
         fetched_at: Optional[datetime] = None,
     ) -> None:
-        with self.db.get_session() as session:
+        def _write(session: Any) -> None:
             row = session.execute(
                 select(IntelligenceSource).where(IntelligenceSource.id == source_id).limit(1)
             ).scalar_one_or_none()
@@ -103,12 +105,17 @@ class IntelligenceRepository:
             if fetched_at is not None:
                 row.last_fetched_at = fetched_at
             row.updated_at = datetime.now()
-            session.commit()
+
+        run_repo_write(self.db, "update_intelligence_source_status", _write)
 
     def upsert_items(self, items: Iterable[Dict[str, Any]]) -> int:
-        saved = 0
-        with self.db.get_session() as session:
-            for fields in items:
+        materialized_items = [dict(fields) for fields in items]
+        if not materialized_items:
+            return 0
+
+        def _write(session: Any) -> int:
+            saved = 0
+            for fields in materialized_items:
                 url = (fields.get("url") or "").strip()
                 title = (fields.get("title") or "").strip()
                 if not url or not title:
@@ -146,8 +153,9 @@ class IntelligenceRepository:
                     saved += 1
                 except IntegrityError:
                     continue
-            session.commit()
-        return saved
+            return saved
+
+        return run_repo_write(self.db, "upsert_intelligence_items", _write)
 
     def list_items(
         self,
@@ -202,8 +210,11 @@ class IntelligenceRepository:
         return normalized or INTELLIGENCE_ITEM_NULL_SCOPE_VALUE
 
     def apply_retention(self, retention_days: int) -> int:
-        cutoff = datetime.now() - timedelta(days=max(1, int(retention_days)))
-        with self.db.get_session() as session:
+        days = max(1, int(retention_days))
+
+        def _write(session: Any) -> int:
+            cutoff = datetime.now() - timedelta(days=days)
             result = session.execute(delete(IntelligenceItem).where(IntelligenceItem.fetched_at < cutoff))
-            session.commit()
             return int(result.rowcount or 0)
+
+        return run_repo_write(self.db, "apply_intelligence_retention", _write)

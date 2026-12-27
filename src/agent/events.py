@@ -113,24 +113,35 @@ def _read_quote_float(quote: Any, *field_names: str) -> Optional[float]:
 VOLUME_SPIKE_LOOKBACK_SESSIONS = 20
 
 
-def measure_volume_spike(volumes: Any) -> Tuple[float, float]:
+def measure_volume_spike(df: Any) -> Tuple[Optional[float], Optional[float]]:
     """Return ``(latest_volume, average_volume)`` for a ``volume_spike`` rule.
 
-    ``volumes`` is the daily volume column in date order. The latest bar is
+    Pass the daily frame in date order to preserve missing-volume markers.
+    The latest bar is
     compared with the mean of the ``VOLUME_SPIKE_LOOKBACK_SESSIONS`` bars
     before it ("近 20 日均量"); the latest bar is not part of its own baseline.
-    With fewer prior bars the available ones are used; with none the average
-    is ``0.0`` so callers can treat it as unavailable.
+    A shorter history is usable if complete. Missing values in the selected
+    window invalidate the baseline instead of silently shortening it.
 
     Every volume_spike entry point (``EventMonitor`` and ``AlertService``)
     must use this helper so the same rule gives the same result.
 
-    Raises ``IndexError`` for an empty series and ``TypeError`` /
-    ``ValueError`` for non-numeric volumes.
+    Unavailable measurements are returned as None.
     """
+    from data_provider.base import effective_volume_series
+
+    volumes = effective_volume_series(df.tail(VOLUME_SPIKE_LOOKBACK_SESSIONS + 1))
+    if volumes.empty:
+        return None, None
     latest_volume = float(volumes.iloc[-1])
-    prior_volumes = volumes.iloc[-(VOLUME_SPIKE_LOOKBACK_SESSIONS + 1):-1]
-    average_volume = float(prior_volumes.mean()) if not prior_volumes.empty else 0.0
+    if not math.isfinite(latest_volume):
+        return None, None
+    prior_volumes = volumes.iloc[:-1]
+    if prior_volumes.empty:
+        return latest_volume, None
+    average_volume = float(prior_volumes.mean(skipna=False))
+    if not math.isfinite(average_volume) or average_volume <= 0:
+        return latest_volume, None
     return latest_volume, average_volume
 
 
@@ -377,9 +388,9 @@ class EventMonitor:
             if df is None or df.empty:
                 return None
 
-            latest_vol, avg_vol = measure_volume_spike(df["volume"])
+            latest_vol, avg_vol = measure_volume_spike(df)
 
-            if avg_vol > 0 and latest_vol > avg_vol * rule.multiplier:
+            if latest_vol is not None and avg_vol is not None and latest_vol > avg_vol * rule.multiplier:
                 return TriggeredAlert(
                     rule=rule,
                     current_value=latest_vol,
