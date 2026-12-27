@@ -2829,6 +2829,7 @@ class StockAnalysisPipeline:
                 db=self.db,
                 report_language=report_language,
                 exclude_query_id=query_id,
+                include_backtest_outcomes=bool(getattr(self.config, "agent_memory_enabled", False)),
             )
             if analysis_memory_section:
                 initial_context["analysis_memory_section"] = analysis_memory_section
