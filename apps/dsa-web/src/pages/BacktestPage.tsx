@@ -79,6 +79,27 @@ function parseEvalWindowDays(value: string): number | undefined {
   return parsed;
 }
 
+function buildWorkspaceReportHref(
+  row: Pick<BacktestResultItem, 'code' | 'analysisHistoryId' | 'analysisQueryId' | 'analysisCreatedAt'>,
+): string {
+  const baseHref = `/?stock=${encodeURIComponent(row.code)}`;
+  const { analysisHistoryId, analysisQueryId, analysisCreatedAt } = row;
+  if (typeof analysisHistoryId !== 'number' || !Number.isSafeInteger(analysisHistoryId) || analysisHistoryId <= 0) {
+    return baseHref;
+  }
+
+  let href = `${baseHref}&recordId=${encodeURIComponent(String(analysisHistoryId))}`;
+  const trimmedCreatedAt = typeof analysisCreatedAt === 'string' ? analysisCreatedAt.trim() : '';
+  if (analysisQueryId !== undefined) {
+    const normalizedQueryId = typeof analysisQueryId === 'string' ? analysisQueryId.trim() : '';
+    href += `&queryId=${encodeURIComponent(normalizedQueryId)}`;
+  }
+  if (trimmedCreatedAt) {
+    href += `&createdAt=${encodeURIComponent(trimmedCreatedAt)}`;
+  }
+  return href;
+}
+
 function labelFromMap(value: string | null | undefined, labels: Record<string, string>): string {
   if (!value) return '--';
   return labels[value] ?? value;
@@ -1000,7 +1021,7 @@ const BacktestPage: React.FC = () => {
                                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                                     <span className="font-semibold text-foreground">{qt.replayTitle}</span>
                                     <a
-                                      href={`/?stock=${encodeURIComponent(row.code)}`}
+                                      href={buildWorkspaceReportHref(row)}
                                       className="inline-flex items-center gap-1 rounded-lg border border-primary/35 bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary hover:bg-primary/20"
                                     >
                                       {qt.openReportAction}

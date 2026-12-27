@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, Optional
@@ -286,6 +287,8 @@ def _evaluate_score_drop(
         "prev_score": previous.score,
         "drop": drop,
     }
+    if previous.quote_coverage is not None:
+        diagnostics["prev_quote_coverage"] = previous.quote_coverage.model_dump()
     if partial_comparison:
         diagnostics["partial_comparison"] = True
         diagnostics["missing_dimensions"] = sorted(
@@ -342,11 +345,14 @@ def _threshold(rule: MarketLightAlert) -> Optional[float]:
 
 
 def _base_diagnostics(snapshot: MarketLightSnapshot) -> Dict[str, Any]:
-    return {
+    diagnostics = {
         "region": snapshot.region,
         "trade_date": snapshot.trade_date,
         "data_quality": snapshot.data_quality,
     }
+    if snapshot.quote_coverage is not None:
+        diagnostics["quote_coverage"] = snapshot.quote_coverage.model_dump()
+    return diagnostics
 
 
 def _missing_dimensions(snapshot: MarketLightSnapshot) -> list[str]:
@@ -355,10 +361,14 @@ def _missing_dimensions(snapshot: MarketLightSnapshot) -> list[str]:
 
 
 def _positive_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"invalid {field_name}: {value}")
     try:
         number = float(value)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"invalid {field_name}: {value}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{field_name} must be finite")
     if number <= 0:
         raise ValueError(f"{field_name} must be > 0")
     return number

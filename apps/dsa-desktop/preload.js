@@ -11,6 +11,8 @@ const DESKTOP_GET_STARTUP_STATE_CHANNEL = 'desktop:get-startup-state';
 const DESKTOP_RETRY_STARTUP_CHANNEL = 'desktop:retry-startup';
 const DESKTOP_OPEN_LOGS_DIR_CHANNEL = 'desktop:open-logs-dir';
 const DESKTOP_COPY_STARTUP_DIAGNOSTICS_CHANNEL = 'desktop:copy-startup-diagnostics';
+const DESKTOP_GET_PORTFOLIO_PREFERENCES_CHANNEL = 'desktop:get-portfolio-preferences';
+const DESKTOP_SET_PORTFOLIO_PREFERENCES_CHANNEL = 'desktop:set-portfolio-preferences';
 const DESKTOP_STARTUP_STATE_EVENT = 'desktop:startup-state';
 
 function readDesktopVersion(argv = process.argv) {
@@ -53,6 +55,12 @@ function createDesktopBridge({
     copyStartupDiagnostics() {
       return renderer.invoke(DESKTOP_COPY_STARTUP_DIAGNOSTICS_CHANNEL);
     },
+    getPortfolioPreferences() {
+      return renderer.invoke(DESKTOP_GET_PORTFOLIO_PREFERENCES_CHANNEL);
+    },
+    setPortfolioPreferences(payload) {
+      return renderer.invoke(DESKTOP_SET_PORTFOLIO_PREFERENCES_CHANNEL, payload);
+    },
     onUpdateStateChange(listener) {
       if (typeof listener !== 'function') {
         return () => undefined;
@@ -87,6 +95,7 @@ contextBridge.exposeInMainWorld('dsaDesktop', createDesktopBridge());
 module.exports = {
   DESKTOP_CHECK_FOR_UPDATES_CHANNEL,
   DESKTOP_COPY_STARTUP_DIAGNOSTICS_CHANNEL,
+  DESKTOP_GET_PORTFOLIO_PREFERENCES_CHANNEL,
   DESKTOP_GET_STARTUP_STATE_CHANNEL,
   DESKTOP_GET_UPDATE_STATE_CHANNEL,
   DESKTOP_INSTALL_DOWNLOADED_UPDATE_CHANNEL,
@@ -94,6 +103,7 @@ module.exports = {
   DESKTOP_OPEN_RELEASE_PAGE_CHANNEL,
   DESKTOP_RENDER_SHARE_IMAGE_CHANNEL,
   DESKTOP_RETRY_STARTUP_CHANNEL,
+  DESKTOP_SET_PORTFOLIO_PREFERENCES_CHANNEL,
   DESKTOP_STARTUP_STATE_EVENT,
   DESKTOP_UPDATE_STATE_EVENT,
   DESKTOP_VERSION_ARG_PREFIX,

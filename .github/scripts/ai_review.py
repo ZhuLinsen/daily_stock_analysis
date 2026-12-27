@@ -451,6 +451,15 @@ def _sanitize_review_origin(url):
     return "<redacted-endpoint>"
 
 
+def _uses_openai_reasoning_review_params(model):
+    """Return True for OpenAI reasoning / GPT-5+ / GPT-6+ models requiring max_completion_tokens."""
+    leaf = (model or "").strip().lower().split("/")[-1]
+    return (
+        leaf in {"o1", "o3", "o4"}
+        or leaf.startswith(("o1-", "o3-", "o4-", "gpt-5", "gpt5", "gpt-6", "gpt6"))
+    )
+
+
 def review_with_openai(prompt):
     """Run review with OpenAI-compatible HTTP API as fallback (via native httpx)."""
     api_key = os.environ.get('OPENAI_API_KEY')
@@ -477,7 +486,7 @@ def review_with_openai(prompt):
 
         token_params = (
             {"max_completion_tokens": 4000, "reasoning_effort": "low"}
-            if model == "gpt-6.2-sol" and safe_origin == "https://api.openai.com"
+            if _uses_openai_reasoning_review_params(model) and safe_origin == "https://api.openai.com"
             else {"max_tokens": 2000, "temperature": 0.3}
         )
         with httpx.Client(timeout=120.0, follow_redirects=False) as client:

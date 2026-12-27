@@ -110,3 +110,95 @@ class TestToSafeDict:
         context = _context(risk_appetite="risk_off", impact_summary="外部拖累")
         safe = context.to_safe_dict()
         assert json.loads(json.dumps(safe, ensure_ascii=False))["impact_summary"] == "外部拖累"
+
+
+class TestCommoditySchemaAndBackwardCompat:
+    def test_commodity_windows_aware_timestamps_and_safe_whitelist(self):
+        from datetime import datetime, timedelta, timezone
+        from src.schemas.cross_asset_context import CrossAssetChangeWindow
+
+        win_1d = CrossAssetChangeWindow(
+            start="2026-10-21",
+            end="2026-10-22",
+            state="comparable",
+            rollover_detected=False,
+            start_contract_month="2026-12",
+            end_contract_month="2026-12",
+        )
+        win_5d = CrossAssetChangeWindow(
+            start="2026-10-15",
+            end="2026-10-22",
+            state="rollover",
+            rollover_detected=True,
+            start_contract_month="2026-09",
+            end_contract_month="2026-12",
+        )
+        item = CrossAssetItem(
+            status="ok",
+            value=6.40,
+            change_pct=0.0,
+            change_5d_pct=None,
+            name="COMEX铜期货",
+            source="yfinance",
+            as_of="2026-10-22",
+            stale=False,
+            symbol="HGZ26.CMX",
+            exchange="COMEX",
+            series_type="contract",
+            contract_month="2026-12",
+            currency="USD",
+            quote_unit="lb",
+            price_basis="close",
+            is_proxy=False,
+            as_of_timestamp=datetime(2026, 10, 22, 16, 0, tzinfo=timezone(timedelta(hours=-5))),
+            timestamp_basis="scheduled_close",
+            window_1d=win_1d,
+            window_5d=win_5d,
+            limitations=["provider_publication_time_unverified"],
+        )
+        ctx = _context(
+            cutoff_at=datetime(2026, 10, 22, 15, 30, tzinfo=timezone(timedelta(hours=8))),
+            indices={"SPX": CrossAssetItem(status="ok", value=5800.0, change_pct=0.5, source="yfinance", as_of="2026-10-22")},
+            commodities={"COPPER": item},
+        )
+        assert ctx.cutoff_at == datetime(2026, 10, 22, 7, 30, tzinfo=timezone.utc)
+        assert item.as_of_timestamp == datetime(2026, 10, 22, 21, 0, tzinfo=timezone.utc)
+
+        safe = ctx.to_safe_dict()
+        assert safe["cutoff_at"] == "2026-10-22T07:30:00Z"
+        # Non-commodity group keeps strict 7-key projection.
+        assert set(safe["indices"]["SPX"].keys()) == {"status", "value", "change_pct", "source", "as_of", "stale", "error"}
+        # Commodity projects whitelisted fields, preserves 0.0 / False / None, and excludes name.
+        cu = safe["commodities"]["COPPER"]
+        assert "name" not in cu
+        assert cu["change_pct"] == 0.0
+        assert cu["change_5d_pct"] is None
+        assert cu["is_proxy"] is False
+        assert cu["as_of_timestamp"] == "2026-10-22T21:00:00Z"
+        assert cu["window_1d"]["state"] == "comparable"
+        assert cu["window_5d"]["rollover_detected"] is True
+
+    def test_naive_timestamp_invalid_window_order_and_legacy_snapshot_loading(self):
+        from datetime import datetime
+        from src.schemas.cross_asset_context import CrossAssetChangeWindow
+
+        with pytest.raises(ValidationError):
+            CrossAssetItem(status="ok", value=6.4, as_of_timestamp=datetime(2026, 10, 22, 21, 0))
+        with pytest.raises(ValidationError):
+            _context(cutoff_at=datetime(2026, 10, 22, 15, 30))
+        with pytest.raises(ValidationError):
+            CrossAssetChangeWindow(start="2026-10-22", end="2026-10-22", state="comparable")
+        with pytest.raises(ValidationError):
+            CrossAssetItem(status="ok", value=6.4, contract_month="2026-13")
+
+        # Legacy cross-asset-v1 dict without new fields still deserializes cleanly.
+        legacy = {
+            "schema_version": "cross-asset-v1",
+            "market": "cn",
+            "trade_date": "2026-10-22",
+            "risk_appetite": "neutral",
+            "indices": {"SPX": {"status": "ok", "value": 5800.0, "change_pct": 0.1, "source": "yfinance", "as_of": "2026-10-22", "stale": False, "error": None}},
+        }
+        loaded = CrossAssetContext.model_validate(legacy)
+        assert loaded.cutoff_at is None
+        assert "cutoff_at" not in loaded.to_safe_dict()

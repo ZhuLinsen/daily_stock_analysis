@@ -241,7 +241,7 @@ def delete_trade(trade_id: int) -> PortfolioDeleteResponse:
         ok = service.delete_trade_event(trade_id)
         if not ok:
             raise api_error(404, "not_found", f"Trade not found: {trade_id}")
-        return PortfolioDeleteResponse(deleted=1)
+        return PortfolioDeleteResponse(deleted=1, ledger_scope=service.get_ledger_scope())
     except PortfolioBusyError as exc:
         raise _conflict_error(error="portfolio_busy", message=str(exc))
     except HTTPException:
@@ -319,7 +319,7 @@ def delete_cash_ledger(entry_id: int) -> PortfolioDeleteResponse:
         ok = service.delete_cash_ledger_event(entry_id)
         if not ok:
             raise api_error(404, "not_found", f"Cash ledger entry not found: {entry_id}")
-        return PortfolioDeleteResponse(deleted=1)
+        return PortfolioDeleteResponse(deleted=1, ledger_scope=service.get_ledger_scope())
     except PortfolioBusyError as exc:
         raise _conflict_error(error="portfolio_busy", message=str(exc))
     except HTTPException:
@@ -402,7 +402,7 @@ def delete_corporate_action(action_id: int) -> PortfolioDeleteResponse:
         ok = service.delete_corporate_action_event(action_id)
         if not ok:
             raise api_error(404, "not_found", f"Corporate action not found: {action_id}")
-        return PortfolioDeleteResponse(deleted=1)
+        return PortfolioDeleteResponse(deleted=1, ledger_scope=service.get_ledger_scope())
     except PortfolioBusyError as exc:
         raise _conflict_error(error="portfolio_busy", message=str(exc))
     except HTTPException:

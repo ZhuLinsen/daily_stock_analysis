@@ -115,6 +115,7 @@ export function exportCandidatesCsv(
   candidates: ScreeningCandidate[],
   strategyId: string,
   language: UiLanguage,
+  market = 'cn',
 ): void {
   if (candidates.length === 0 || typeof window === 'undefined') return;
   const qcopy = SCREENING_QUANT_TEXT[language];
@@ -128,13 +129,14 @@ export function exportCandidatesCsv(
       ),
     ),
   );
+  const priceHeader = market === 'us' ? `${copy.price} (USD)` : copy.price;
 
   const headers = [
     '#',
     copy.code,
     copy.name,
     copy.industry,
-    copy.price,
+    priceHeader,
     copy.change,
     copy.score,
     qcopy.compareFactorScore,

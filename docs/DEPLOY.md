@@ -115,6 +115,21 @@ Docker 镜像启动入口会自动创建并修复 `./data`、`./logs`、`./repor
 
 ---
 
+### Railway 使用已发布的容器镜像
+
+如果从源码构建时遇到 cache mount 缺少 ID 或不支持 `VOLUME` 的错误（#2835），可直接部署镜像，跳过仓库 Dockerfile 的解析。此路径部署的是已发布的版本，不能自动带入未发布的源码修改。
+
+1. 在 [Railway 服务](https://docs.railway.com/services) 中选择 Docker Image，填写 `ghcr.io/zhulinsen/daily_stock_analysis:latest`。生产环境建议用已验证的镜像摘要固定版本。先保持服务私有。
+2. 挂载一个 [Railway Volume](https://docs.railway.com/volumes/reference) 到 `/app/data`，设置 `DATABASE_PATH=/app/data/stock_analysis.db`、`ENV_FILE=/app/data/runtime.env`。单实例运行，资源有限时从 `MAX_WORKERS=1` 开始。定时任务可在同一服务设置 `SCHEDULE_ENABLED=true`，避免多个服务并发写入同一 SQLite 文件。
+3. 将健康检查路径设为 `/health`。Railway 的[自定义启动命令](https://docs.railway.com/deployments/start-command)会覆盖镜像入口。使用以下单行命令展开平台端口，并保留镜像的数据目录权限修复及降权流程。
+
+   ```sh
+   /bin/sh -c 'exec /usr/local/bin/docker-entrypoint.sh python main.py --serve-only --host 0.0.0.0 --port "$PORT"'
+   ```
+
+4. 在开放公网访问前，通过私有终端以容器内的 `dsa` 用户编辑持久卷上的 `/app/data/runtime.env`，确认文件中有 `ADMIN_AUTH_ENABLED=true`。认证模块直接读取这个文件，仅设置同名平台变量不会启用认证。保留已有配置，重启服务后以同一用户执行 `python -m src.auth reset_password`，交互设置管理员密码。确认未登录时受保护的接口要求认证，再绑定公网域名。
+5. 检查 `/health`、登录和历史记录。重启后确认记录仍在。升级前先备份卷，记录当前镜像摘要，以便恢复匹配的数据和镜像。
+
 ## 🖥️ 方案二：直接部署
 
 ### 1. 安装 Python 环境
@@ -136,7 +151,9 @@ cd /opt/stock-analyzer
 pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 ```
 
-> **零额外 LLM SDK 依赖**：OpenAI、Anthropic、Gemini、DeepSeek、Azure OpenAI/Foundry、Cohere、Vertex AI Express、Ollama 及任意第三方中转站均通过原生 `httpx` 运行，仅安装 `requirements.txt` 即可。仅当使用 Google Vertex AI 的 GCP ADC / Service Account 认证时，需额外安装 `pip install google-auth`；AWS Bedrock / SageMaker 请通过 OpenAI 兼容端点或中转网关接入（`LLM_CHANNELS=custom`）。
+> **LLM 依赖**：安装 `requirements.txt` 即可通过原生 `httpx` 使用 OpenAI、Anthropic、Gemini、DeepSeek、Azure OpenAI/Foundry、Cohere、Vertex AI Express、Amazon Bedrock、Ollama 及第三方中转站。使用 Google Vertex AI 的 GCP ADC / Service Account 认证时，需额外安装 `pip install google-auth`。
+>
+> **AWS**：Bedrock Runtime 和 Mantle 支持直连。设置 `AWS_REGION` 和 `AWS_BEARER_TOKEN_BEDROCK`。使用 IAM 或流式调用 InvokeModel、Converse 时需先安装 `botocore>=1.39`。若使用 IAM SigV4，请留空 API 密钥并设置 `BEDROCK_USE_AWS_CREDENTIALS=true`。SageMaker 需通过 `LLM_CHANNELS=custom` 接入 OpenAI 兼容网关。
 
 ### 3. 配置环境变量
 
@@ -460,9 +477,25 @@ git push -u origin main
 | `SEARXNG_BASE_URLS` | SearXNG 自建实例（无配额兜底，需在 settings.yml 启用 format: json）；留空时仅在显式启用公共实例发现后使用 `searx.space` | 可选 |
 | `SEARXNG_PUBLIC_INSTANCES_ENABLED` | 是否在 `SEARXNG_BASE_URLS` 为空时自动从 `searx.space` 获取公共实例（默认 `false`） | 可选 |
 | `TUSHARE_TOKEN` | Tushare Token | 可选 |
+| `FINNHUB_API_KEY` | Finnhub 美股数据源 API Key（用于名称查询及已有美股实时报价字段补充；日线需对应套餐权限，权限不足时自动回退至其他已启用日线数据源） | 可选 |
 | `GEMINI_MODEL` | 模型名称（默认 gemini-4-hydrogen） | 可选 |
 
 > *注：通知渠道至少配置一个，支持多渠道同时推送
+
+##### Amazon Bedrock 示例
+
+默认工作流不会将 `AWS_REGION` 和 `AWS_BEARER_TOKEN_BEDROCK` 传给分析任务。可直接使用现有的 `custom` 渠道。将 Bedrock API 密钥保存为仓库 **Secret** `LLM_CUSTOM_API_KEY`，再在 **Variables** 中逐项添加以下仓库变量。
+
+```dotenv
+LLM_CHANNELS=custom
+LLM_CUSTOM_PROTOCOL=openai
+LLM_CUSTOM_API_SURFACE=responses
+LLM_CUSTOM_BASE_URL=https://bedrock-mantle.us-east-1.api.aws/v1
+LLM_CUSTOM_MODELS=bedrock_mantle/openai.gpt-5.4
+LITELLM_MODEL=bedrock_mantle/openai.gpt-5.4
+```
+
+此例通过 Mantle 调用 Responses。请按账号可用的区域和模型调整地址和模型名，并保持 `LITELLM_MODEL` 与渠道中的模型名一致。若已有其他渠道，在 `LLM_CHANNELS` 列表中追加 `custom` 即可。
 
 #### 3. 验证 Workflow 文件
 

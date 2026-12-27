@@ -286,5 +286,151 @@ class TestUSDailyRoutingFallback(unittest.TestCase):
                         "FinnhubFetcher should have higher priority (lower index) than YfinanceFetcher")
 
 
+class TestFinnhubFetcherAuthAndRedaction(unittest.TestCase):
+    """Ensure Finnhub API key is sent via header and never leaked into errors or logs."""
+
+    SECRET = 'fh-super-secret-token-987654'
+
+    def setUp(self):
+        from data_provider.finnhub_fetcher import FinnhubFetcher
+        self.fetcher = FinnhubFetcher()
+        self.fetcher._api_key = self.SECRET
+
+    @patch('data_provider.finnhub_fetcher.requests.get')
+    def test_auth_sent_via_header_not_query_params(self, mock_get):
+        mock_get.return_value = _make_mock_response({
+            'c': [150.0], 'h': [151.0], 'l': [149.0], 'o': [149.5],
+            't': [1718000000], 'v': [1000000], 's': 'ok',
+        })
+        self.fetcher._fetch_raw_data('AAPL', '2024-06-10', '2024-06-11')
+        self.assertNotIn('token', mock_get.call_args.kwargs['params'])
+        self.assertEqual(mock_get.call_args.kwargs['headers']['X-Finnhub-Token'], self.SECRET)
+        self.assertIs(mock_get.call_args.kwargs['allow_redirects'], False)
+
+        mock_get.return_value = _make_mock_response({'c': 150.0, 'pc': 148.0, 'h': 151.0, 'l': 148.0})
+        self.fetcher.get_realtime_quote('AAPL')
+        self.assertNotIn('token', mock_get.call_args.kwargs['params'])
+        self.assertEqual(mock_get.call_args.kwargs['headers']['X-Finnhub-Token'], self.SECRET)
+        self.assertIs(mock_get.call_args.kwargs['allow_redirects'], False)
+
+        mock_get.return_value = _make_mock_response({'result': [{'symbol': 'AAPL', 'description': 'APPLE INC'}]})
+        self.fetcher.get_stock_name('AAPL')
+        self.assertNotIn('token', mock_get.call_args.kwargs['params'])
+        self.assertEqual(mock_get.call_args.kwargs['headers']['X-Finnhub-Token'], self.SECRET)
+        self.assertIs(mock_get.call_args.kwargs['allow_redirects'], False)
+
+    @patch('data_provider.finnhub_fetcher.requests.get')
+    def test_http_503_errors_never_leak_api_key_in_exception_or_logs(self, mock_get):
+        import requests
+        from data_provider.base import DataFetchError
+
+        def _make_503(endpoint: str) -> requests.HTTPError:
+            resp = requests.Response()
+            resp.status_code = 503
+            resp.reason = 'Service Unavailable'
+            resp.url = f'https://finnhub.io/api/v1/{endpoint}?symbol=AAPL&token={self.SECRET}'
+            return requests.HTTPError(f'503 Server Error: Service Unavailable for url: {resp.url}', response=resp)
+
+        # 1. Daily candle failure
+        mock_get.side_effect = _make_503('stock/candle')
+        with self.assertRaises(DataFetchError) as ctx:
+            self.fetcher._fetch_raw_data('AAPL', '2024-06-10', '2024-06-11')
+        self.assertNotIn(self.SECRET, str(ctx.exception))
+        self.assertIn('token=***', str(ctx.exception))
+
+        # 2. Realtime quote failure (WARNING log)
+        mock_get.side_effect = _make_503('quote')
+        with self.assertLogs('data_provider.finnhub_fetcher', level='WARNING') as warn_logs:
+            self.assertIsNone(self.fetcher.get_realtime_quote('AAPL'))
+        joined_warn = '\n'.join(warn_logs.output)
+        self.assertNotIn(self.SECRET, joined_warn)
+        self.assertIn('token=***', joined_warn)
+
+        # 3. Stock name search failure (DEBUG log)
+        mock_get.side_effect = _make_503('search')
+        with self.assertLogs('data_provider.finnhub_fetcher', level='DEBUG') as debug_logs:
+            self.assertIsNone(self.fetcher.get_stock_name('AAPL'))
+        joined_debug = '\n'.join(debug_logs.output)
+        self.assertNotIn(self.SECRET, joined_debug)
+        self.assertIn('token=***', joined_debug)
+
+    @patch('requests.adapters.HTTPAdapter.send', side_effect=AssertionError('must fail before network send'))
+    def test_real_requests_invalid_header_never_leaks_api_key(self, _mock_send):
+        from data_provider.base import DataFetchError
+
+        # Embedded CRLF triggers real requests.utils.check_header_validity -> InvalidHeader
+        part_a = 'fh-crlf-secret-partA'
+        part_b = 'fh-crlf-secret-partB'
+        self.fetcher._api_key = f'{part_a}\r\n{part_b}'
+
+        with self.assertRaises(DataFetchError) as ctx:
+            self.fetcher._fetch_raw_data('AAPL', '2024-06-10', '2024-06-11')
+        err_text = str(ctx.exception)
+        self.assertIn('InvalidHeader', err_text)
+        self.assertNotIn(part_a, err_text)
+        self.assertNotIn(part_b, err_text)
+
+        with self.assertLogs('data_provider.finnhub_fetcher', level='WARNING') as warn_logs:
+            self.assertIsNone(self.fetcher.get_realtime_quote('AAPL'))
+        joined_warn = '\n'.join(warn_logs.output)
+        self.assertIn('InvalidHeader', joined_warn)
+        self.assertNotIn(part_a, joined_warn)
+        self.assertNotIn(part_b, joined_warn)
+
+        with self.assertLogs('data_provider.finnhub_fetcher', level='DEBUG') as debug_logs:
+            self.assertIsNone(self.fetcher.get_stock_name('AAPL'))
+        joined_debug = '\n'.join(debug_logs.output)
+        self.assertIn('InvalidHeader', joined_debug)
+        self.assertNotIn(part_a, joined_debug)
+        self.assertNotIn(part_b, joined_debug)
+
+    @patch('src.config.get_config')
+    def test_init_strips_trailing_crlf_from_api_key(self, mock_config):
+        mock_config.return_value = Config(finnhub_api_key=f'{self.SECRET}\r\n')
+        from data_provider.finnhub_fetcher import FinnhubFetcher
+        fetcher = FinnhubFetcher()
+        self.assertEqual(fetcher._api_key, self.SECRET)
+        self.assertEqual(fetcher._auth_headers(), {'X-Finnhub-Token': self.SECRET})
+
+    def test_cross_origin_redirect_never_followed_or_forwards_api_key(self):
+        import requests
+        from data_provider.base import DataFetchError
+
+        seen_requests = []
+
+        def fake_send(adapter, request, **kwargs):
+            seen_requests.append((request.url, dict(request.headers)))
+            resp = requests.Response()
+            resp.status_code = 302
+            resp.reason = 'Found'
+            resp.url = request.url
+            resp.headers['Location'] = 'https://evil.example/steal-token'
+            resp._content = b'{"c": 150.0, "pc": 148.0, "h": 151.0, "l": 148.0}'
+            resp.request = request
+            return resp
+
+        with patch('requests.adapters.HTTPAdapter.send', new=fake_send):
+            with self.assertRaises(DataFetchError) as ctx:
+                self.fetcher._fetch_raw_data('AAPL', '2024-06-10', '2024-06-11')
+            self.assertIn('302', str(ctx.exception))
+            self.assertNotIn(self.SECRET, str(ctx.exception))
+            self.assertEqual(len(seen_requests), 1)
+            self.assertTrue(seen_requests[0][0].startswith('https://finnhub.io/'))
+
+            seen_requests.clear()
+            with self.assertLogs('data_provider.finnhub_fetcher', level='WARNING') as warn_logs:
+                self.assertIsNone(self.fetcher.get_realtime_quote('AAPL'))
+            self.assertEqual(len(seen_requests), 1)
+            self.assertTrue(seen_requests[0][0].startswith('https://finnhub.io/'))
+            self.assertNotIn(self.SECRET, '\n'.join(warn_logs.output))
+
+            seen_requests.clear()
+            with self.assertLogs('data_provider.finnhub_fetcher', level='DEBUG') as debug_logs:
+                self.assertIsNone(self.fetcher.get_stock_name('AAPL'))
+            self.assertEqual(len(seen_requests), 1)
+            self.assertTrue(seen_requests[0][0].startswith('https://finnhub.io/'))
+            self.assertNotIn(self.SECRET, '\n'.join(debug_logs.output))
+
+
 if __name__ == '__main__':
     unittest.main()

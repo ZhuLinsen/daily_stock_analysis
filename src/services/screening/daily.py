@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -91,6 +91,7 @@ def enrich_daily_features(
     cache_ttl_seconds: float | None = None,
     max_workers: int | None = None,
     history_fetcher: Callable[..., pd.DataFrame] | None = None,
+    max_bar_date: date | None = None,
 ) -> pd.DataFrame:
     """Attach daily technical features to the first ``max_rows`` candidates.
 
@@ -130,6 +131,8 @@ def enrich_daily_features(
                 cache_dir=cache_dir,
                 cache_ttl_seconds=cache_ttl_seconds,
             )
+            if max_bar_date is not None:
+                hist = _truncate_daily_history_to_date(hist, max_bar_date=max_bar_date)
             if daily_history_is_stale(hist, code=code):
                 hist = hist.copy()
                 hist.attrs["daily_stale"] = True
@@ -366,16 +369,32 @@ def fetch_daily_history(
     raise error
 
 
+def _truncate_daily_history_to_date(
+    hist: pd.DataFrame,
+    *,
+    max_bar_date: date,
+) -> pd.DataFrame:
+    """Return a copy of ``hist`` keeping only bars on or before ``max_bar_date``."""
+    if hist is None or hist.empty:
+        return hist
+    date_col = "date" if "date" in hist.columns else ("日期" if "日期" in hist.columns else None)
+    if date_col is not None:
+        raw_dates = pd.to_datetime(hist[date_col], errors="coerce")
+        keep = raw_dates.notna() & (raw_dates.dt.date <= max_bar_date)
+        trimmed = hist.loc[keep].copy()
+    elif isinstance(hist.index, pd.DatetimeIndex):
+        keep = hist.index.notna() & (hist.index.date <= max_bar_date)
+        trimmed = hist.loc[keep].copy()
+    else:
+        return hist
+    trimmed.attrs = dict(hist.attrs)
+    return trimmed
+
+
 def _normalize_daily_code(value: object) -> str:
-    text = "" if value is None else str(value).strip()
-    if not text or text.lower() in {"nan", "none", "<na>"}:
-        return ""
-    if text.endswith(".0") and text[:-2].isdigit():
-        text = text[:-2]
-    if text.isdigit():
-        return text.zfill(6)[-6:]
-    digits = "".join(ch for ch in text if ch.isdigit())
-    return digits.zfill(6)[-6:] if digits else text
+    from src.services.screening.normalize import normalize_code
+
+    return normalize_code(value, allow_ticker=True)
 
 
 def _normalize_daily_source(source: str | None) -> str:

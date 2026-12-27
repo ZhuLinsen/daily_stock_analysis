@@ -58,7 +58,7 @@ class PushplusSender:
         推送消息到 PushPlus
 
         PushPlus API 格式：
-        POST http://www.pushplus.plus/send
+        POST https://www.pushplus.plus/send
         {
             "token": "用户令牌",
             "title": "消息标题",
@@ -83,7 +83,7 @@ class PushplusSender:
             logger.warning("PushPlus Token not configured, skipping notification")
             return False
 
-        api_url = "http://www.pushplus.plus/send"
+        api_url = "https://www.pushplus.plus/send"
 
         if title is None:
             date_str = datetime.now().strftime('%Y-%m-%d')
@@ -92,7 +92,8 @@ class PushplusSender:
         # 提供 ViewModel 且单封机构研报卡片 HTML <= 19.5KB 时，优先走原生 template="html"
         if viewmodel is not None:
             try:
-                card_html = render_email_card_html(viewmodel)
+                # PushPlus uses a web view. Use compact styles while retaining dark mode and all report text.
+                card_html = render_email_card_html(viewmodel, webview=True)
             except Exception as exc:
                 logger.warning("PushPlus HTML card render failed, falling back to markdown: %s", exc)
                 card_html = None

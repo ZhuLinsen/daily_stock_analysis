@@ -11,6 +11,7 @@ from data_provider.base import DataFetcherManager, normalize_stock_code
 from data_provider.baostock_fetcher import BaostockFetcher
 from data_provider.pytdx_fetcher import PytdxFetcher
 from data_provider.tushare_fetcher import TushareFetcher
+from data_provider.yfinance_fetcher import YfinanceFetcher
 
 
 class _RecordingDailyFetcher:
@@ -97,6 +98,7 @@ class TestTushareAShareCodeConversion(unittest.TestCase):
         fetcher = TushareFetcher()
 
         self.assertEqual(fetcher._convert_stock_code("605499"), "605499.SH")
+        self.assertEqual(fetcher._convert_stock_code("689009"), "689009.SH")
         self.assertEqual(fetcher._convert_stock_code("001979"), "001979.SZ")
         self.assertEqual(fetcher._convert_stock_code("003816"), "003816.SZ")
         self.assertEqual(fetcher._convert_stock_code("301012"), "301012.SZ")
@@ -109,6 +111,36 @@ class TestTushareAShareCodeConversion(unittest.TestCase):
         self.assertEqual(fetcher._convert_stock_code("SZ600519"), "600519.SZ")
         self.assertEqual(fetcher._convert_stock_code("SZ.600519"), "600519.SZ")
         self.assertEqual(fetcher._convert_stock_code("ss.600519"), "600519.SH")
+
+
+class TestYfinanceAShareCodeConversion(unittest.TestCase):
+    def test_convert_bare_stock_codes_to_yahoo_format(self) -> None:
+        fetcher = YfinanceFetcher()
+
+        self.assertEqual(fetcher._convert_stock_code("600519"), "600519.SS")
+        self.assertEqual(fetcher._convert_stock_code("603288"), "603288.SS")
+        self.assertEqual(fetcher._convert_stock_code("605499"), "605499.SS")
+        self.assertEqual(fetcher._convert_stock_code("688981"), "688981.SS")
+        self.assertEqual(fetcher._convert_stock_code("689009"), "689009.SS")
+        self.assertEqual(fetcher._convert_stock_code("000001"), "000001.SZ")
+        self.assertEqual(fetcher._convert_stock_code("001979"), "001979.SZ")
+        self.assertEqual(fetcher._convert_stock_code("002594"), "002594.SZ")
+        self.assertEqual(fetcher._convert_stock_code("003816"), "003816.SZ")
+        self.assertEqual(fetcher._convert_stock_code("300750"), "300750.SZ")
+        self.assertEqual(fetcher._convert_stock_code("301012"), "301012.SZ")
+
+    def test_convert_suffixed_shanghai_code(self) -> None:
+        fetcher = YfinanceFetcher()
+
+        self.assertEqual(fetcher._convert_stock_code("605499.SH"), "605499.SS")
+        self.assertEqual(fetcher._convert_stock_code("689009.SH"), "689009.SS")
+
+    def test_known_prefixes_do_not_log_fallback_warning(self) -> None:
+        fetcher = YfinanceFetcher()
+
+        with self.assertNoLogs("data_provider.yfinance_fetcher", level="WARNING"):
+            for code in ("605499", "689009", "001979", "003816", "301012"):
+                fetcher._convert_stock_code(code)
 
 
 class TestNormalizeStockCode(unittest.TestCase):

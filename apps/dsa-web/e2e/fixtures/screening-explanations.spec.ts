@@ -1,5 +1,8 @@
 import { expect, test } from '@playwright/test';
 
+const displayedText = (text: string) =>
+  text === '核心因子：quality 91.0、value 86.0' ? '核心因子：quality 91.0、估值 86.0' : text;
+
 const explanation = (code: string, text: string, source: string, quality: string, value?: number) => ({
   code, text, source, quality, ...(value == null ? {} : { value }),
 });
@@ -80,27 +83,37 @@ for (const state of ['complete', 'local-only', 'inferred', 'awaiting-evidence'] 
     // The first candidate is expanded automatically when a task completes.
     await expect(page.getByRole('button', { name: '收起', exact: true })).toBeVisible();
     const selected = page.getByText('为什么入选', { exact: true }).locator('..');
-    const now = page.getByText('为什么现在', { exact: true }).locator('..');
+    const now = page.getByText('近期动态', { exact: true }).locator('..');
     await expect(selected).toBeVisible();
-    await expect(now).toBeVisible();
+    const inferred = page.getByText('模型推测', { exact: true }).locator('..');
+    await expect(now).toHaveCount(state === 'complete' ? 1 : 0);
+    await expect(inferred).toHaveCount(state === 'inferred' ? 1 : 0);
+    await expect(page.getByText('暂无带来源的价格、消息或事件证据')).toHaveCount(0);
+    const sources = new Map([['screening', '选股引擎'], ['llm', '模型'], ['realtime_quote', '实时行情']]);
+    const qualities = new Map([['observed', '已观测'], ['inferred', '推测']]);
     await expect(page.getByText(candidate.risk_summary, { exact: true })).toBeVisible();
     await expect(selected).not.toContainText(candidate.risk_summary);
-    for (const [card, items] of [[selected, whySelected], [now, whyNow]] as const) {
+    for (const [card, items] of [
+      [selected, whySelected],
+      [now, whyNow.filter((row) => row.quality === 'observed')],
+      [inferred, whyNow.filter((row) => row.quality === 'inferred')],
+    ] as const) {
       await expect(card.getByRole('listitem')).toHaveCount(items.length);
       for (const item of items) {
-        const row = card.getByRole('listitem').filter({ has: page.getByText(item.text, { exact: true }) })
-          .filter({ has: page.getByText(`来源：${item.source} · 质量：${item.quality}`, { exact: true }) });
+        const row = card.getByRole('listitem').filter({ has: page.getByText(displayedText(item.text), { exact: true }) })
+          .filter({ has: page.getByText(`来源：${sources.get(item.source) ?? item.source} · 质量：${qualities.get(item.quality)}`, { exact: true }) });
         await expect(row).toHaveCount(1);
         await expect(row).toBeVisible();
       }
     }
-    await expect(selected.getByText(`综合质量：${candidate.explanation_quality.why_selected}`, { exact: true })).toBeVisible();
-    await expect(now.getByText(`综合质量：${candidate.explanation_quality.why_now}`, { exact: true })).toBeVisible();
+    const quality = state === 'complete' || state === 'inferred' ? '部分可用' : '完整';
+    await expect(selected.getByText(`综合质量：${quality}`, { exact: true })).toBeVisible();
     if (state === 'complete' || state === 'inferred') {
       await expect(selected).toContainText('post_analyzer:dsa');
-      await expect(selected).toContainText('llm');
-    } else {
-      await expect(now).not.toContainText('涨跌幅：');
+      await expect(selected).toContainText('来源：模型');
+    }
+    if (state !== 'complete') {
+      await expect(page.getByText('涨跌幅：+0.00%', { exact: true })).toHaveCount(0);
     }
     const section = page.locator('section').filter({ has: page.getByRole('heading', { name: '选股结果', exact: true }) });
     const screenshot = testInfo.outputPath(`screening-${state}-1440.png`);
@@ -109,7 +122,7 @@ for (const state of ['complete', 'local-only', 'inferred', 'awaiting-evidence'] 
     await page.getByRole('button', { name: '收起', exact: true }).click();
     await expect(selected).toHaveCount(0);
     await page.getByRole('button', { name: '展开查看', exact: true }).click();
-    await expect(selected).toContainText(whySelected[0].text);
+    await expect(selected).toContainText(displayedText(whySelected[0].text));
   });
 }
 
@@ -146,12 +159,14 @@ test('legacy history restores a summary without inventing provenance', async ({ 
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.goto('/screening');
   const selected = page.getByText('为什么入选', { exact: true }).locator('..');
-  const now = page.getByText('为什么现在', { exact: true }).locator('..');
+  const now = page.getByText('近期动态', { exact: true }).locator('..');
   await expect(selected).toContainText('历史摘要（来源未记录）：旧版保存的估值理由');
-  await expect(selected).toContainText('来源：legacy_result · 质量：unknown');
+  await expect(selected).toContainText('来源：历史记录 · 质量：未知');
   await expect(selected).not.toContainText('核心因子');
-  await expect(now).toContainText('暂无带来源的价格、消息或事件证据');
-  await expect(now).not.toContainText('涨跌幅：');
+  await expect(now).toHaveCount(0);
+  await expect(page.getByText('模型推测', { exact: true })).toHaveCount(0);
+  await expect(page.getByText('暂无带来源的价格、消息或事件证据')).toHaveCount(0);
+  await expect(page.getByText('涨跌幅：+0.00%', { exact: true })).toHaveCount(0);
   expect(taskRequests).toBe(0);
   const section = page.locator('section').filter({ has: page.getByRole('heading', { name: '选股结果', exact: true }) });
   const screenshot = testInfo.outputPath('screening-legacy-history-1440.png');

@@ -181,7 +181,10 @@ class BacktestEngine:
 
         Notes:
         - Daily bars cannot determine intraday ordering. If stop-loss and
-          take-profit are both touched in the same bar, we record
+          take-profit are both touched in the same bar, v1.2 semantics can
+          still resolve the order from a usable open that gaps outside the
+          target range. When the open is between both targets, unavailable,
+          or the evaluation uses legacy v1 semantics, we record
           first_hit="ambiguous" and assume stop-loss first for simulated exit.
         - Targets invalid relative to start_price retain direction evaluation
           but have no simulated return or applicable target-hit flags.
@@ -877,8 +880,10 @@ class BacktestEngine:
                     or (
                         low is None
                         and not open_tp_hit
-                        and close is not None
-                        and close <= stop_loss_value
+                        and (
+                            (high is not None and high <= stop_loss_value)
+                            or (close is not None and close <= stop_loss_value)
+                        )
                     )
                 )
             )
@@ -889,8 +894,10 @@ class BacktestEngine:
                     or (
                         high is None
                         and not open_stop_hit
-                        and close is not None
-                        and close >= take_profit_value
+                        and (
+                            (low is not None and low >= take_profit_value)
+                            or (close is not None and close >= take_profit_value)
+                        )
                     )
                 )
             )
@@ -938,6 +945,16 @@ class BacktestEngine:
             )
 
             if stop_hit and tp_hit:
+                if open_tp_hit:
+                    first_hit = "take_profit"
+                    exit_price = take_profit_value
+                    exit_reason = "take_profit"
+                    break
+                if open_stop_hit:
+                    first_hit = "stop_loss"
+                    exit_price = stop_fill_price
+                    exit_reason = "stop_loss"
+                    break
                 first_hit = "ambiguous"
                 exit_price = stop_fill_price
                 exit_reason = "ambiguous_stop_loss"

@@ -7,7 +7,11 @@ import type {
 import { Badge, Button, Card, ScoreGauge } from '../common';
 import { formatDateTime } from '../../utils/format';
 import { getMarketPhaseSummaryLabel, getPartialBarLabel } from '../../utils/marketPhase';
-import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
+import {
+  getCandlestickRows,
+  getReportText,
+  normalizeReportLanguage,
+} from '../../utils/reportLanguage';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
 import { ShareImageButton } from './ShareImageButton';
 
@@ -171,6 +175,10 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
   const { t } = useUiLanguage();
   const reportLanguage = normalizeReportLanguage(meta.reportLanguage);
   const text = getReportText(reportLanguage);
+  const patternRows = getCandlestickRows(
+    details?.candlestickPatterns,
+    reportLanguage,
+  );
   const marketPhaseLabel = getMarketPhaseSummaryLabel(meta.marketPhaseSummary, reportLanguage);
   const partialBarLabel = meta.marketPhaseSummary?.isPartialBar === true
     ? getPartialBarLabel(reportLanguage)
@@ -304,6 +312,26 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
               <p className="mt-2 max-w-[62ch] whitespace-pre-wrap text-left text-[15px] leading-7 text-foreground">
                 {summary.analysisSummary || text.noAnalysisSummary}
               </p>
+              {patternRows.length > 0 ? (
+                <div className="mt-4 border-t border-border/60 pt-3 text-left">
+                  <span className="label-uppercase">{text.candlestickPatterns}</span>
+                  <ul className="mt-1 divide-y divide-border/50">
+                    {patternRows.map(({ patternId, name, confirmedDate, direction, label }) => (
+                      <li key={patternId} className="flex items-center gap-3 py-2 text-sm">
+                        <span className="min-w-0 flex-1 font-medium text-foreground">{name}</span>
+                        <time dateTime={confirmedDate} className="shrink-0 text-xs tabular-nums text-muted-text">
+                          {confirmedDate}
+                        </time>
+                        <span className={`shrink-0 whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium ${
+                          direction === 'bullish' ? 'bg-success/10 text-success' : 'bg-danger/10 text-danger'
+                        }`}>
+                          {label}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
               {details?.emptyNewsDisclosure ? (
                 <p
                   role="note"

@@ -111,6 +111,21 @@ If you explicitly set `--user` / Compose `user:`, or use read-only mounts, rootl
 
 ---
 
+### Deploy the published container image on Railway
+
+If a source build fails because a cache mount lacks an ID or the builder rejects `VOLUME` (#2835), deploy the published image to skip Dockerfile parsing. This path does not include unreleased source changes.
+
+1. Choose Docker Image when creating a [Railway service](https://docs.railway.com/services). Enter `ghcr.io/zhulinsen/daily_stock_analysis:latest`. Pin a verified image digest for production. Keep the service private during setup.
+2. Mount a [Railway Volume](https://docs.railway.com/volumes/reference) at `/app/data`. Set `DATABASE_PATH=/app/data/stock_analysis.db` and `ENV_FILE=/app/data/runtime.env`. Use one replica and start with `MAX_WORKERS=1` on small instances. Set `SCHEDULE_ENABLED=true` in the same service for scheduled runs to avoid multiple services writing to the same SQLite file.
+3. Set the health check path to `/health`. Railway's [custom start command](https://docs.railway.com/deployments/start-command) overrides the image entrypoint. This command expands the platform port and keeps the image's directory permission checks and privilege drop.
+
+   ```sh
+   /bin/sh -c 'exec /usr/local/bin/docker-entrypoint.sh python main.py --serve-only --host 0.0.0.0 --port "$PORT"'
+   ```
+
+4. Before enabling public access, use a private shell as the container's `dsa` user to edit `/app/data/runtime.env` on the volume. Preserve existing settings and ensure the file contains `ADMIN_AUTH_ENABLED=true`. Authentication reads this file directly. The platform variable alone has no effect. Restart the service and run `python -m src.auth reset_password` interactively as the same user. Verify that protected endpoints require authentication before adding a public domain.
+5. Check `/health`, sign in, and verify that history survives a restart. Before upgrading, back up the volume and record the image digest so that you can restore the matching data and image.
+
 ## Option 2: Direct Deployment
 
 ### 1. Install Python Environment
@@ -132,7 +147,9 @@ cd /opt/stock-analyzer
 pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 ```
 
-> **Zero Extra LLM SDK Dependencies**: OpenAI, Anthropic, Gemini, DeepSeek, Azure OpenAI/Foundry, Cohere, Vertex AI Express, Ollama, and arbitrary third-party relays run natively on `httpx` using only `requirements.txt`. Install `pip install google-auth` only if you use Google Vertex AI with GCP ADC / Service Account credentials; for AWS Bedrock / SageMaker, connect through an OpenAI-compatible endpoint or relay (`LLM_CHANNELS=custom`).
+> **LLM dependencies** — Installing `requirements.txt` enables native `httpx` access to OpenAI, Anthropic, Gemini, DeepSeek, Azure OpenAI/Foundry, Cohere, Vertex AI Express, Amazon Bedrock, Ollama and third-party relays. Run `pip install google-auth` if you use Google Vertex AI with GCP ADC or service account credentials.
+>
+> **AWS** — For direct Bedrock Runtime or Mantle access, set `AWS_REGION` and `AWS_BEARER_TOKEN_BEDROCK`. Install `botocore>=1.39` for IAM or streamed InvokeModel and Converse calls. To use IAM SigV4, omit the API key and set `BEDROCK_USE_AWS_CREDENTIALS=true`. SageMaker requires an OpenAI-compatible gateway via `LLM_CHANNELS=custom`.
 
 ### 3. Configure Environment Variables
 
@@ -416,9 +433,25 @@ Add these Secrets:
 | `BRAVE_API_KEYS` | Brave Search API Key | Optional |
 | `MINIMAX_API_KEYS` | MiniMax Coding Plan Web Search | Optional |
 | `TUSHARE_TOKEN` | Tushare Token | Optional |
+| `FINNHUB_API_KEY` | Finnhub US stock data source API key (for symbol lookup and supplementing existing US realtime quotes; daily candles require a compatible plan and automatically fall back to other enabled daily sources when unavailable) | Optional |
 | `GEMINI_MODEL` | Model name (default gemini-4-hydrogen) | Optional |
 
 > *Note: Configure at least one notification channel, multiple channels supported for simultaneous push
+
+##### Amazon Bedrock example
+
+The default workflow does not pass `AWS_REGION` or `AWS_BEARER_TOKEN_BEDROCK` to the analysis job. Use the existing `custom` channel. Save the Bedrock API key as a repository **Secret** named `LLM_CUSTOM_API_KEY`. Under **Variables**, add each of the following as a separate repository variable.
+
+```dotenv
+LLM_CHANNELS=custom
+LLM_CUSTOM_PROTOCOL=openai
+LLM_CUSTOM_API_SURFACE=responses
+LLM_CUSTOM_BASE_URL=https://bedrock-mantle.us-east-1.api.aws/v1
+LLM_CUSTOM_MODELS=bedrock_mantle/openai.gpt-5.4
+LITELLM_MODEL=bedrock_mantle/openai.gpt-5.4
+```
+
+This example uses Responses on Mantle. Choose a region and model available to your account and keep `LITELLM_MODEL` identical to the channel model. If you already use other channels, append `custom` to the `LLM_CHANNELS` list.
 
 #### 3. Verify Workflow File
 

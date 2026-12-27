@@ -2340,6 +2340,7 @@ describe('SettingsPage', () => {
       lastRunAt: '2026-06-21T17:00:00+08:00',
       lastSuccessAt: null,
       lastError: 'analysis failed',
+      lastWarning: 'Scheduled worker abc could not open or write log files.',
     });
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({
       activeCategory: 'system',
@@ -2391,6 +2392,7 @@ describe('SettingsPage', () => {
 
     expect(await screen.findByTestId('scheduler-last-success')).toHaveTextContent('-');
     expect(screen.getByTestId('scheduler-last-error')).toHaveTextContent('analysis failed');
+    expect(screen.getByTestId('scheduler-last-warning')).toHaveTextContent('Scheduled worker abc could not open or write log files.');
   });
 
   it('shows active runtime scheduler state even when saved schedule flag is false', async () => {

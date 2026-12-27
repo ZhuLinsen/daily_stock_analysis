@@ -27,6 +27,9 @@
 {% if one_sentence %}
 📌 **{{ one_sentence[:80] }}**
 {% endif %}
+{% if e.candlestick_evidence %}
+**{{ labels.candlestick_patterns_label }}**: {{ e.candlestick_evidence }}
+{% endif %}
 {% if e.empty_news_disclosure %}
 {{ e.empty_news_disclosure }}
 {% endif %}

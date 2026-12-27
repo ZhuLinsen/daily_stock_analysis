@@ -66,6 +66,8 @@ class MetricVM:
     label: str
     value: str
     tone: str = "neutral"  # up | down | warn | neutral
+    # Structured cells for rich layouts. Plain-text channels still consume value.
+    pattern_rows: Tuple[Tuple[str, str, str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -213,7 +215,13 @@ class DashboardReportViewModel:
 FundamentalsFn = Callable[[Any, Mapping[str, str]], Tuple[Sequence[MetricVM], Sequence[MetricVM], Sequence[str]]]
 
 _EMPTY = {"", "-", "—", "N/A", "n/a", "None", "null"}
-_NOTE_RE = re.compile(r"^(?P<price>[^（(]+?)\s*[（(](?P<note>.+)[)）]\s*$")
+# Only split trailing conditions after an explicit price. MA20 and 20日均线
+# are indicators, so keep their full instructions in the primary text.
+_LEVEL_PRICE_RE = re.compile(
+    r"(?:第[一二三四五\d]+目标|目标价?|止损价?|买入价?)?\s*"
+    r"[¥￥$]?\d+(?:\.\d+)?(?:\s*[-~～至–—]\s*[¥￥$]?\d+(?:\.\d+)?)?"
+    r"\s*(?:元|美元|港元)?(?:以上|以下|附近)?"
+)
 _SNIPER_KEYS = (
     ("ideal_buy", "ideal_buy_label", "buy"),
     ("secondary_buy", "secondary_buy_label", "secondary"),
@@ -279,11 +287,30 @@ def _format_pct(value: Any, signed: bool = True) -> Tuple[str, str]:
 
 
 def split_level_note(value: str) -> Tuple[str, str]:
-    """Split "23.30元（回踩MA5获得有效支撑）" into ("23.30元", "回踩MA5获得有效支撑")."""
-    match = _NOTE_RE.match(value or "")
-    if not match:
-        return value, ""
-    return match.group("price").strip(), match.group("note").strip()
+    """Strip one enclosing pair only when it surrounds the entire explanation."""
+    text = (value or "").strip()
+    start = None
+    depth = 0
+    for i, char in enumerate(text):
+        if char in "（(":
+            if start is None:
+                start = i
+            depth += 1
+        elif char in "）)" and start is not None:
+            depth -= 1
+            if depth:
+                continue
+            price = text[:start].strip()
+            inner = text[start + 1:i].strip()
+            if not price or not inner:
+                break
+            if i == len(text) - 1:
+                return price, inner
+            # Keep punctuation and all later conditions, including additional targets.
+            if _LEVEL_PRICE_RE.fullmatch(price):
+                return price, text[start:]
+            break
+    return value, ""
 
 
 def _metric(label: str, value: Any, tone: str = "neutral") -> Optional[MetricVM]:
@@ -341,7 +368,14 @@ def _build_attribution(signal_attr: Any, labels: Mapping[str, str]) -> Optional[
     )
 
 
-def _build_technicals(data_persp: Mapping[str, Any], labels: Mapping[str, str], lang: str) -> Tuple[MetricVM, ...]:
+def _build_technicals(
+    data_persp: Mapping[str, Any],
+    labels: Mapping[str, str],
+    lang: str,
+    candlestick_patterns: Any = None,
+) -> Tuple[MetricVM, ...]:
+    from src.services.candlestick_evidence import candlestick_display_rows, format_candlestick_evidence
+
     trend = _mapping(data_persp.get("trend_status"))
     price = _mapping(data_persp.get("price_position"))
     chip = _mapping(data_persp.get("chip_structure"))
@@ -361,6 +395,7 @@ def _build_technicals(data_persp: Mapping[str, Any], labels: Mapping[str, str], 
         )
     elif data_persp:
         chip_value = _text(get_chip_unavailable_reason(dict(data_persp), lang))
+    candlestick_text = format_candlestick_evidence(candlestick_patterns, lang)
     return _compact((
         _metric(labels.get("ma_alignment_label", "均线排列"), trend.get("ma_alignment")),
         _metric(labels.get("ma5_label", "MA5"), _format_number(price.get("ma5"))),
@@ -371,6 +406,11 @@ def _build_technicals(data_persp: Mapping[str, Any], labels: Mapping[str, str], 
         _metric(labels.get("support_level_label", "支撑位"), _format_number(price.get("support_level"))),
         _metric(labels.get("resistance_level_label", "压力位"), _format_number(price.get("resistance_level"))),
         _metric(labels.get("chip_label", "筹码"), chip_value),
+        MetricVM(
+            label=labels.get("candlestick_patterns_label", "近期 K 线形态"),
+            value=candlestick_text,
+            pattern_rows=tuple(candlestick_display_rows(candlestick_patterns, lang)),
+        ) if candlestick_text else None,
     ))
 
 
@@ -663,7 +703,12 @@ def build_stock_viewmodel(
         checklist=_build_checklist(battle.get("action_checklist"), labels),
         attribution=_build_attribution(dashboard.get("signal_attribution"), labels),
         snapshot_items=snapshot_items,
-        technicals=_build_technicals(data_persp, labels, lang),
+        technicals=_build_technicals(
+            data_persp,
+            labels,
+            lang,
+            candlestick_patterns=getattr(result, "candlestick_patterns", None),
+        ),
         news_items=_compact((
             _metric(labels.get("earnings_outlook_label", "业绩预期"), intel.get("earnings_outlook")),
             _metric(labels.get("sentiment_summary_label", "舆情情绪"), intel.get("sentiment_summary")),

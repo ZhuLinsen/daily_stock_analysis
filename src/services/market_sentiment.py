@@ -70,8 +70,8 @@ def snapshot_data(record: MarketSentimentSnapshot) -> dict:
 
 def _market_breadth(trade_date: date) -> tuple[dict, dict]:
     metrics = dict.fromkeys(_BREADTH_FIELDS)
-    # The upstream stats chain supplies live aggregates without a session date.
-    # Only use it within the requested local day, after the market has closed.
+    # Request fresh statistics within the target day, after the market has closed.
+    # Tencent also checks the provider timestamps of the quotes it aggregates.
     requested_at = get_market_now(MARKET)
     if requested_at.date() != trade_date or requested_at.time() < _MARKET_CLOSE:
         return metrics, {"status": "not_available_for_session"}
@@ -84,6 +84,13 @@ def _market_breadth(trade_date: date) -> tuple[dict, dict]:
     collected_at = get_market_now(MARKET)
     if collected_at.date() != trade_date or collected_at < requested_at or not stats:
         return metrics, {"status": "source_unavailable"}
+    provider = stats.get("provider")
+    coverage = stats.get("coverage")
+    if provider == "TencentFetcher" and (
+        not coverage or coverage.get("trade_date") != trade_date.isoformat()
+        or coverage.get("closing_quotes_verified") is not True
+    ):
+        return metrics, {"provider": provider, "status": "freshness_unverified"}
     counts = [stats.get(key) for key in ("up_count", "down_count", "flat_count")]
     if all(isinstance(n, Integral) and not isinstance(n, bool) and n >= 0 for n in counts) and sum(counts) > 0:
         metrics.update(zip(("advancing_count", "declining_count", "unchanged_count"), map(int, counts)))
@@ -92,13 +99,20 @@ def _market_breadth(trade_date: date) -> tuple[dict, dict]:
     if (isinstance(amount, Real) and not isinstance(amount, bool)
             and 0 < amount <= 1e10 and math.isfinite(amount)):
         metrics["turnover_yuan"] = float(amount) * 1e8
-    return metrics, {
-        "provider": stats.get("provider"),
-        "status": "available" if all(value is not None for value in metrics.values()) else "partial",
+    available = all(value is not None for value in metrics.values())
+    trace = {
+        "provider": provider,
+        "status": "available" if available else "partial",
         "requested_at": requested_at.isoformat(),
         "collected_at": collected_at.isoformat(),
         "session_date_verified": False,
     }
+    if coverage:
+        trace["coverage"] = coverage
+        trace["session_date_verified"] = coverage["trade_date"] == trade_date.isoformat()
+        if coverage["received"] < coverage["expected"]:
+            trace["status"] = "partial"
+    return metrics, trace
 
 
 def compute_snapshot(trade_date: date, previous_date: date) -> dict:

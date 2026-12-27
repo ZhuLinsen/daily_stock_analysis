@@ -9,7 +9,7 @@ import math
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, desc, or_, select
 
 from data_provider.base import canonical_stock_code, normalize_stock_code
 from src.config import get_config
@@ -18,9 +18,10 @@ from src.market_phase_summary import (
     extract_market_phase_summary,
     normalize_analysis_phase_bucket,
 )
-from src.repositories.backtest_repo import BacktestRepository
+from src.repositories.backtest_repo import MARKET_REVIEW_REPORT_TYPE, BacktestRepository
 from src.repositories.stock_repo import StockRepository
 from src.schemas.decision_action import build_action_fields
+from src.schemas.decision_scale import extract_decision_guardrail_reason
 from src.services.stock_code_utils import (
     normalize_code as normalize_backtest_code,
     resolve_daily_stock_identity,
@@ -114,9 +115,16 @@ class BacktestService:
         touched_codes: set[str] = set()
 
         results_to_save: List[BacktestResult] = []
+        expected_snapshots: Dict[int, Tuple[Optional[str], Optional[str], Optional[datetime]]] = {}
 
         for analysis in candidates:
             processed += 1
+            if getattr(analysis, "id", None) is not None:
+                expected_snapshots[int(analysis.id)] = (
+                    getattr(analysis, "code", None),
+                    getattr(analysis, "query_id", None),
+                    getattr(analysis, "created_at", None),
+                )
             normalized_code = self._normalize_summary_code(analysis.code)
             if normalized_code:
                 touched_codes.add(normalized_code)
@@ -240,43 +248,128 @@ class BacktestService:
                     )
                 )
 
-        saved = 0
-        if results_to_save:
-            saved = self.repo.save_results_batch(results_to_save, replace_existing=force)
-
-        has_matching_analysis = False
-        aligned_existing_result_dates = 0
-        aligned_codes: set[str] = set()
+        refreshed_results: List[BacktestResult] = []
+        refreshed_expected_snapshots: Dict[int, Tuple[Optional[str], Optional[str], Optional[datetime]]] = {}
+        refreshed_codes: set[str] = set()
+        refreshed_processed = 0
+        refreshed_completed = 0
+        refreshed_insufficient = 0
+        refreshed_errors = 0
         has_analysis_date_filter = analysis_date_from is not None or analysis_date_to is not None
-        if not force and has_analysis_date_filter:
-            aligned_existing_result_dates = self.repo.align_existing_result_dates(
+        if not force:
+            (
+                refreshed_results,
+                refreshed_expected_snapshots,
+                refreshed_codes,
+                refreshed_processed,
+                refreshed_completed,
+                refreshed_insufficient,
+                refreshed_errors,
+            ) = self._collect_legacy_incomplete_ohlc_refreshes(
                 code=query_code,
                 min_age_days=int(min_age_days),
+                analysis_date_from=analysis_date_from,
+                analysis_date_to=analysis_date_to,
+                limit=max(0, limit_int - processed),
+                eval_window_days=int(eval_window_days),
+                engine_version=str(engine_version),
+                eval_config=eval_config,
+                exclude_history_ids={int(a.id) for a in candidates if getattr(a, "id", None) is not None},
+            )
+            processed += refreshed_processed
+            completed += refreshed_completed
+            insufficient += refreshed_insufficient
+            errors += refreshed_errors
+            expected_snapshots.update(refreshed_expected_snapshots)
+
+        stale_overall = False
+        stale_codes: set[str] = set()
+        if not force:
+            stale_overall, stale_codes = self._find_stale_summary_targets(
+                code=query_code,
                 eval_window_days=int(eval_window_days),
                 engine_version=str(engine_version),
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
-                aligned_codes_out=aligned_codes,
             )
 
-        refreshed_incomplete_codes: set[str] = set()
-        if not force:
-            refreshed_incomplete_codes = self._refresh_legacy_incomplete_ohlc_results(
-                code=query_code,
-                eval_window_days=int(eval_window_days),
-                engine_version=str(engine_version),
-                eval_config=eval_config,
-            )
+        saved = 0
+        has_matching_analysis = False
+        aligned_existing_result_dates = 0
+        aligned_codes: set[str] = set()
+        needs_write_tx = bool(
+            results_to_save
+            or refreshed_results
+            or (not force and has_analysis_date_filter)
+            or stale_overall
+            or stale_codes
+        )
 
-        if saved or aligned_existing_result_dates or refreshed_incomplete_codes:
-            summary_codes = set(touched_codes) | aligned_codes | refreshed_incomplete_codes
-            if aligned_existing_result_dates and query_code:
-                summary_codes.add(query_code)
-            self._recompute_summaries(
-                touched_codes=sorted(summary_codes),
-                eval_window_days=int(eval_window_days),
-                engine_version=str(engine_version),
-            )
+        if needs_write_tx:
+            def _commit_all(active_session=None) -> Tuple[int, int]:
+                aligned_codes.clear()
+                local_saved = 0
+                session_kwargs = {"session": active_session} if active_session is not None else {}
+                if results_to_save:
+                    local_saved += self.repo.save_results_batch(
+                        results_to_save,
+                        replace_existing=force,
+                        expected_snapshots=expected_snapshots,
+                        **session_kwargs,
+                    )
+                local_aligned = 0
+                if not force and has_analysis_date_filter:
+                    local_aligned = self.repo.align_existing_result_dates(
+                        code=query_code,
+                        min_age_days=int(min_age_days),
+                        eval_window_days=int(eval_window_days),
+                        engine_version=str(engine_version),
+                        analysis_date_from=analysis_date_from,
+                        analysis_date_to=analysis_date_to,
+                        aligned_codes_out=aligned_codes,
+                        **session_kwargs,
+                    )
+                if refreshed_results:
+                    local_saved += self.repo.save_results_batch(
+                        refreshed_results,
+                        replace_existing=True,
+                        expected_snapshots=refreshed_expected_snapshots,
+                        **session_kwargs,
+                    )
+                if local_saved or local_aligned or stale_overall or stale_codes:
+                    summary_codes = set(touched_codes) | aligned_codes | refreshed_codes | stale_codes
+                    if local_aligned and query_code:
+                        summary_codes.add(query_code)
+                    prev_svc_session = getattr(self, "_active_write_session", None)
+                    prev_repo_session = getattr(self.repo, "_active_write_session", None)
+                    if active_session is not None:
+                        self._active_write_session = active_session
+                        self.repo._active_write_session = active_session
+                    try:
+                        self._recompute_summaries(
+                            touched_codes=sorted(summary_codes),
+                            eval_window_days=int(eval_window_days),
+                            engine_version=str(engine_version),
+                        )
+                    finally:
+                        self._active_write_session = prev_svc_session
+                        self.repo._active_write_session = prev_repo_session
+                return local_saved, local_aligned
+
+            db_manager = getattr(self, "db", None)
+            if db_manager is None:
+                saved, aligned_existing_result_dates = _commit_all(None)
+            elif hasattr(db_manager, "_run_write_transaction"):
+                saved, aligned_existing_result_dates = db_manager._run_write_transaction(
+                    "run_backtest_commit", _commit_all
+                )
+            elif hasattr(db_manager, "session_scope"):
+                with db_manager.session_scope() as session:
+                    saved, aligned_existing_result_dates = _commit_all(session)
+            else:
+                with db_manager.get_session() as session:
+                    saved, aligned_existing_result_dates = _commit_all(session)
+                    session.commit()
         if not force and processed == 0:
             has_matching_analysis = self._has_matching_analysis_for_run(
                 code=query_code,
@@ -301,6 +394,8 @@ class BacktestService:
             errors=errors,
             has_matching_analysis=has_matching_analysis,
             aligned_existing_result_dates=aligned_existing_result_dates,
+            refreshed_legacy_incomplete_ohlc=len(refreshed_results),
+            repaired_stale_summaries=bool((stale_overall or stale_codes) and saved == 0),
         )
 
         cache = getattr(self, "_sanitized_summary_cache", None)
@@ -616,6 +711,8 @@ class BacktestService:
         errors: int,
         has_matching_analysis: bool = False,
         aligned_existing_result_dates: int = 0,
+        refreshed_legacy_incomplete_ohlc: int = 0,
+        repaired_stale_summaries: bool = False,
     ) -> Dict[str, Any]:
         diagnostics: Dict[str, Any] = {
             "code": code,
@@ -627,6 +724,10 @@ class BacktestService:
         }
         if aligned_existing_result_dates:
             diagnostics["aligned_existing_result_dates"] = aligned_existing_result_dates
+        if refreshed_legacy_incomplete_ohlc:
+            diagnostics["refreshed_legacy_incomplete_ohlc"] = refreshed_legacy_incomplete_ohlc
+        if repaired_stale_summaries:
+            diagnostics["repaired_stale_summaries"] = True
 
         message: Optional[str] = None
         if processed == 0:
@@ -702,7 +803,18 @@ class BacktestService:
             **identity_kwargs,
         )
         items = []
-        for result, stock_name, trend_prediction, _created_at, context_snapshot, raw_result, report_type, analysis_sentiment_score in rows:
+        for row_tuple in rows:
+            (
+                result,
+                stock_name,
+                trend_prediction,
+                created_at,
+                context_snapshot,
+                raw_result,
+                report_type,
+                analysis_sentiment_score,
+            ) = row_tuple[:8]
+            analysis_query_id = row_tuple[8] if len(row_tuple) > 8 else None
             summary = extract_market_phase_summary(context_snapshot)
             items.append(
                 self._result_to_dict(
@@ -714,6 +826,8 @@ class BacktestService:
                     raw_result=raw_result,
                     report_type=report_type,
                     analysis_sentiment_score=analysis_sentiment_score,
+                    analysis_created_at=created_at,
+                    analysis_query_id=analysis_query_id,
                 )
             )
         return {"total": total, "page": page, "limit": limit, "items": items}
@@ -948,6 +1062,8 @@ class BacktestService:
                 Optional[str],
                 Optional[str],
                 Optional[int],
+                Optional[datetime],
+                Optional[str],
             ]
         ] = []
 
@@ -972,22 +1088,35 @@ class BacktestService:
             if scanned > self.MAX_DYNAMIC_SUMMARY_ROWS:
                 raise ValueError("Phase-filtered results match too many rows; narrow the analysis date range or stock code.")
             sql_offset += len(batch)
-            for (
-                result,
-                stock_name,
-                trend_prediction,
-                _created_at,
-                context_snapshot,
-                raw_result,
-                report_type,
-                analysis_sentiment_score,
-            ) in batch:
+            for row_tuple in batch:
+                (
+                    result,
+                    stock_name,
+                    trend_prediction,
+                    created_at,
+                    context_snapshot,
+                    raw_result,
+                    report_type,
+                    analysis_sentiment_score,
+                ) = row_tuple[:8]
+                analysis_query_id = row_tuple[8] if len(row_tuple) > 8 else None
                 summary = extract_market_phase_summary(context_snapshot)
                 bucket = self._phase_bucket_from_summary(summary)
                 if bucket != phase_bucket:
                     continue
                 if matched_total >= page_offset and len(page_rows) < limit:
-                    page_rows.append((result, stock_name, trend_prediction, summary, bucket, raw_result, report_type, analysis_sentiment_score))
+                    page_rows.append((
+                        result,
+                        stock_name,
+                        trend_prediction,
+                        summary,
+                        bucket,
+                        raw_result,
+                        report_type,
+                        analysis_sentiment_score,
+                        created_at,
+                        analysis_query_id,
+                    ))
                 matched_total += 1
             if len(batch) < batch_limit:
                 break
@@ -1002,8 +1131,21 @@ class BacktestService:
                 raw_result=raw_result,
                 report_type=report_type,
                 analysis_sentiment_score=analysis_sentiment_score,
+                analysis_created_at=created_at,
+                analysis_query_id=analysis_query_id,
             )
-            for result, stock_name, trend_prediction, summary, bucket, raw_result, report_type, analysis_sentiment_score in page_rows
+            for (
+                result,
+                stock_name,
+                trend_prediction,
+                summary,
+                bucket,
+                raw_result,
+                report_type,
+                analysis_sentiment_score,
+                created_at,
+                analysis_query_id,
+            ) in page_rows
         ]
         return {"total": matched_total, "page": page, "limit": limit, "items": items}
 
@@ -1077,50 +1219,188 @@ class BacktestService:
             logger.warning(f"Failed to backfill daily data ({refill_code}): {exc}")
 
     def _recompute_summaries(self, *, touched_codes: List[str], eval_window_days: int, engine_version: str) -> None:
-        with self.db.get_session() as session:
-            # overall
-            overall_rows = session.execute(
-                select(BacktestResult).where(
-                    and_(
-                        BacktestResult.eval_window_days == eval_window_days,
-                        BacktestResult.engine_version == engine_version,
-                    )
-                )
-            ).scalars().all()
-            overall_data = BacktestEngine.compute_summary(
-                results=overall_rows,
-                scope="overall",
-                code=OVERALL_SENTINEL_CODE,
-                eval_window_days=eval_window_days,
-                engine_version=engine_version,
-            )
-            overall_summary = self._build_summary_model(overall_data)
-            self.repo.upsert_summary(overall_summary)
-
-            for code in touched_codes:
-                normalized_code = self._normalize_summary_code(code)
-                if not normalized_code:
-                    continue
-
-                code_conditions = BacktestRepository._build_code_conditions(BacktestResult.code, normalized_code)
-                rows = session.execute(
+        def _run(active_session) -> None:
+            prev_repo_session = getattr(self.repo, "_active_write_session", None)
+            self.repo._active_write_session = active_session
+            try:
+                overall_rows = active_session.execute(
                     select(BacktestResult).where(
                         and_(
-                            *code_conditions,
                             BacktestResult.eval_window_days == eval_window_days,
                             BacktestResult.engine_version == engine_version,
                         )
                     )
                 ).scalars().all()
-                data = BacktestEngine.compute_summary(
-                    results=rows,
-                    scope="stock",
-                    code=normalized_code,
+                overall_data = BacktestEngine.compute_summary(
+                    results=overall_rows,
+                    scope="overall",
+                    code=OVERALL_SENTINEL_CODE,
                     eval_window_days=eval_window_days,
                     engine_version=engine_version,
                 )
-                summary = self._build_summary_model(data)
-                self.repo.upsert_summary(summary)
+                overall_summary = self._build_summary_model(overall_data)
+                overall_summary.computed_at = max(
+                    [datetime.now(), *[r.evaluated_at for r in overall_rows if r.evaluated_at is not None]]
+                )
+                self.repo.upsert_summary(overall_summary, session=active_session)
+
+                for code in touched_codes:
+                    normalized_code = self._normalize_summary_code(code)
+                    if not normalized_code:
+                        continue
+
+                    code_conditions = BacktestRepository._build_code_conditions(BacktestResult.code, normalized_code)
+                    rows = active_session.execute(
+                        select(BacktestResult).where(
+                            and_(
+                                *code_conditions,
+                                BacktestResult.eval_window_days == eval_window_days,
+                                BacktestResult.engine_version == engine_version,
+                            )
+                        )
+                    ).scalars().all()
+                    data = BacktestEngine.compute_summary(
+                        results=rows,
+                        scope="stock",
+                        code=normalized_code,
+                        eval_window_days=eval_window_days,
+                        engine_version=engine_version,
+                    )
+                    summary = self._build_summary_model(data)
+                    summary.computed_at = max(
+                        [datetime.now(), *[r.evaluated_at for r in rows if r.evaluated_at is not None]]
+                    )
+                    self.repo.upsert_summary(summary, session=active_session)
+            finally:
+                self.repo._active_write_session = prev_repo_session
+
+        active_session = getattr(self, "_active_write_session", None)
+        if active_session is not None:
+            _run(active_session)
+            return
+        if hasattr(self.db, "_run_write_transaction"):
+            self.db._run_write_transaction("recompute_backtest_summaries", _run)
+            return
+        with self.db.session_scope() as own_session:
+            _run(own_session)
+
+    def _find_stale_summary_targets(
+        self,
+        *,
+        code: Optional[str],
+        eval_window_days: int,
+        engine_version: str,
+        analysis_date_from: Optional[date],
+        analysis_date_to: Optional[date],
+    ) -> Tuple[bool, set[str]]:
+        if getattr(self, "db", None) is None:
+            return False, set()
+        with self.db.get_session() as session:
+            conditions = self.repo._build_result_conditions(
+                code=code,
+                eval_window_days=int(eval_window_days),
+                engine_version=str(engine_version),
+                analysis_date_from=analysis_date_from,
+                analysis_date_to=analysis_date_to,
+                days=None,
+            )
+            rows = session.execute(
+                select(BacktestResult.code, BacktestResult.evaluated_at).where(and_(*conditions))
+            ).all()
+            if not rows:
+                return False, set()
+
+            max_overall: Optional[datetime] = None
+            max_by_code: Dict[str, Optional[datetime]] = {}
+            for raw_code, evaluated_at in rows:
+                if evaluated_at is not None and (max_overall is None or evaluated_at > max_overall):
+                    max_overall = evaluated_at
+                norm_code = self._normalize_summary_code(raw_code)
+                if not norm_code:
+                    continue
+                prev = max_by_code.get(norm_code)
+                if norm_code not in max_by_code or (
+                    evaluated_at is not None and (prev is None or evaluated_at > prev)
+                ):
+                    max_by_code[norm_code] = evaluated_at
+
+            summaries = session.execute(
+                select(BacktestSummary).where(
+                    and_(
+                        BacktestSummary.eval_window_days == int(eval_window_days),
+                        BacktestSummary.engine_version == str(engine_version),
+                    )
+                )
+            ).scalars().all()
+
+        overall_summary = next((s for s in summaries if s.scope == "overall"), None)
+        stock_summaries: Dict[str, BacktestSummary] = {}
+        for s in summaries:
+            if s.scope == "stock":
+                norm = self._normalize_summary_code(s.code)
+                if norm:
+                    stock_summaries[norm] = s
+
+        stale_overall = (
+            overall_summary is None
+            or overall_summary.computed_at is None
+            or (max_overall is not None and max_overall > overall_summary.computed_at)
+        )
+        stale_codes: set[str] = set()
+        for norm_code, max_eval_at in max_by_code.items():
+            summary = stock_summaries.get(norm_code)
+            if (
+                summary is None
+                or summary.computed_at is None
+                or (max_eval_at is not None and max_eval_at > summary.computed_at)
+            ):
+                stale_codes.add(norm_code)
+        return stale_overall, stale_codes
+
+    @staticmethod
+    def _values_differ(old_val: Any, new_val: Any) -> bool:
+        if old_val is None and new_val is None:
+            return False
+        if old_val is None or new_val is None:
+            return True
+        if isinstance(old_val, bool) or isinstance(new_val, bool):
+            return bool(old_val) is not bool(new_val) if isinstance(old_val, bool) and isinstance(new_val, bool) else True
+        if isinstance(old_val, (int, float)) and isinstance(new_val, (int, float)):
+            old_f = float(old_val)
+            new_f = float(new_val)
+            if not math.isfinite(old_f) or not math.isfinite(new_f):
+                return True
+            return not math.isclose(old_f, new_f, rel_tol=1e-9, abs_tol=1e-6)
+        return old_val != new_val
+
+    @classmethod
+    def _backtest_result_differs(cls, existing: BacktestResult, evaluation: Dict[str, Any]) -> bool:
+        for attr in (
+            "eval_status",
+            "position_recommendation",
+            "start_price",
+            "end_close",
+            "max_high",
+            "min_low",
+            "stock_return_pct",
+            "direction_expected",
+            "direction_correct",
+            "outcome",
+            "stop_loss",
+            "take_profit",
+            "hit_stop_loss",
+            "hit_take_profit",
+            "first_hit",
+            "first_hit_date",
+            "first_hit_trading_days",
+            "simulated_entry_price",
+            "simulated_exit_price",
+            "simulated_exit_reason",
+            "simulated_return_pct",
+        ):
+            if cls._values_differ(getattr(existing, attr, None), evaluation.get(attr)):
+                return True
+        return False
 
     @staticmethod
     def _build_result_model(
@@ -1162,15 +1442,31 @@ class BacktestService:
             simulated_return_pct=evaluation.get("simulated_return_pct"),
         )
 
-    def _refresh_legacy_incomplete_ohlc_results(
+    def _collect_legacy_incomplete_ohlc_refreshes(
         self,
         *,
         code: Optional[str],
+        min_age_days: int,
+        analysis_date_from: Optional[date],
+        analysis_date_to: Optional[date],
+        limit: int,
         eval_window_days: int,
         engine_version: str,
         eval_config: EvaluationConfig,
-    ) -> set[str]:
-        """Re-evaluate legacy same-version completed exits whose forward OHLC has nulls/non-finites."""
+        exclude_history_ids: set[int],
+    ) -> Tuple[
+        List[BacktestResult],
+        Dict[int, Tuple[Optional[str], Optional[str], Optional[datetime]]],
+        set[str],
+        int,
+        int,
+        int,
+        int,
+    ]:
+        """Collect scoped, limit-respecting updates for legacy same-version results on incomplete OHLC windows."""
+        if limit <= 0 or getattr(self, "db", None) is None:
+            return [], {}, set(), 0, 0, 0, 0
+
         incomplete_norm_codes = {
             norm
             for norm in (
@@ -1182,52 +1478,57 @@ class BacktestService:
         if code:
             target_norm = self._normalize_summary_code(code)
             if not target_norm or target_norm not in incomplete_norm_codes:
-                return set()
+                return [], {}, set(), 0, 0, 0, 0
             incomplete_norm_codes = {target_norm}
         if not incomplete_norm_codes:
-            return set()
+            return [], {}, set(), 0, 0, 0, 0
 
+        cutoff_dt = datetime.now() - timedelta(days=int(min_age_days))
         with self.db.get_session() as session:
             conditions = [
                 BacktestResult.eval_window_days == int(eval_window_days),
                 BacktestResult.engine_version == str(engine_version),
-                BacktestResult.eval_status == "completed",
-                BacktestResult.position_recommendation == "long",
-                BacktestResult.simulated_exit_price.is_not(None),
-                or_(BacktestResult.stop_loss.is_not(None), BacktestResult.take_profit.is_not(None)),
-                or_(BacktestResult.first_hit.is_(None), BacktestResult.first_hit != "not_applicable"),
+                AnalysisHistory.created_at <= cutoff_dt,
+                or_(
+                    AnalysisHistory.report_type.is_(None),
+                    AnalysisHistory.report_type != MARKET_REVIEW_REPORT_TYPE,
+                ),
             ]
             if code:
                 conditions.extend(self.repo._build_code_conditions(BacktestResult.code, code))
-            candidate_results = list(
-                session.execute(select(BacktestResult).where(and_(*conditions))).scalars().all()
+            pairs = list(
+                session.execute(
+                    select(BacktestResult, AnalysisHistory)
+                    .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
+                    .where(and_(*conditions))
+                    .order_by(desc(AnalysisHistory.created_at), desc(AnalysisHistory.id))
+                ).all()
             )
-            matching_results = [
-                row
-                for row in candidate_results
-                if self._normalize_summary_code(row.code) in incomplete_norm_codes
-            ]
-            if not matching_results:
-                return set()
-            history_ids = [row.analysis_history_id for row in matching_results if row.analysis_history_id is not None]
-            if not history_ids:
-                return set()
-            histories_by_id = {
-                h.id: h
-                for h in session.execute(
-                    select(AnalysisHistory).where(AnalysisHistory.id.in_(history_ids))
-                ).scalars().all()
-            }
 
         refreshed_results: List[BacktestResult] = []
+        refreshed_expected_snapshots: Dict[int, Tuple[Optional[str], Optional[str], Optional[datetime]]] = {}
         refreshed_codes: set[str] = set()
-        for existing in matching_results:
-            analysis = histories_by_id.get(existing.analysis_history_id)
-            if analysis is None:
+        refreshed_processed = 0
+        refreshed_completed = 0
+        refreshed_insufficient = 0
+        refreshed_errors = 0
+
+        for existing, analysis in pairs:
+            if len(refreshed_results) >= limit:
+                break
+            if analysis is None or analysis.id in exclude_history_ids:
+                continue
+            normalized_code = self._normalize_summary_code(analysis.code)
+            if not normalized_code or normalized_code not in incomplete_norm_codes:
                 continue
             analysis_date = self._resolve_analysis_date(analysis)
             if analysis_date is None:
                 continue
+            if analysis_date_from is not None and analysis_date < analysis_date_from:
+                continue
+            if analysis_date_to is not None and analysis_date > analysis_date_to:
+                continue
+
             start_resolution = resolve_stock_daily_start(
                 stock_code=analysis.code,
                 context_snapshot=analysis.context_snapshot,
@@ -1246,7 +1547,7 @@ class BacktestService:
             )
             if daily_window is None or len(daily_window.forward_bars) < int(eval_window_days):
                 continue
-            bars = daily_window.forward_bars[: int(eval_window_days)]
+            bars = [daily_window.start_bar, *daily_window.forward_bars[: int(eval_window_days)]]
             has_incomplete_ohlc = any(
                 BacktestEngine._finite_optional_float(getattr(bar, attr, None)) is None
                 for bar in bars
@@ -1255,40 +1556,52 @@ class BacktestService:
             if not has_incomplete_ohlc:
                 continue
             start_close = BacktestEngine._finite_optional_float(getattr(daily_window.start_bar, "close", None))
-            if start_close is None:
-                continue
             evaluation = BacktestEngine.evaluate_single(
                 operation_advice=analysis.operation_advice,
                 analysis_date=daily_window.start_bar.date,
-                start_price=start_close,
+                start_price=start_close if start_close is not None else float("nan"),
                 forward_bars=daily_window.forward_bars,
                 stop_loss=analysis.stop_loss,
                 take_profit=analysis.take_profit,
                 config=eval_config,
             )
-            new_status = evaluation.get("eval_status")
-            downgraded = new_status == "error" or (
-                evaluation.get("first_hit") == "not_applicable"
-                and evaluation.get("simulated_exit_price") is None
-            )
-            if not downgraded:
+            if not self._backtest_result_differs(existing, evaluation):
                 continue
-            refreshed_results.append(
-                self._build_result_model(
-                    analysis=analysis,
-                    evaluation=evaluation,
-                    analysis_date=analysis_date,
-                    eval_window_days=int(eval_window_days),
-                    engine_version=str(engine_version),
-                )
-            )
-            normalized_code = self._normalize_summary_code(analysis.code)
-            if normalized_code:
-                refreshed_codes.add(normalized_code)
 
-        if refreshed_results:
-            self.repo.save_results_batch(refreshed_results, replace_existing=True)
-        return refreshed_codes
+            model = self._build_result_model(
+                analysis=analysis,
+                evaluation=evaluation,
+                analysis_date=analysis_date,
+                eval_window_days=int(eval_window_days),
+                engine_version=str(engine_version),
+            )
+            if existing.evaluated_at is not None:
+                model.evaluated_at = max(model.evaluated_at, existing.evaluated_at + timedelta(microseconds=1))
+            refreshed_results.append(model)
+            refreshed_expected_snapshots[int(analysis.id)] = (
+                getattr(analysis, "code", None),
+                getattr(analysis, "query_id", None),
+                getattr(analysis, "created_at", None),
+            )
+            refreshed_codes.add(normalized_code)
+            refreshed_processed += 1
+            new_status = evaluation.get("eval_status")
+            if new_status == "insufficient_data":
+                refreshed_insufficient += 1
+            elif new_status == "completed":
+                refreshed_completed += 1
+            else:
+                refreshed_errors += 1
+
+        return (
+            refreshed_results,
+            refreshed_expected_snapshots,
+            refreshed_codes,
+            refreshed_processed,
+            refreshed_completed,
+            refreshed_insufficient,
+            refreshed_errors,
+        )
 
     @staticmethod
     def _build_summary_model(summary_data: Dict[str, Any]) -> BacktestSummary:
@@ -1329,9 +1642,21 @@ class BacktestService:
         raw_result: Optional[Any] = None,
         report_type: Optional[str] = None,
         analysis_sentiment_score: Optional[int] = None,
+        analysis_created_at: Optional[datetime] = None,
+        analysis_query_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         parsed_raw_result = parse_json_field(raw_result)
         raw = parsed_raw_result if isinstance(parsed_raw_result, dict) else {}
+        serialized_analysis_created_at = (
+            analysis_created_at.astimezone().isoformat()
+            if isinstance(analysis_created_at, datetime)
+            else None
+        )
+        normalized_analysis_query_id = (
+            str(analysis_query_id).strip() or None
+            if analysis_query_id is not None
+            else None
+        )
         action_fields = build_action_fields(
             operation_advice=raw.get("operation_advice") or row.operation_advice,
             explicit_action=raw.get("action"),
@@ -1342,13 +1667,15 @@ class BacktestService:
                 if raw.get("sentiment_score") is not None
                 else analysis_sentiment_score
             ),
-            guardrail_reason=raw.get("guardrail_reason") or raw.get("downgrade_reason"),
+            guardrail_reason=extract_decision_guardrail_reason(raw),
             align_with_score=True,
         )
         finite = BacktestEngine._finite_optional_float
         stock_return_pct = finite(row.stock_return_pct)
         return {
             "analysis_history_id": row.analysis_history_id,
+            "analysis_query_id": normalized_analysis_query_id,
+            "analysis_created_at": serialized_analysis_created_at,
             "code": row.code,
             "stock_name": stock_name,
             "analysis_date": row.analysis_date.isoformat() if row.analysis_date else None,

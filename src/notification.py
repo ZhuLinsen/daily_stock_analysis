@@ -1169,16 +1169,10 @@ class NotificationService(
             # 创建回复客户端
             reply_client = FeishuReplyClient(app_id, app_secret)
 
+            # 整表交给回复客户端，转换成带列名的文本后再按卡片大小分页。
+            content = strip_hidden_markdown_metadata(content).strip()
             if viewmodel is not None and self._supports_viewmodel_kwarg(reply_client.send_to_chat):
                 return reply_client.send_to_chat(chat_id, content, viewmodel=viewmodel)
-
-            # 飞书文本消息有长度限制，需要分批发送
-            max_bytes = getattr(config, 'feishu_max_bytes', 20000)
-            content = strip_hidden_markdown_metadata(content).strip()
-            content_bytes = len(content.encode('utf-8'))
-
-            if content_bytes > max_bytes:
-                return self._send_feishu_stream_chunked(reply_client, chat_id, content, max_bytes)
 
             return reply_client.send_to_chat(chat_id, content)
 
@@ -1188,75 +1182,6 @@ class NotificationService(
         except Exception as e:
             logger.error(f"Feishu Stream reply exception: {e}")
             return False
-
-    def _send_feishu_stream_chunked(
-        self,
-        reply_client,
-        chat_id: str,
-        content: str,
-        max_bytes: int
-    ) -> bool:
-        """
-        分批发送长消息到飞书（Stream 模式）
-
-        Args:
-            reply_client: FeishuReplyClient 实例
-            chat_id: 飞书会话 ID
-            content: 完整消息内容
-            max_bytes: 单条消息最大字节数
-
-        Returns:
-            是否全部发送成功
-        """
-        import time
-
-        def get_bytes(s: str) -> int:
-            return len(s.encode('utf-8'))
-
-        # 按段落或分隔线分割
-        if "\n---\n" in content:
-            sections = content.split("\n---\n")
-            separator = "\n---\n"
-        elif "\n### " in content:
-            parts = content.split("\n### ")
-            sections = [parts[0]] + [f"### {p}" for p in parts[1:]]
-            separator = "\n"
-        else:
-            # 按行分割
-            sections = content.split("\n")
-            separator = "\n"
-
-        chunks = []
-        current_chunk = []
-        current_bytes = 0
-        separator_bytes = get_bytes(separator)
-
-        for section in sections:
-            section_bytes = get_bytes(section) + separator_bytes
-
-            if current_bytes + section_bytes > max_bytes:
-                if current_chunk:
-                    chunks.append(separator.join(current_chunk))
-                current_chunk = [section]
-                current_bytes = section_bytes
-            else:
-                current_chunk.append(section)
-                current_bytes += section_bytes
-
-        if current_chunk:
-            chunks.append(separator.join(current_chunk))
-
-        # 发送每个分块
-        success = True
-        for i, chunk in enumerate(chunks):
-            if i > 0:
-                time.sleep(0.5)  # 避免请求过快
-
-            if not reply_client.send_to_chat(chat_id, chunk):
-                success = False
-                logger.error(f"Feishu Stream chunk {i+1}/{len(chunks)} send failed")
-
-        return success
 
     def generate_daily_report(
         self,
@@ -1389,6 +1314,9 @@ class NotificationService(
                     tech_lines.append(f"**量能**：{result.volume_analysis}")
                 if hasattr(result, 'pattern_analysis') and result.pattern_analysis:
                     tech_lines.append(f"**形态**：{result.pattern_analysis}")
+                candlestick_text = self._format_candlestick_evidence(result, report_language)
+                if candlestick_text:
+                    tech_lines.append(f"**{labels['candlestick_patterns_label']}**：{candlestick_text}")
                 if tech_lines:
                     report_lines.extend([
                         "#### 📊 技术面分析",
@@ -1775,6 +1703,7 @@ class NotificationService(
                     ])
 
                 self._append_market_snapshot(report_lines, result)
+                self._append_candlestick_evidence(report_lines, result, report_language)
 
                 # ========== 数据透视 ==========
                 data_persp = dashboard.get('data_perspective') if isinstance(dashboard, dict) else None
@@ -2055,6 +1984,10 @@ class NotificationService(
                 one_sentence = str(raw_one_sentence) if raw_one_sentence else ""
                 if one_sentence:
                     lines.append(f"📌 **{one_sentence[:80]}**")
+                    lines.append("")
+                candlestick_text = self._format_candlestick_evidence(result, report_language)
+                if candlestick_text:
+                    lines.append(f"**{labels['candlestick_patterns_label']}**: {candlestick_text}")
                     lines.append("")
                 # 重要信息区（舆情+基本面）
                 info_lines = []
@@ -2357,6 +2290,7 @@ class NotificationService(
             lines.extend([excerpt, ""])
 
         self._append_market_snapshot(lines, result)
+        self._append_candlestick_evidence(lines, result, report_language)
 
         # 核心决策（一句话）
         raw_one_sentence = core.get('one_sentence', result.analysis_summary) if core else result.analysis_summary
@@ -2499,6 +2433,31 @@ class NotificationService(
         if not mapping:
             return raw_source
         return mapping.get(normalize_report_language(language), mapping.get("en", raw_source))
+
+    @staticmethod
+    def _format_candlestick_evidence(result: AnalysisResult, report_language: Optional[str]) -> str:
+        from src.services.candlestick_evidence import format_candlestick_evidence
+
+        return format_candlestick_evidence(
+            getattr(result, "candlestick_patterns", None),
+            report_language,
+        )
+
+    def _append_candlestick_evidence(
+        self,
+        lines: List[str],
+        result: AnalysisResult,
+        report_language: Optional[str] = None,
+    ) -> None:
+        lang = report_language or self._get_report_language(result)
+        text = self._format_candlestick_evidence(result, lang)
+        if not text:
+            return
+        labels = get_report_labels(lang)
+        lines.extend([
+            f"**{labels['candlestick_patterns_label']}**: {text}",
+            "",
+        ])
 
     def _append_market_snapshot(self, lines: List[str], result: AnalysisResult) -> None:
         snapshot = getattr(result, 'market_snapshot', None)

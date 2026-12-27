@@ -1,5 +1,6 @@
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -9,9 +10,21 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def _entrypoint_shell() -> str:
+    # Git for Windows' bin/sh.exe launcher prepends system tools to PATH.
+    # Run its shell directly so the test doubles for id, chown and uname win.
+    if os.name == "nt":
+        git = shutil.which("git")
+        if git:
+            shell = Path(git).resolve().parents[1] / "usr" / "bin" / "sh.exe"
+            if shell.is_file():
+                return str(shell)
+    return "sh"
+
+
 def test_docker_entrypoint_has_valid_shell_syntax() -> None:
     subprocess.run(
-        ["sh", "-n", str(REPO_ROOT / "docker" / "entrypoint.sh")],
+        [_entrypoint_shell(), "-n", str(REPO_ROOT / "docker" / "entrypoint.sh")],
         check=True,
     )
 
@@ -124,7 +137,7 @@ def test_documented_compose_exec_commands_run_as_dsa() -> None:
 
 def _write_fake_command(fakebin: Path, name: str, body: str) -> None:
     command = fakebin / name
-    command.write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+    command.write_text(f"#!/bin/sh\n{body}", encoding="utf-8", newline="\n")
     command.chmod(0o755)
 
 
@@ -139,6 +152,8 @@ def _prepare_fake_entrypoint_tools(tmp_path: Path, find_body: str) -> tuple[Path
         "id",
         'if [ "${1:-}" = "-u" ]; then printf "0\\n"; else printf "0\\n"; fi\n',
     )
+    # The gosu stub uses exec, which needs an executable even for a no-op.
+    _write_fake_command(fakebin, "entrypoint-ok", "exit 0\n")
     _write_fake_command(fakebin, "mkdir", "exit 0\n")
     _write_fake_command(fakebin, "find", find_body)
     _write_fake_command(
@@ -174,13 +189,13 @@ def _run_entrypoint_with_fake_tools(
     chown_exit: int,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
-    env["PATH"] = f"{fakebin}:{env['PATH']}"
+    env["PATH"] = f"{fakebin}{os.pathsep}{env['PATH']}"
     env["FAKE_LOG_DIR"] = str(log_dir)
     env["GOSU_WRITE_EXIT"] = str(gosu_write_exit)
     env["CHOWN_EXIT"] = str(chown_exit)
 
     return subprocess.run(
-        ["sh", str(REPO_ROOT / "docker" / "entrypoint.sh"), "true"],
+        [_entrypoint_shell(), str(REPO_ROOT / "docker" / "entrypoint.sh"), "entrypoint-ok"],
         check=True,
         capture_output=True,
         text=True,
@@ -251,16 +266,11 @@ def test_docker_entrypoint_defaults_openblas_coretype_on_arm64_only(tmp_path: Pa
         "id",
         'printf "%s\\n" "${FAKE_UID:-0}"\n',
     )
-    probe = fakebin / "print-openblas"
-    probe.write_text(
-        '#!/bin/sh\nprintf "%s" "${OPENBLAS_CORETYPE-<unset>}"\n',
-        encoding="utf-8",
-    )
-    probe.chmod(0o755)
+    _write_fake_command(fakebin, "print-openblas", 'printf "%s" "${OPENBLAS_CORETYPE-<unset>}"\n')
 
     def run_probe(arch: str, uid: str = "0", preset: str | None = None) -> str:
         env = os.environ.copy()
-        env["PATH"] = f"{fakebin}:{env['PATH']}"
+        env["PATH"] = f"{fakebin}{os.pathsep}{env['PATH']}"
         env["FAKE_LOG_DIR"] = str(log_dir)
         env["GOSU_WRITE_EXIT"] = "0"
         env["CHOWN_EXIT"] = "0"
@@ -271,7 +281,7 @@ def test_docker_entrypoint_defaults_openblas_coretype_on_arm64_only(tmp_path: Pa
         else:
             env["OPENBLAS_CORETYPE"] = preset
         proc = subprocess.run(
-            ["sh", str(REPO_ROOT / "docker" / "entrypoint.sh"), "print-openblas"],
+            [_entrypoint_shell(), str(REPO_ROOT / "docker" / "entrypoint.sh"), "print-openblas"],
             check=True,
             capture_output=True,
             text=True,

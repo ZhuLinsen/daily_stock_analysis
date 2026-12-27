@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 # Derived from AlphaSift revision 9f522747caafd3c0b1ddb7e14d5cf44c8580b6cf.
+# US screening additions adapted from AlphaSift revision 21814f836af34237818c58c559a002e29dec640d.
 # Licensed under Apache-2.0 and modified for daily_stock_analysis.
 """Independent risk overlay for shortlisted picks."""
 
@@ -97,6 +98,19 @@ def apply_portfolio_overlay(
     portfolio_profile = profile or {}
     max_same_sector = max(int(portfolio_profile.get("max_same_bucket", max_same_sector)), 1)
     penalty_step = max(float(portfolio_profile.get("concentration_penalty", concentration_penalty)), 0.0)
+    if portfolio_profile.get("mode") == "hard_cap":
+        # Use the snapshot sector first so model-generated aliases cannot bypass the cap.
+        counts: dict[str, int] = {}
+        selected = []
+        for pick in sorted(picks, key=lambda item: item.final_score, reverse=True):
+            sector = str(pick.industry or pick.llm_sector or "").strip().casefold()
+            if sector and counts.get(sector, 0) >= max_same_sector:
+                continue
+            counts[sector] = counts.get(sector, 0) + 1
+            pick.rank = len(selected) + 1
+            selected.append(pick)
+        removed = len(picks) - len(selected)
+        return selected, [f"Sector cap {max_same_sector}: excluded {removed} candidates"] if removed else []
     if penalty_step == 0:
         return picks, []
 

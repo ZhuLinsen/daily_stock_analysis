@@ -399,4 +399,49 @@ describe('screeningApi', () => {
     expect(result.result?.dailyEnrichCount).toBe(4);
     expect(result.result?.postAnalyzers).toEqual(['scorecard']);
   });
+
+  it('maps supportedMarkets and US snapshotMeta fields in camelCase', async () => {
+    get.mockResolvedValueOnce({
+      data: {
+        enabled: true,
+        available: true,
+        strategy_count: 11,
+        supported_markets: ['cn', 'us'],
+      },
+    });
+    const status = await screeningApi.getStatus();
+    expect(status.supportedMarkets).toEqual(['cn', 'us']);
+
+    get.mockResolvedValueOnce({
+      data: {
+        task_id: 'screen-task-us',
+        status: 'completed',
+        progress: 100,
+        result: {
+          enabled: true,
+          market: 'us',
+          strategy: 'us_liquid_momentum',
+          snapshot_source: 'yfinance',
+          snapshot_meta: {
+            market: 'us',
+            provider: 'yfinance',
+            as_of: '2026-12-10',
+            currency: 'USD',
+            universe_source: 'default',
+            requested_count: 49,
+            received_count: 47,
+            cache_used: false,
+            stale: false,
+          },
+          candidates: [],
+          candidate_count: 0,
+        },
+      },
+    });
+    const task = await screeningApi.getScreenTask('screen-task-us');
+    expect(task.result?.snapshotSource).toBe('yfinance');
+    expect(task.result?.snapshotMeta?.asOf).toBe('2026-12-10');
+    expect(task.result?.snapshotMeta?.receivedCount).toBe(47);
+    expect(task.result?.snapshotMeta?.requestedCount).toBe(49);
+  });
 });

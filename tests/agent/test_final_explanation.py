@@ -277,3 +277,39 @@ def test_final_explanation_excludes_invalid_runtime_facts_instead_of_forging_neu
         "type": "insufficient_opinions",
         "agents": [],
     }
+
+
+def test_final_explanation_is_byte_identical_with_or_without_runtime_tool_failures():
+    import json
+    from dataclasses import replace
+    from src.agent.tool_semantics import ToolFailureFact, TrustedModelHintCode
+
+    base_facts = _facts()
+    with_failures = replace(
+        base_facts,
+        tool_failures=(
+            ToolFailureFact(
+                tool_name="get_realtime_quote",
+                error_type="timeout",
+                data_impact="blocking",
+                affected_fields=("quote",),
+                trusted_model_hint_code=TrustedModelHintCode.DO_NOT_INFER_INTRADAY_TREND.value,
+            ),
+        ),
+    )
+
+    payload_without = build_pipeline_final_explanation(
+        runtime_facts=base_facts,
+        pipeline_start_signal="hold",
+        pipeline_start_action="hold",
+        final_action="hold",
+    )
+    payload_with = build_pipeline_final_explanation(
+        runtime_facts=with_failures,
+        pipeline_start_signal="hold",
+        pipeline_start_action="hold",
+        final_action="hold",
+    )
+
+    assert json.dumps(payload_with, sort_keys=True) == json.dumps(payload_without, sort_keys=True)
+    assert "tool_failures" not in payload_with

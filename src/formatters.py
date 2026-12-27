@@ -7,6 +7,7 @@
 提供各种内容格式化工具函数，用于将通用格式转换为平台特定格式。
 """
 
+from dataclasses import dataclass
 import html as _html
 from html.parser import HTMLParser
 import re
@@ -200,12 +201,12 @@ class _EmailHtmlEnhancer(HTMLParser):
     """
 
     _TAG_INLINE_STYLES: Dict[str, str] = {
-        "h1": "font-size:20px;color:#0f172a;border-bottom:2px solid #2563eb;padding-bottom:6px;margin:0 0 12px",
-        "h2": "font-size:17px;color:#0f172a;border-bottom:1px solid #e2e8f0;padding-bottom:5px;margin:20px 0 10px",
-        "h3": "font-size:15px;color:#1e293b;border-left:3px solid #2563eb;padding-left:8px;margin:16px 0 8px",
-        "blockquote": "margin:10px 0;padding:8px 12px;background:#f8fafc;border-left:3px solid #2563eb;color:#334155",
+        "h1": "font-size:20px;border-bottom:2px solid #2563eb;padding-bottom:6px;margin:0 0 12px",
+        "h2": "font-size:17px;border-bottom:1px solid #e2e8f0;padding-bottom:5px;margin:20px 0 10px",
+        "h3": "font-size:15px;border-left:3px solid #2563eb;padding-left:8px;margin:16px 0 8px",
+        "blockquote": "margin:10px 0;padding:8px 12px;border-left:3px solid #2563eb",
         "hr": "border:none;border-top:1px solid #e2e8f0;margin:16px 0",
-        "pre": "margin:10px 0;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;overflow-x:auto",
+        "pre": "margin:10px 0;padding:10px 12px;border:1px solid #e2e8f0;overflow-x:auto",
     }
 
     def __init__(self) -> None:
@@ -403,6 +404,23 @@ def _enhance_email_html(raw_html: str) -> str:
     return parser.get_html()
 
 
+def email_dark_mode_css(rules: Dict[str, str], *, include_outlook: bool = True) -> str:
+    """Apply the same palette to dark-mode media queries and Outlook's message wrapper."""
+    media = []
+    outlook = []
+    for selectors, style in rules.items():
+        media.append(f"{selectors}{{{style}}}")
+        if not include_outlook:
+            continue
+        scoped = ",".join(
+            f"[{attr}] {selector}"
+            for attr in ("data-ogsc", "data-ogsb")
+            for selector in selectors.split(",")
+        )
+        outlook.append(f"{scoped}{{{style}}}")
+    return "@media (prefers-color-scheme: dark){" + "".join(media) + "}" + "".join(outlook)
+
+
 def markdown_to_html_document(markdown_text: str) -> str:
     """
     Convert Markdown to a complete HTML document (for email, AstrBot, etc.).
@@ -426,22 +444,22 @@ def markdown_to_html_document(markdown_text: str) -> str:
 
     css_style = (
         f"body{{margin:0;padding:16px 10px;background:#f1f5f9;color:#1e293b;font-family:{_EMAIL_FONT_STACK};font-size:14px;line-height:1.6;-webkit-text-size-adjust:100%}}"
-        ".dsa-report-card{max-width:740px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:20px 22px;box-sizing:border-box}"
-        "h1{font-size:20px;line-height:1.35;font-weight:700;color:#0f172a;border-bottom:2px solid #2563eb;padding-bottom:6px;margin:0 0 12px}"
-        "h2{font-size:17px;line-height:1.4;font-weight:700;color:#0f172a;border-bottom:1px solid #e2e8f0;padding-bottom:5px;margin:20px 0 10px}"
-        "h3{font-size:15px;line-height:1.4;font-weight:600;color:#1e293b;border-left:3px solid #2563eb;padding-left:8px;margin:16px 0 8px}"
-        "h4{font-size:14px;font-weight:600;color:#334155;margin:12px 0 6px}"
+        ".dsa-report-card{max-width:740px;margin:0 auto;background:#fff;color:#1e293b;border:1px solid #e2e8f0;border-radius:10px;padding:20px 22px;box-sizing:border-box}"
+        "h1{font-size:20px;line-height:1.35;font-weight:700;border-bottom:2px solid #2563eb;padding-bottom:6px;margin:0 0 12px}"
+        "h2{font-size:17px;line-height:1.4;font-weight:700;border-bottom:1px solid #e2e8f0;padding-bottom:5px;margin:20px 0 10px}"
+        "h3{font-size:15px;line-height:1.4;font-weight:600;border-left:3px solid #2563eb;padding-left:8px;margin:16px 0 8px}"
+        "h4{font-size:14px;font-weight:600;margin:12px 0 6px}"
         "p{margin:0 0 10px;line-height:1.65}ul,ol{margin:4px 0 10px;padding-left:20px}li{margin:3px 0;line-height:1.6}"
-        "strong{color:#0f172a;font-weight:600}a{color:#2563eb;text-decoration:none}"
-        "blockquote{margin:10px 0;padding:8px 12px;background:#f8fafc;border-left:3px solid #2563eb;border-radius:0 6px 6px 0;color:#334155;font-size:13.5px}"
-        f"code{{padding:2px 5px;font-size:88%;background:#f1f5f9;color:#0f172a;border-radius:4px;font-family:{_EMAIL_MONO_STACK}}}"
+        "strong{font-weight:600}a{color:#1d4ed8;text-decoration:none}"
+        "blockquote{margin:10px 0;padding:8px 12px;background:#f8fafc;border-left:3px solid #2563eb;border-radius:0 6px 6px 0;font-size:13.5px}"
+        f"code{{padding:2px 5px;font-size:88%;background:#f1f5f9;border-radius:4px;font-family:{_EMAIL_MONO_STACK}}}"
         f"pre{{margin:10px 0;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;overflow-x:auto;font-family:{_EMAIL_MONO_STACK};font-size:12.5px;line-height:1.45}}"
         "pre code{padding:0;background:none}hr{border:none;border-top:1px solid #e2e8f0;margin:16px 0}"
         ".dsa-table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;margin:12px 0;border:1px solid #e2e8f0;border-radius:8px;background:#fff}"
         ".dsa-table{border-collapse:collapse;table-layout:auto;font-size:13px;line-height:1.45;margin:0}"
         ".dsa-table-wide{width:max-content;min-width:100%}.dsa-table-narrow{width:100%}"
-        ".dsa-table th{background:#f8fafc;color:#334155;font-weight:600;padding:7px 10px;border-bottom:1px solid #cbd5e1;text-align:left;white-space:nowrap;word-break:keep-all;overflow-wrap:normal}"
-        ".dsa-table td{padding:7px 10px;border-bottom:1px solid #e2e8f0;color:#1e293b;text-align:left;font-variant-numeric:tabular-nums}"
+        ".dsa-table th{background:#f8fafc;font-weight:600;padding:7px 10px;border-bottom:1px solid #cbd5e1;text-align:left;white-space:nowrap;word-break:keep-all;overflow-wrap:normal}"
+        ".dsa-table td{padding:7px 10px;border-bottom:1px solid #e2e8f0;text-align:left;font-variant-numeric:tabular-nums}"
         ".dsa-table tbody tr:nth-child(even) td{background:#f8fafc}.dsa-table tr:hover td{background:#f1f5f9}"
         "@media only screen and (max-width:600px){"
         "body{padding:8px 6px!important;font-size:14px!important}"
@@ -450,15 +468,25 @@ def markdown_to_html_document(markdown_text: str) -> str:
         ".dsa-table{font-size:12px!important}.dsa-table th,.dsa-table td{padding:6px 8px!important}}"
     )
 
+    css_style += email_dark_mode_css({
+        "body": "background:#0f172a;color:#f1f5f9",
+        ".dsa-report-card,.dsa-table-wrap": "background:#1e293b;color:#f1f5f9;border-color:#475569",
+        "blockquote,pre,code,.dsa-table th,.dsa-table tbody tr:nth-child(even) td,.dsa-table tr:hover td":
+            "background:#334155;color:#f1f5f9",
+        "a": "color:#93c5fd",
+    })
+
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<meta name="supported-color-schemes" content="light dark">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <style>{css_style}</style>
 </head>
-<body style="margin:0;padding:16px 10px;background-color:#f1f5f9;color:#1e293b;font-family:{_EMAIL_FONT_STACK};font-size:14px;line-height:1.6;-webkit-text-size-adjust:100%;">
-<div class="dsa-report-card" style="max-width:740px;margin:0 auto;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:10px;padding:20px 22px;box-sizing:border-box;">
+<body style="margin:0;padding:16px 10px;font-family:{_EMAIL_FONT_STACK};font-size:14px;line-height:1.6;-webkit-text-size-adjust:100%;">
+<div class="dsa-report-card" style="max-width:740px;margin:0 auto;border:1px solid #e2e8f0;border-radius:10px;padding:20px 22px;box-sizing:border-box;">
 {html_content}
 </div>
 </body>
@@ -791,7 +819,13 @@ def _format_two_column_table_row(header: List[str], row: List[str]) -> str:
     return f"{key}：{value}"
 
 
-def _flush_table_as_key_value_rows(buffer: List[str], output: List[str], *, bullet: str) -> None:
+def _flush_table_as_key_value_rows(
+    buffer: List[str],
+    output: List[str],
+    *,
+    bullet: str,
+    group_wide_rows: bool = False,
+) -> None:
     if not buffer:
         return
 
@@ -843,14 +877,20 @@ def _flush_table_as_key_value_rows(buffer: List[str], output: List[str], *, bull
                 metric_items.append(f"{key} {val}")
 
             groups = [metric_items[i:i + 4] for i in range(0, len(metric_items), 4)]
+            record_lines: List[str] = []
             if use_title_header:
-                output.append(f"{bullet} **{first_cell}**")
+                record_lines.append(f"{bullet} **{first_cell}**")
                 for grp in groups:
-                    output.append("  " + " · ".join(grp))
+                    record_lines.append("  " + " · ".join(grp))
             elif groups:
-                output.append(f"{bullet} " + " · ".join(groups[0]))
+                record_lines.append(f"{bullet} " + " · ".join(groups[0]))
                 for grp in groups[1:]:
-                    output.append("  " + " · ".join(grp))
+                    record_lines.append("  " + " · ".join(grp))
+            if record_lines:
+                if group_wide_rows:
+                    output.append("\n".join(record_lines))
+                else:
+                    output.extend(record_lines)
             continue
 
         pairs = []
@@ -1332,45 +1372,439 @@ def slice_at_max_bytes(text: str, max_bytes: int) -> tuple[str, str]:
     return truncated, text[len(truncated):]
 
 
-def _format_feishu_markdown_unprotected(content: str) -> str:
-    lines = []
-    table_buffer: List[str] = []
+def _parse_commonmark_fence_line(line: str) -> Tuple[str, int, bool]:
+    """Return ``(fence_char, fence_len, is_closing)`` for a CommonMark fence line.
 
-    for raw_line in content.splitlines():
+    Matches 0-3 leading ASCII spaces followed by 3+ backticks or 3+ tildes.
+    Backtick opening fences cannot contain backticks in their info string.
+    Closing fences allow only optional spaces/tabs after the fence run.
+    Returns ``("", 0, False)`` when ``line`` is not a fence line.
+    """
+    lead = len(line) - len(line.lstrip(" "))
+    if lead > 3 or lead >= len(line):
+        return "", 0, False
+    ch = line[lead]
+    if ch not in ("`", "~"):
+        return "", 0, False
+    rest = line[lead:]
+    fence_len = len(rest) - len(rest.lstrip(ch))
+    if fence_len < 3:
+        return "", 0, False
+    info = rest[fence_len:]
+    if ch == "`" and "`" in info:
+        return "", 0, False
+    is_closing = not info.strip(" \t")
+    return ch, fence_len, is_closing
+
+
+@dataclass(frozen=True)
+class FeishuMarkdownNode:
+    """Hierarchical section/block node over formatted Feishu Markdown."""
+
+    sep: str
+    text: str
+    children: Tuple["FeishuMarkdownNode", ...] = ()
+
+
+def _format_feishu_markdown_tagged_entries_unprotected(
+    raw_lines: List[str],
+    *,
+    group_wide_rows: bool = False,
+) -> List[Tuple[str, str, int]]:
+    tagged: List[Tuple[str, str, int]] = []
+    table_buffer: List[str] = []
+    para_line_count = 0
+    first_para_tag_idx: Optional[int] = None
+
+    def _reset_para() -> None:
+        nonlocal para_line_count, first_para_tag_idx
+        para_line_count = 0
+        first_para_tag_idx = None
+
+    def _flush_table() -> None:
+        nonlocal table_buffer
+        if not table_buffer:
+            return
+        table_entries: List[str] = []
+        _flush_table_as_key_value_rows(
+            table_buffer, table_entries, bullet="•", group_wide_rows=group_wide_rows,
+        )
+        for item in table_entries:
+            tagged.append((item, "leaf", 0))
+        table_buffer = []
+        _reset_para()
+
+    for raw_line in raw_lines:
         line = raw_line.rstrip()
+        stripped = line.strip()
 
         # 处理表格行
-        if line.strip().startswith('|'):
+        if stripped.startswith('|'):
             table_buffer.append(line)
+            _reset_para()
             continue
 
         # 刷新表格缓冲区
-        if table_buffer:
-            _flush_table_as_key_value_rows(table_buffer, lines, bullet="•")
-            table_buffer = []
+        _flush_table()
 
-        # 转换标题（# ## ### 等）
-        if re.match(r'^#{1,6}\s+', line):
-            title = re.sub(r'^#{1,6}\s+', '', line).strip()
-            line = f"**{title}**" if title else ""
+        if not stripped:
+            tagged.append(("", "leaf", 0))
+            _reset_para()
+            continue
+
+        # Setext H1 ('===') and Setext H2 ('---' directly underlining a single-line title)
+        # bind the title + underline as a heading node in format_feishu_markdown_tree()
+        # while keeping format_feishu_markdown() text output byte-for-byte unchanged.
+        if (
+            first_para_tag_idx is not None
+            and para_line_count >= 1
+            and re.match(r"^ {0,3}={2,}\s*$", line)
+            and len(tagged[first_para_tag_idx][0]) <= 200
+        ):
+            tagged[first_para_tag_idx] = (tagged[first_para_tag_idx][0], "heading", 2)
+            tagged.append((line, "setext_underline", 2))
+            _reset_para()
+            continue
+        if (
+            first_para_tag_idx is not None
+            and para_line_count == 1
+            and re.match(r"^ {0,3}-{3,}\s*$", line)
+            and len(tagged[first_para_tag_idx][0]) <= 120
+        ):
+            tagged[first_para_tag_idx] = (tagged[first_para_tag_idx][0], "heading", 4)
+            underline_text = "────────" if stripped == "---" else line
+            tagged.append((underline_text, "setext_underline", 4))
+            _reset_para()
+            continue
+
+        heading_match = re.match(r'^(#{1,6})\s+', line)
+        # 转换标题（# -> 1, ## -> 3, ### -> 5, #### -> 6, ##### -> 7, ###### -> 8;
+        # Setext === -> 2 and Setext --- -> 4 sit immediately below same-level ATX)
+        if heading_match:
+            title = line[heading_match.end():].strip()
+            if title:
+                raw_lvl = len(heading_match.group(1))
+                atx_rank = 1 if raw_lvl == 1 else (3 if raw_lvl == 2 else raw_lvl + 2)
+                tagged.append((f"**{title}**", "heading", atx_rank))
+            else:
+                tagged.append(("", "leaf", 0))
+            _reset_para()
         # 转换引用块
         elif line.startswith('> '):
             quote = line[2:].strip()
-            line = f"💬 {quote}" if quote else ""
+            tagged.append((f"💬 {quote}" if quote else "", "leaf", 0))
+            _reset_para()
+        elif stripped.startswith('>'):
+            tagged.append((line, "leaf", 0))
+            _reset_para()
         # 转换分隔线
-        elif line.strip() == '---':
-            line = '────────'
+        elif stripped in ('---', '────────'):
+            tagged.append(('────────', "divider", 0))
+            _reset_para()
         # 转换列表项
         elif line.startswith('- '):
-            line = f"• {line[2:].strip()}"
-
-        lines.append(line)
+            tagged.append((f"• {line[2:].strip()}", "leaf", 0))
+            _reset_para()
+        elif (
+            re.match(r"^ {0,3}(?:[*+•]\s|\d+[.)]\s)", line)
+            or (len(line) - len(line.lstrip(" ")) >= 4)
+            or line.startswith("\t")
+            or re.match(r"^\*[^*].*\*$", stripped)
+        ):
+            tagged.append((line, "leaf", 0))
+            _reset_para()
+        else:
+            para_line_count += 1
+            if para_line_count == 1:
+                first_para_tag_idx = len(tagged)
+            tagged.append((line, "leaf", 0))
 
     # 处理末尾的表格
-    if table_buffer:
-        _flush_table_as_key_value_rows(table_buffer, lines, bullet="•")
+    _flush_table()
 
-    return "\n".join(lines).strip()
+    return tagged
+
+
+def _format_feishu_markdown_entries_unprotected(
+    raw_lines: List[str],
+    *,
+    group_wide_rows: bool = False,
+) -> List[str]:
+    return [
+        entry
+        for entry, _kind, _lvl in _format_feishu_markdown_tagged_entries_unprotected(
+            raw_lines, group_wide_rows=group_wide_rows,
+        )
+    ]
+
+
+def _format_feishu_markdown_unprotected(content: str) -> str:
+    return "\n".join(_format_feishu_markdown_entries_unprotected(content.splitlines())).strip()
+
+
+def _format_feishu_markdown_tagged_blocks(content: str) -> List[Tuple[str, str, str, int]]:
+    """Format Feishu Markdown into ``(sep, block, kind, heading_level)`` items."""
+    raw_lines = content.splitlines()
+    n = len(raw_lines)
+    if n == 0:
+        return []
+
+    parsed = [_parse_commonmark_fence_line(line) for line in raw_lines]
+    # Suffix maxima of closing-fence lengths let us test in O(1) whether an
+    # opening fence has a matching closer ahead, avoiding quadratic scans on
+    # repeated unclosed fences.
+    max_close_bt = [0] * (n + 1)
+    max_close_tilde = [0] * (n + 1)
+    for idx in range(n - 1, -1, -1):
+        ch, fence_len, is_closing = parsed[idx]
+        max_close_bt[idx] = max(max_close_bt[idx + 1], fence_len if is_closing and ch == "`" else 0)
+        max_close_tilde[idx] = max(
+            max_close_tilde[idx + 1], fence_len if is_closing and ch == "~" else 0
+        )
+
+    entries: List[Tuple[str, str, int]] = []
+    plain_lines: List[str] = []
+    idx = 0
+    while idx < n:
+        ch, fence_len, _ = parsed[idx]
+        if ch:
+            max_ahead = max_close_bt[idx + 1] if ch == "`" else max_close_tilde[idx + 1]
+            if max_ahead >= fence_len:
+                close_idx = idx + 1
+                while close_idx < n:
+                    c_ch, c_len, c_closing = parsed[close_idx]
+                    if c_closing and c_ch == ch and c_len >= fence_len:
+                        break
+                    close_idx += 1
+                if plain_lines:
+                    entries.extend(
+                        _format_feishu_markdown_tagged_entries_unprotected(
+                            plain_lines, group_wide_rows=True,
+                        )
+                    )
+                    plain_lines = []
+                entries.append(("\n".join(raw_lines[idx : close_idx + 1]), "leaf", 0))
+                idx = close_idx + 1
+                continue
+        plain_lines.append(raw_lines[idx])
+        idx += 1
+
+    if plain_lines:
+        entries.extend(
+            _format_feishu_markdown_tagged_entries_unprotected(plain_lines, group_wide_rows=True)
+        )
+
+    # Trim outer whitespace identically to format_feishu_markdown().strip().
+    start = 0
+    end = len(entries)
+    while start < end and not entries[start][0].strip():
+        start += 1
+    while end > start and not entries[end - 1][0].strip():
+        end -= 1
+    if start >= end:
+        return []
+
+    trimmed = list(entries[start:end])
+    trimmed[0] = (trimmed[0][0].lstrip(), trimmed[0][1], trimmed[0][2])
+    trimmed[-1] = (trimmed[-1][0].rstrip(), trimmed[-1][1], trimmed[-1][2])
+
+    items: List[Tuple[str, str, str, int]] = []
+    pending_sep = ""
+    for entry, kind, lvl in trimmed:
+        if not entry:
+            if items:
+                pending_sep += "\n"
+            continue
+        sep = (pending_sep + "\n") if items else ""
+        items.append((sep, entry, kind, lvl))
+        pending_sep = ""
+    return items
+
+
+def format_feishu_markdown_blocks(content: str) -> List[Tuple[str, str]]:
+    """Format Feishu Markdown and return atomic ``(separator, block)`` units.
+
+    Uses a single-pass O(n) CommonMark fence scanner (no regex backtracking or
+    placeholder substitution) and formatter-native wide-table grouping so each
+    wide-table micro-card record and each closed fenced code block is emitted
+    as one atomic block. Joining ``sep + block`` matches
+    ``format_feishu_markdown(content)`` verbatim.
+    """
+    return [
+        (sep, block)
+        for sep, block, _kind, _lvl in _format_feishu_markdown_tagged_blocks(content)
+    ]
+
+
+def _build_divider_hoisted_ranges(
+    items: List[Tuple[str, str, str, int]],
+    lo: int,
+    hi: int,
+    cuts: List[int],
+    *,
+    peel_last_trailing_divider: bool = False,
+) -> List[Tuple[int, int, Optional[str], bool]]:
+    """Build sub-ranges for ``cuts``, hoisting inter-section dividers into the next range's ``sep``."""
+    ranges: List[Tuple[int, int, Optional[str], bool]] = []
+    seg_start = lo
+    seg_sep: Optional[str] = None
+
+    for cut in cuts:
+        div_start = cut
+        while div_start > seg_start and items[div_start - 1][2] == "divider":
+            div_start -= 1
+        if seg_start < div_start < cut:
+            ranges.append((seg_start, div_start, seg_sep, False))
+            seg_sep = (
+                "".join(f"{items[j][0]}{items[j][1]}" for j in range(div_start, cut))
+                + items[cut][0]
+            )
+        else:
+            ranges.append((seg_start, cut, seg_sep, False))
+            seg_sep = None
+        seg_start = cut
+
+    ranges.append((seg_start, hi, seg_sep, peel_last_trailing_divider))
+    return ranges
+
+
+def _partition_feishu_range(
+    items: List[Tuple[str, str, str, int]],
+    lo: int,
+    hi: int,
+    *,
+    peel_trailing_divider: bool = False,
+) -> List[Tuple[int, int, Optional[str], bool]]:
+    """Partition ``items[lo:hi]`` at the highest available structural boundary."""
+    # 0. Divider-delimited heading sections: when a horizontal divider ('---' -> '────────')
+    #    immediately precedes a heading, treat those divider-bounded headings as primary
+    #    section boundaries (highest heading rank first) and hoist the inter-section divider
+    #    into the next node's ``sep``. This prevents embedded ATX/Setext headings inside
+    #    untrusted section bodies (e.g., '## 公告摘要' or '标题\n===' in latest_news) from
+    #    splitting a stock section, and stops a trailing section divider from pushing an
+    #    otherwise fitting stock section over the single-card budget.
+    for target_level in range(1, 9):
+        delimited_cuts = [
+            k
+            for k in range(lo + 1, hi)
+            if items[k][2] == "heading"
+            and 0 < items[k][3] <= target_level
+            and items[k - 1][2] == "divider"
+        ]
+        if delimited_cuts:
+            return _build_divider_hoisted_ranges(
+                items,
+                lo,
+                hi,
+                delimited_cuts,
+                peel_last_trailing_divider=True,
+            )
+
+    # 0b. Separate a trailing divider (or, on the final divider-delimited section, a trailing
+    #     divider followed only by non-heading footer lines such as timestamp/model metadata)
+    #     before subdividing the section's internal headings.
+    if peel_trailing_divider:
+        trailing_div: Optional[int] = None
+        for idx in range(hi - 1, lo, -1):
+            if items[idx][2] == "heading":
+                break
+            if items[idx][2] == "divider":
+                trailing_div = idx
+                break
+        if trailing_div is not None and trailing_div < hi - 1:
+            return _build_divider_hoisted_ranges(items, lo, hi, [trailing_div + 1])
+
+    if items[hi - 1][2] == "divider":
+        div_start = hi - 1
+        while div_start > lo and items[div_start - 1][2] == "divider":
+            div_start -= 1
+        if div_start > lo:
+            return [(lo, div_start, None, False), (div_start, hi, None, False)]
+
+    # 1. Markdown headings (# -> 1, Setext === -> 2, ## -> 3, Setext --- -> 4, ###..###### -> 5..8)
+    #    preserve CommonMark H1 > H2 > H3..H6 hierarchy while letting ATX break same-level ties over
+    #    Setext (so ## 600016 outranks embedded 'text\n---', while '600016\n---' still owns '### 作战计划').
+    for target_level in range(1, 9):
+        heading_cuts = [
+            k
+            for k in range(lo + 1, hi)
+            if items[k][2] == "heading" and 0 < items[k][3] <= target_level
+        ]
+        if heading_cuts:
+            bounds = [lo, *heading_cuts, hi]
+            return [(bounds[i], bounds[i + 1], None, False) for i in range(len(bounds) - 1)]
+
+    # 2. Horizontal dividers ('---' -> '────────') separate heading-less sections or split
+    #    an oversized single heading section at internal thematic breaks before paragraph splits.
+    divider_cuts = [k + 1 for k in range(lo, hi - 1) if items[k][2] == "divider"]
+    if divider_cuts:
+        bounds = [lo, *divider_cuts, hi]
+        return [(bounds[i], bounds[i + 1], None, False) for i in range(len(bounds) - 1)]
+
+    # 3. Blank-line paragraph boundaries ("\n\n"), keeping any trailing divider or Setext underline attached.
+    para_cuts = [
+        k
+        for k in range(lo + 1, hi)
+        if "\n\n" in items[k][0]
+        and items[k][2] != "setext_underline"
+        and not (k == hi - 1 and items[k][2] == "divider")
+    ]
+    if para_cuts:
+        bounds = [lo, *para_cuts, hi]
+        return [(bounds[i], bounds[i + 1], None, False) for i in range(len(bounds) - 1)]
+
+    # 4. Individual atomic leaf blocks (wide-table micro-card, closed fenced code block, or line).
+    return [(k, k + 1, None, False) for k in range(lo, hi)]
+
+
+def format_feishu_markdown_tree(content: str) -> List[FeishuMarkdownNode]:
+    """Format Feishu Markdown as a section-aware tree of ``FeishuMarkdownNode`` units.
+
+    Formats all tables and CommonMark fenced code blocks across the full document
+    first, then groups atomic blocks by horizontal divider (``---``), heading level
+    (``#``..``######``), paragraph, and leaf block so pagination keeps each stock
+    section or wide-table micro-card record intact whenever it fits on one card.
+    """
+    items = _format_feishu_markdown_tagged_blocks(content)
+    if not items:
+        return []
+
+    def _build_node(
+        lo: int,
+        hi: int,
+        *,
+        sep_override: Optional[str] = None,
+        peel_trailing_divider: bool = False,
+    ) -> FeishuMarkdownNode:
+        if hi - lo == 1:
+            sep, block, _kind, _lvl = items[lo]
+            return FeishuMarkdownNode(
+                sep=sep if sep_override is None else sep_override,
+                text=block,
+                children=(),
+            )
+        sub_ranges = _partition_feishu_range(
+            items, lo, hi, peel_trailing_divider=peel_trailing_divider,
+        )
+        children = tuple(
+            _build_node(
+                a,
+                b,
+                sep_override=(sep_override if idx == 0 and child_sep is None else child_sep),
+                peel_trailing_divider=child_peel,
+            )
+            for idx, (a, b, child_sep, child_peel) in enumerate(sub_ranges)
+        )
+        text = children[0].text + "".join(f"{c.sep}{c.text}" for c in children[1:])
+        return FeishuMarkdownNode(sep=children[0].sep, text=text, children=children)
+
+    if len(items) == 1:
+        return [_build_node(0, 1)]
+    top_ranges = _partition_feishu_range(items, 0, len(items))
+    return [
+        _build_node(a, b, sep_override=child_sep, peel_trailing_divider=child_peel)
+        for a, b, child_sep, child_peel in top_ranges
+    ]
 
 
 def format_feishu_markdown(content: str) -> str:
@@ -1397,10 +1831,7 @@ def format_feishu_markdown(content: str) -> str:
         💬 引用
         • 键：值
     """
-    return _transform_outside_fenced_code_blocks(
-        content,
-        _format_feishu_markdown_unprotected,
-    ).strip()
+    return "".join(f"{sep}{block}" for sep, block in format_feishu_markdown_blocks(content))
 
 
 def _format_telegram_markdown_unprotected(content: str) -> str:

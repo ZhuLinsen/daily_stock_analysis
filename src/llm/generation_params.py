@@ -187,26 +187,69 @@ def _matches_model_family(model: str, family: str) -> bool:
 
 
 _ANTHROPIC_TIER_VERSION_PATTERN = re.compile(
-    r"(?:^|\.)claude-(?:opus|sonnet|haiku|fable)-(?P<major>\d+)(?:$|[.\-@])"
+    r"(?:^|\.)claude-(?P<tier>opus|sonnet|haiku|fable|mythos)-(?P<major>\d+)(?:[.\-](?P<minor>\d{1,2})(?=$|[.\-@]))?(?:$|[.\-@])"
 )
 _ANTHROPIC_VERSION_TIER_PATTERN = re.compile(
-    r"(?:^|\.)claude-(?P<major>\d+)(?:[.\-]\d+)*-(?:opus|sonnet|haiku|fable)(?:$|[.\-@])"
+    r"(?:^|\.)claude-(?P<major>\d+)(?:[.\-](?P<minor>\d{1,2}))?(?:[.\-]\d+)*-(?P<tier>opus|sonnet|haiku|fable|mythos)(?:$|[.\-@])"
 )
 
 
-def _is_anthropic_temperature_deprecated_part(part: str) -> bool:
-    """Return whether a model token belongs to an Anthropic Claude 5+ model."""
+def _anthropic_claude_5_plus_version_for_part(part: str) -> Optional[Tuple[str, int, Optional[int]]]:
+    """Return ``(tier, major, minor)`` if ``part`` belongs to an Anthropic Claude 5+ model."""
     for pattern in (_ANTHROPIC_TIER_VERSION_PATTERN, _ANTHROPIC_VERSION_TIER_PATTERN):
         match = pattern.search(part)
         if match is not None:
             major = int(match.group("major"))
             if 5 <= major < 100:
-                return True
-    return False
+                raw_minor = match.group("minor")
+                minor = int(raw_minor) if raw_minor is not None else None
+                return str(match.group("tier")).lower(), major, minor
+    return None
+
+
+def anthropic_claude_5_plus_version(model: str) -> Optional[Tuple[str, int, Optional[int]]]:
+    """Return ``(tier, major, minor)`` for Anthropic Claude 5+ models, or ``None``."""
+    for part in _model_parts(model):
+        version = _anthropic_claude_5_plus_version_for_part(part)
+        if version is not None:
+            return version
+    return None
+
+
+def anthropic_claude_5_plus_tier(model: str) -> Optional[str]:
+    """Return the Claude tier (``sonnet``, ``opus``, ``haiku``, ``fable``, ``mythos``) for Claude 5+ models."""
+    version = anthropic_claude_5_plus_version(model)
+    return version[0] if version is not None else None
+
+
+def is_anthropic_claude_5_plus(model: str) -> bool:
+    """Return whether ``model`` belongs to an Anthropic Claude 5+ model family."""
+    return anthropic_claude_5_plus_version(model) is not None
+
+
+_MINIMAX_M4_MODEL_PATTERN = re.compile(
+    r"^minimax-m4(?:-highspeed)?(?:(?::|-)(?:free|discount))?$"
+)
+
+
+def is_minimax_m4_model(model: str) -> bool:
+    """Return whether ``model`` belongs to the MiniMax M4 family."""
+    raw = str(model or "").strip().lower()
+    if not raw:
+        return False
+    leaf = raw.split("/")[-1]
+    return bool(_MINIMAX_M4_MODEL_PATTERN.match(leaf))
+
+
+def _is_anthropic_temperature_deprecated_part(part: str) -> bool:
+    """Return whether a model token belongs to an Anthropic Claude 5+ model."""
+    return _anthropic_claude_5_plus_version_for_part(part) is not None
 
 
 def _should_omit_litellm_temperature(model: str) -> bool:
     """Return whether a model family should rely on the provider default temperature."""
+    if is_minimax_m4_model(model):
+        return True
     return any(
         part.startswith(("gpt-5", "gpt5", "gpt-6", "gpt6"))
         or part in {"o1", "o3", "o4"}

@@ -127,3 +127,24 @@ class TestRealConfigUnsetDrivesZeroPipelineWork:
         assert context.risk_appetite == "unknown"
         assert context.data_quality.limitations
         assert "disabled" in context.data_quality.limitations[0]
+
+    def test_disabled_chain_initializes_no_commodity_executor_or_calendar(self, monkeypatch):
+        from data_provider import commodity_sessions, cross_asset_fetcher
+        from src.services.cross_asset_context_service import CrossAssetContextService
+
+        config = self._real_config(monkeypatch)
+        service = CrossAssetContextService(config=config)
+
+        with patch.object(
+            cross_asset_fetcher,
+            "_get_commodity_executor",
+            side_effect=AssertionError("commodity executor must not initialize when disabled"),
+        ), patch.object(
+            commodity_sessions,
+            "_get_exchange_calendar",
+            side_effect=AssertionError("commodity calendar must not load when disabled"),
+        ):
+            ctx = service.get_context("cn", date(2026, 10, 22))
+
+        assert ctx.risk_appetite == "unknown"
+        assert ctx.commodities == {}

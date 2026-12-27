@@ -14,6 +14,7 @@ import requests
 
 from src.config import Config
 from src.formatters import chunk_content_by_max_bytes, strip_hidden_markdown_metadata
+from src.notification_sender.custom_webhook_sender import sanitize_webhook_log_text
 
 
 logger = logging.getLogger(__name__)
@@ -167,7 +168,16 @@ class NtfySender:
                 return True
 
             logger.error("ntfy request failed: HTTP %s", response.status_code)
-            logger.debug("ntfy response body: %s", response.text)
+            logger.debug(
+                "ntfy response body: %s",
+                sanitize_webhook_log_text(
+                    server_url,
+                    response.text,
+                    response=response,
+                    extra_secrets=(topic, self._ntfy_url, self._ntfy_token),
+                    max_len=300,
+                ),
+            )
             return False
         except requests.exceptions.Timeout:
             logger.error("Failed to send ntfy message: request timed out")

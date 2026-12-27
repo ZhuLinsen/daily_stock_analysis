@@ -4,6 +4,7 @@
 import os
 import sys
 import unittest
+from datetime import date, datetime
 from unittest.mock import patch
 
 import pandas as pd
@@ -198,6 +199,63 @@ class TestTickFlowFetcher(unittest.TestCase):
 
         self.assertAlmostEqual(df.iloc[1]["pct_chg"], 0.5)
 
+    def test_descending_daily_rows_keep_upstream_pct_chg_and_change_pct_aligned(self):
+        pct_rows = pd.DataFrame(
+            [
+                {
+                    "symbol": "600519.SH",
+                    "trade_date": None,
+                    "open": 9.0,
+                    "high": 9.5,
+                    "low": 8.5,
+                    "close": 9.0,
+                    "volume": 50,
+                    "amount": 500,
+                    "pct_chg": 99.0,
+                },
+                {
+                    "symbol": "600519.SH",
+                    "trade_date": "2024-01-03",
+                    "open": 10.5,
+                    "high": 11.5,
+                    "low": 10.0,
+                    "close": 11.0,
+                    "volume": 200,
+                    "amount": 2500,
+                    "pct_chg": 2.0,
+                },
+                {
+                    "symbol": "600519.SH",
+                    "trade_date": "2024-01-02",
+                    "open": 10.0,
+                    "high": 10.8,
+                    "low": 9.8,
+                    "close": 10.0,
+                    "volume": 100,
+                    "amount": 1000,
+                    "pct_chg": 1.0,
+                },
+            ],
+            index=[10, 20, 30],
+        )
+        fetcher = TickFlowFetcher(api_key="sk-test")
+        fetcher._client = _FakeClient(daily_data=pct_rows)
+
+        df = fetcher.get_daily_data("600519", start_date="2024-01-01", end_date="2024-01-04")
+        self.assertEqual([str(d)[:10] for d in df["date"]], ["2024-01-02", "2024-01-03"])
+        self.assertAlmostEqual(df.iloc[0]["pct_chg"], 1.0)
+        self.assertAlmostEqual(df.iloc[1]["pct_chg"], 2.0)
+
+        ratio_rows = pct_rows.drop(columns=["pct_chg"]).copy()
+        ratio_rows["change_pct"] = [0.99, 0.02, 0.01]
+        fetcher_ratio = TickFlowFetcher(api_key="sk-test")
+        fetcher_ratio._client = _FakeClient(daily_data=ratio_rows)
+
+        ratio_df = fetcher_ratio.get_daily_data("600519", start_date="2024-01-01", end_date="2024-01-04")
+        self.assertEqual([str(d)[:10] for d in ratio_df["date"]], ["2024-01-02", "2024-01-03"])
+        self.assertAlmostEqual(ratio_df.iloc[0]["pct_chg"], 1.0)
+        self.assertAlmostEqual(ratio_df.iloc[1]["pct_chg"], 2.0)
+
     def test_coerce_frame_wraps_scalar_dict_as_one_row(self):
         df = TickFlowFetcher._coerce_frame({"symbol": "600519.SH", "revenue": 1.0})
 
@@ -231,6 +289,81 @@ class TestTickFlowFetcher(unittest.TestCase):
         self.assertEqual(len(fetcher._client.klines.batch_calls), 1)
         self.assertEqual(fetcher._client.klines.get_calls, [])
         self.assertEqual(len(df), 2)
+
+    def test_default_batch_prefetch_matches_intraday_effective_date_cache_key(self):
+        batch_data = {"600519.SH": _dated_daily_rows("2025-11-03", 5, "600519.SH")}
+        fetcher = TickFlowFetcher(api_key="sk-test")
+        fetcher._client = _FakeClient(
+            daily_data=_dated_daily_rows("2025-11-03", 5, "600519.SH"),
+            batch_data=batch_data,
+        )
+
+        class _HostDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 1, 5, 2, 0, tzinfo=tz)
+
+        with patch("data_provider.tickflow_fetcher.datetime", _HostDatetime), \
+             patch("src.core.trading_calendar.get_effective_trading_date", return_value=date(2026, 1, 2)) as effective:
+            cached = fetcher.prefetch_daily_klines(["600519"], days=30)
+            df = fetcher.get_daily_data("600519", end_date="2026-01-02", days=30)
+
+        self.assertEqual(cached, 1)
+        self.assertEqual(fetcher._client.klines.get_calls, [])
+        self.assertEqual(effective.call_args.args[0], "cn")
+        self.assertEqual(len(df), 5)
+
+    def test_daily_prefetch_cache_is_scoped_by_symbol_date_range_and_adjust(self):
+        batch_data = {
+            "600519.SH": _dated_daily_rows("2024-01-02", 2, "600519.SH"),
+            "000001.SZ": _dated_daily_rows("2024-01-02", 2, "000001.SZ"),
+        }
+        fetcher = TickFlowFetcher(api_key="sk-test")
+        fetcher._client = _FakeClient(daily_data=_daily_rows("000001.SZ"), batch_data=batch_data)
+
+        fetcher.prefetch_daily_klines(["600519"], start_date="2024-01-01", end_date="2024-01-03")
+        fetcher.get_daily_data("600519", start_date="2024-01-01", end_date="2024-01-03")
+        self.assertEqual(fetcher._client.klines.get_calls, [])
+
+        fetcher.get_daily_data("000001", start_date="2024-01-01", end_date="2024-01-03")
+        fetcher.get_daily_data("600519", start_date="2024-01-01", end_date="2024-01-04")
+        fetcher.get_daily_data("600519", start_date="2024-01-02", end_date="2024-01-03")
+        fetcher.kline_adjust = "forward"
+        fetcher.get_daily_data("600519", start_date="2024-01-01", end_date="2024-01-03")
+        self.assertEqual(
+            [(call["symbol"], call["adjust"]) for call in fetcher._client.klines.get_calls],
+            [
+                ("000001.SZ", "none"),
+                ("600519.SH", "none"),
+                ("600519.SH", "none"),
+                ("600519.SH", "forward"),
+            ],
+        )
+
+        batch_calls_before = len(fetcher._client.klines.batch_calls)
+        self.assertEqual(
+            fetcher.prefetch_daily_klines(["AAPL", "hk00700"], start_date="2024-01-01", end_date="2024-01-03"),
+            0,
+        )
+        self.assertEqual(len(fetcher._client.klines.batch_calls), batch_calls_before)
+
+    def test_prefetched_daily_data_matches_fresh_provider_result(self):
+        batch_data = {"600519.SH": _daily_rows("600519.SH")}
+        prefetched = TickFlowFetcher(api_key="sk-test")
+        prefetched._client = _FakeClient(daily_data=pd.DataFrame(), batch_data=batch_data)
+        prefetched.prefetch_daily_klines(["600519"], start_date="2024-01-01", end_date="2024-01-03")
+        prefetched_df = prefetched.get_daily_data("600519", start_date="2024-01-01", end_date="2024-01-03")
+
+        fresh = TickFlowFetcher(api_key="sk-test")
+        fresh._client = _FakeClient(daily_data=_daily_rows("600519.SH"))
+        fresh_df = fresh.get_daily_data("600519", start_date="2024-01-01", end_date="2024-01-03")
+
+        self.assertEqual(prefetched._client.klines.get_calls, [])
+        self.assertEqual(len(fresh._client.klines.get_calls), 1)
+        pd.testing.assert_frame_equal(
+            prefetched_df.reset_index(drop=True),
+            fresh_df.reset_index(drop=True),
+        )
 
     def test_daily_kline_request_passes_count_and_rejects_capped_incomplete_history(self):
         request_count = TickFlowFetcher._daily_kline_count("2020-01-01", "2026-05-10")

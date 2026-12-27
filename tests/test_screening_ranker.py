@@ -14,7 +14,12 @@ import pytest
 from src.llm.generation_params import clear_litellm_generation_param_recovery_cache
 from src.llm.transport import use_transport
 from src.services.screening.models import Pick
-from src.services.screening.ranker import _RANKING_SYSTEM_INSTRUCTIONS, _call_llm, rank_candidates_with_metadata
+from src.services.screening.ranker import (
+    _RANKING_SYSTEM_INSTRUCTIONS,
+    _build_ranking_prompt,
+    _call_llm,
+    rank_candidates_with_metadata,
+)
 
 
 class _FakeRankerTransport:
@@ -525,6 +530,84 @@ def test_rank_candidates_with_metadata_does_not_mutate_candidates_when_coverage_
     assert candidates[0].llm_score is None
     assert candidates[0].risk_summary == ""
     assert candidates[0].llm_sector == ""
+
+
+def _candidates(count: int) -> list[Pick]:
+    return [
+        Pick(rank=i + 1, code=f"60{i:04d}", name=f"股票{i}", final_score=90.0 - i, screen_score=90.0 - i)
+        for i in range(count)
+    ]
+
+
+def test_large_candidate_pool_asks_for_compact_ranking_schema() -> None:
+    degradation: list[str] = []
+    prompt = _build_ranking_prompt(_candidates(30), "hints", degradation=degradation)
+
+    # 富字段（thesis/watch_items…）在 12 个候选时就会超出默认输出上限；
+    # 候选一多只要求排序和评分下游必需字段（含 sector/theme/catalysts）。
+    assert '"thesis"' not in prompt
+    assert '"llm_score"' in prompt
+    assert '"reason"' in prompt
+    assert '"sector"' in prompt
+    assert '"theme"' in prompt
+    assert '"catalysts"' in prompt
+    assert any("schema compacted" in item for item in degradation)
+
+
+def test_small_candidate_pool_keeps_full_ranking_schema() -> None:
+    degradation: list[str] = []
+    prompt = _build_ranking_prompt(_candidates(3), "hints", degradation=degradation)
+
+    assert '"thesis"' in prompt
+    assert not any("schema compacted" in item for item in degradation)
+
+
+def test_default_service_pools_use_compact_schema() -> None:
+    # Web 默认请求 3 只、扩池后 6 只；API 默认最多 12 只。两条默认路径都要走精简 schema。
+    for count in (6, 12):
+        degradation: list[str] = []
+        prompt = _build_ranking_prompt(_candidates(count), "hints", degradation=degradation)
+
+        assert '"thesis"' not in prompt
+        assert all(f'"{field}"' in prompt for field in ("sector", "theme", "catalysts"))
+        assert any("schema compacted" in item for item in degradation)
+
+
+def test_compact_schema_response_feeds_theme_and_catalysts_downstream() -> None:
+    import json
+
+    from src.services.screening.ranker import _parse_ranking_response_detail
+
+    candidates = _candidates(12)
+    response = json.dumps(
+        {
+            "market_view": "v",
+            "selection_logic": "s",
+            "portfolio_risk": "r",
+            "ranked": [
+                {
+                    "code": pick.code,
+                    "llm_score": 80 - index,
+                    "confidence": 0.8,
+                    "sector": "银行",
+                    "theme": "同业主题",
+                    "reason": "r",
+                    "risk": "k",
+                    "catalysts": ["降息"],
+                    "risk_flags": [],
+                }
+                for index, pick in enumerate(candidates)
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+    result = _parse_ranking_response_detail(response, candidates)
+
+    assert result.coverage == 1.0
+    assert len(result.picks) == 12
+    assert all(pick.llm_theme == "同业主题" for pick in result.picks)
+    assert all(pick.llm_catalysts == ["降息"] for pick in result.picks)
 
 
 def test_rank_candidates_with_metadata_tries_fallback_after_invalid_json() -> None:

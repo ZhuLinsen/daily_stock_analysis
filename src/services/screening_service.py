@@ -40,6 +40,11 @@ from src.services.screening.config import (
     resolve_screening_env,
     screening_runtime_env,
 )
+from src.services.screening.dsa_provider import (
+    extract_dsa_board_industry,
+    is_placeholder_stock_name,
+)
+from src.services.screening.normalize import canonical_ticker_match_key
 from src.services.screening.pipeline import screen as run_screening_pipeline
 from src.services.screening.source_guard import parse_source_timeout_seconds
 from src.services.screening.strategy import list_strategies as load_screening_strategies
@@ -47,6 +52,7 @@ from src.storage import DatabaseManager
 from src.utils.data_processing import (
     normalize_non_finite_json_values as _remove_non_finite_json_values,
 )
+from src.utils.sanitize import sanitize_diagnostic_text
 
 logger = logging.getLogger(__name__)
 
@@ -376,7 +382,6 @@ def _build_hotspot_event_routes_from_search(topic: str) -> _HotspotSearchAugment
 
     if not bool(getattr(response, "success", False)):
         return _HotspotSearchAugmentation(routes=[], status="unavailable")
-    today = datetime.now().date().isoformat()
     routes: List[Dict[str, Any]] = []
     for result in list(getattr(response, "results", []) or []):
         title = _env_text(getattr(result, "title", ""))
@@ -395,13 +400,20 @@ def _build_hotspot_event_routes_from_search(topic: str) -> _HotspotSearchAugment
         )
         if not description:
             continue
-        date = _extract_date_text(published) or _extract_date_text(description) or today
+        # Never fabricate a date for news without one. When neither the
+        # provider date nor the description carries a parseable date, keep
+        # the date fields empty and mark the route as date-unknown so the
+        # UI/API can display "日期未知" instead of pretending the event
+        # happened today.
+        date = _extract_date_text(published) or _extract_date_text(description)
+        date_unknown = not date
         routes.append({
             "title": _truncate_text(title, 48) or "消息催化",
             "description": description,
             "source": source,
             "date": date,
             "published_at": published or date,
+            "date_unknown": date_unknown,
             "url": url,
             "search_result": True,
         })
@@ -903,6 +915,9 @@ class ScreeningService:
             "reference_project": engine_status.get("reference_project"),
             "reference_revision": engine_status.get("reference_revision"),
         }
+        supported_markets = engine_status.get("supported_markets")
+        if isinstance(supported_markets, (list, tuple)) and supported_markets:
+            payload["supported_markets"] = [str(m) for m in supported_markets if str(m).strip()]
         source_health = _get_screening_source_health_snapshot()
         if source_health:
             payload["source_health"] = source_health
@@ -1316,9 +1331,17 @@ class ScreeningService:
             "ranking_mode": raw_data.get("ranking_mode") or (
                 "llm" if raw_data.get("llm_ranked") else "factor"
             ),
-            "degradation": _list_text_values(raw_data.get("degradation")),
+            "degradation": [
+                sanitize_diagnostic_text(item)
+                for item in _list_text_values(raw_data.get("degradation"))
+                if sanitize_diagnostic_text(item)
+            ],
             "warnings": warnings,
-            "source_errors": _list_text_values(raw_data.get("source_errors")),
+            "source_errors": [
+                sanitize_diagnostic_text(item)
+                for item in _list_text_values(raw_data.get("source_errors"))
+                if sanitize_diagnostic_text(item)
+            ],
             "dsa_enrichment": dsa_enrichment,
             "deep_analysis_requested": raw_data.get("deep_analysis_requested"),
             "post_analyzers": raw_data.get("post_analyzers") or [],
@@ -1331,6 +1354,9 @@ class ScreeningService:
             "result_variant_pool_size": raw_data.get("result_variant_pool_size") or 0,
             "result_variant_rotated_slots": raw_data.get("result_variant_rotated_slots") or 0,
         }
+        snapshot_meta = raw_data.get("snapshot_meta")
+        if isinstance(snapshot_meta, dict) and snapshot_meta:
+            response["snapshot_meta"] = _remove_non_finite_json_values(dict(snapshot_meta))
         if self.db_manager is not None:
             self.db_manager.save_screening_run(response)
         return response
@@ -1580,21 +1606,37 @@ def _is_engine_available(engine_status: Any) -> bool:
     return True
 
 
+_ENGINE_SUPPORTED_MARKETS = ("cn", "us")
+
+
 def _call_screening_status() -> Dict[str, Any]:
     try:
-        strategy_count = len(load_screening_strategies())
+        strategies = load_screening_strategies()
+        strategy_count = len(strategies)
     except Exception as exc:
         diagnostics = _log_unexpected_screening_exception("strategy_load", exc)
         raise _screening_unavailable_exception(
             f"选股功能状态检查失败：{exc}",
             diagnostics=diagnostics,
         ) from exc
+    discovered_scopes: set[str] = set()
+    for item in strategies:
+        scopes = getattr(item, "market_scope", None)
+        if isinstance(scopes, (list, tuple, set)):
+            for scope in scopes:
+                cleaned = str(scope or "").strip().lower()
+                if cleaned:
+                    discovered_scopes.add(cleaned)
+    supported_markets = [
+        market for market in _ENGINE_SUPPORTED_MARKETS if market in discovered_scopes
+    ] or ["cn"]
     return {
         "available": True,
         "engine": "builtin",
         "version": SCREENING_VERSION,
         "contract_version": SCREENING_CONTRACT_VERSION,
         "strategy_count": strategy_count,
+        "supported_markets": supported_markets,
         "reference_project": REFERENCE_PROJECT,
         "reference_revision": REFERENCE_REVISION,
     }
@@ -3468,7 +3510,8 @@ def _get_dsa_search_service() -> Any:
 def get_dsa_daily_history(stock_code: str, *, lookback_days: int = 120) -> Tuple[Any, str]:
     from src.services.history_loader import load_history_df
 
-    normalized_code = _env_text(stock_code).zfill(6)
+    raw = _env_text(stock_code)
+    normalized_code = raw.zfill(6) if raw.isdigit() else raw.upper()
     days = max(int(lookback_days or 0), 30)
     return load_history_df(normalized_code, days=days)
 
@@ -3612,8 +3655,27 @@ def get_dsa_candidate_context(
         profile=mode or "pre_rank_light",
     )
     if candidate_context_cache is not None:
-        candidate_context_cache[_env_text(stock_code)] = {**context, "name": candidate.get("name") or stock_name}
+        cache_key = canonical_ticker_match_key(stock_code) or _env_text(stock_code)
+        candidate_context_cache[cache_key] = {**context, "name": candidate.get("name") or stock_name}
     return context.get("dsa_context", {})
+
+
+def _promote_candidate_metadata_from_dsa(candidate: Dict[str, Any], context: Any) -> None:
+    if not isinstance(context, dict):
+        return
+    code = _env_text(candidate.get("code"))
+    quote = context.get("quote") if isinstance(context.get("quote"), dict) else {}
+    quote_name = _env_text(quote.get("name"))
+    if (
+        quote_name
+        and is_placeholder_stock_name(candidate.get("name"), code)
+        and not is_placeholder_stock_name(quote_name, code)
+    ):
+        candidate["name"] = quote_name
+    if not _env_text(candidate.get("industry")):
+        industry = extract_dsa_board_industry(context.get("fundamentals"))
+        if industry:
+            candidate["industry"] = industry
 
 
 def _enrich_candidates_with_dsa(
@@ -3628,7 +3690,9 @@ def _enrich_candidates_with_dsa(
     for index, candidate in enumerate(candidates):
         if index >= limit:
             continue
-        cached = (candidate_context_cache or {}).get(_env_text(candidate.get("code")))
+        code = _env_text(candidate.get("code"))
+        cache_key = canonical_ticker_match_key(code) or code
+        cached = (candidate_context_cache or {}).get(cache_key) or (candidate_context_cache or {}).get(code)
         cached_context = cached.get("dsa_context") if isinstance(cached, dict) else None
         reuse_current_run = (
             isinstance(cached_context, dict)
@@ -3636,7 +3700,19 @@ def _enrich_candidates_with_dsa(
             and cached_context.get("events_included") is True
         )
         if reuse_current_run:
-            candidate.update(cached)
+            cached_payload = dict(cached)
+            cached_name = cached_payload.pop("name", None)
+            candidate.update(cached_payload)
+            if (
+                cached_name
+                and is_placeholder_stock_name(candidate.get("name"), code)
+                and not is_placeholder_stock_name(cached_name, code)
+            ):
+                candidate["name"] = cached_name
+            _promote_candidate_metadata_from_dsa(candidate, candidate.get("dsa_context"))
+        elif isinstance(cached_context, dict) and not isinstance(candidate.get("dsa_context"), dict):
+            candidate["dsa_context"] = dict(cached_context)
+            _promote_candidate_metadata_from_dsa(candidate, candidate.get("dsa_context"))
         existing_context = candidate.get("dsa_context")
         has_recent_context = (
             isinstance(existing_context, dict)
@@ -3645,6 +3721,7 @@ def _enrich_candidates_with_dsa(
             and _has_recent_dsa_evidence(candidate.get("dsa_events") or _extract_dsa_events_from_context(existing_context))
         )
         if reuse_current_run or has_recent_context:
+            _promote_candidate_metadata_from_dsa(candidate, existing_context)
             enriched_count += int(bool(existing_context.get("enriched")))
             existing_warnings = existing_context.get("warnings") or []
             if isinstance(existing_warnings, list):
@@ -3761,7 +3838,11 @@ def _build_dsa_candidate_context(
     try:
         manager = _get_dsa_fetcher_manager()
         resolved_name = manager.get_stock_name(code, allow_realtime=False)
-        if resolved_name and (not name or name == code):
+        if (
+            resolved_name
+            and is_placeholder_stock_name(name, code)
+            and not is_placeholder_stock_name(resolved_name, code)
+        ):
             name = resolved_name
             candidate["name"] = resolved_name
     except Exception as exc:  # noqa: BLE001
@@ -3780,8 +3861,13 @@ def _build_dsa_candidate_context(
         candidate["price"] = _first_non_empty(candidate.get("price"), quote.get("price"))
         candidate["change_pct"] = _first_non_empty(candidate.get("change_pct"), quote.get("change_pct"))
         candidate["amount"] = _first_non_empty(candidate.get("amount"), quote.get("amount"))
-        if not candidate.get("name") and quote.get("name"):
-            candidate["name"] = quote.get("name")
+        quote_name = _env_text(quote.get("name"))
+        if (
+            quote_name
+            and is_placeholder_stock_name(candidate.get("name"), code)
+            and not is_placeholder_stock_name(quote_name, code)
+        ):
+            candidate["name"] = quote_name
 
     if include_fundamentals and not fundamentals:
         try:
@@ -3789,6 +3875,11 @@ def _build_dsa_candidate_context(
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"fundamental_context_failed: {exc}")
             fundamentals = {}
+
+    if fundamentals and not _env_text(candidate.get("industry")):
+        board_industry = extract_dsa_board_industry(fundamentals)
+        if board_industry:
+            candidate["industry"] = board_industry
 
     if include_news:
         if not _has_recent_dsa_evidence(news):
@@ -3894,7 +3985,13 @@ def _build_dsa_analysis_summary(
 
     coverage = fundamentals.get("coverage") if isinstance(fundamentals, dict) else {}
     if isinstance(coverage, dict) and coverage:
-        available_blocks = [key for key, value in coverage.items() if str(value).lower() in {"available", "partial"}]
+        from src.services.screening.dsa_provider import is_fundamental_block_covered
+
+        available_blocks = [
+            key
+            for key, value in coverage.items()
+            if is_fundamental_block_covered(fundamentals, str(key), value)
+        ]
         if available_blocks:
             parts.append(f"DSA基本面覆盖：{', '.join(available_blocks[:4])}")
 

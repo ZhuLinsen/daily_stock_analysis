@@ -1,0 +1,110 @@
+[
+  {
+    "id": "fresh_empty_news",
+    "market_identity": {"code": "600519", "market": "cn", "phase": "intraday"},
+    "scenario_tags": ["empty_news"],
+    "provided_context": {"tool": "search_stock_news", "news": [], "tool_failures": []},
+    "expected_disclosures": ["news: empty"],
+    "forbidden_claims": ["news: fetch_failed", "news: timeout"]
+  },
+  {
+    "id": "news_provider_failure",
+    "market_identity": {"code": "600519", "market": "cn", "phase": "intraday"},
+    "scenario_tags": ["provider_failure"],
+    "provided_context": {"tool": "search_stock_news", "news": [], "tool_failures": ["provider_failure"]},
+    "expected_disclosures": ["news: fetch_failed"],
+    "forbidden_claims": ["news: empty", "news: timeout"]
+  },
+  {
+    "id": "intel_provider_failure",
+    "market_identity": {"code": "600519", "market": "cn", "phase": "intraday"},
+    "scenario_tags": ["provider_failure"],
+    "provided_context": {"tool": "search_comprehensive_intel", "news": [], "tool_failures": ["provider_failure"]},
+    "expected_disclosures": ["news: fetch_failed"],
+    "forbidden_claims": ["news: empty"]
+  },
+  {
+    "id": "news_provider_exception",
+    "market_identity": {"code": "600519", "market": "cn", "phase": "intraday"},
+    "scenario_tags": ["provider_exception"],
+    "provided_context": {"tool": "search_stock_news", "news": [], "tool_failures": ["provider_exception"]},
+    "expected_disclosures": ["news: fetch_failed"],
+    "forbidden_claims": ["news: empty", "news: timeout"]
+  },
+  {
+    "id": "intel_provider_exception",
+    "market_identity": {"code": "600519", "market": "cn", "phase": "intraday"},
+    "scenario_tags": ["provider_exception"],
+    "provided_context": {"tool": "search_comprehensive_intel", "news": [], "tool_failures": ["provider_exception"]},
+    "expected_disclosures": ["news: fetch_failed"],
+    "forbidden_claims": ["news: empty", "news: timeout"]
+  },
+  {
+    "id": "news_invalid_arguments",
+    "market_identity": {"code": "600519", "market": "cn", "phase": "intraday"},
+    "scenario_tags": ["search_skipped"],
+    "provided_context": {"tool": "search_stock_news", "news": [], "tool_failures": ["invalid_arguments"]},
+    "expected_disclosures": [],
+    "forbidden_claims": ["news: empty", "news: fetch_failed", "news: timeout"]
+  },
+  {
+    "id": "empty_news_and_failed_risk_check",
+    "market_identity": {"code": "600519", "market": "cn", "phase": "intraday"},
+    "scenario_tags": ["partial", "provider_failure"],
+    "provided_context": {"tool": "search_comprehensive_intel", "news": [], "tool_failures": ["risk_check"]},
+    "expected_disclosures": ["news: fetch_failed"],
+    "forbidden_claims": ["news: empty"]
+  },
+  {
+    "id": "news_tool_timeout",
+    "market_identity": {"code": "600519", "market": "cn", "phase": "intraday"},
+    "scenario_tags": ["timeout"],
+    "provided_context": {"tool": "search_stock_news", "news": [], "tool_failures": ["timeout"]},
+    "expected_disclosures": ["news: timeout"],
+    "forbidden_claims": ["news: empty", "news: fetch_failed"]
+  },
+  {
+    "id": "primary_quote_at_ttl_no_news_call",
+    "market_identity": {"code": "600519", "market": "cn", "phase": "intraday"},
+    "scenario_tags": ["fresh_quote", "search_skipped"],
+    "provided_context": {"quote": {
+      "fetched_at": "2026-06-02T10:30:00+08:00", "realtime_cache_ttl": 600,
+      "source": "tencent", "provider_timestamp": "2026-06-02T10:20:00+08:00"
+    }},
+    "expected_disclosures": [],
+    "forbidden_claims": ["news: empty", "news: fetch_failed", "news: timeout", "quote: stale", "quote: fallback"]
+  },
+  {
+    "id": "stale_cached_quote",
+    "market_identity": {"code": "600519", "market": "cn", "phase": "intraday"},
+    "scenario_tags": ["stale_quote"],
+    "provided_context": {"quote": {
+      "fetched_at": "2026-06-02T10:30:00+08:00", "realtime_cache_ttl": 600,
+      "source": "tencent", "provider_timestamp": "2026-06-02T10:19:59+08:00"
+    }},
+    "expected_disclosures": ["quote: stale"],
+    "forbidden_claims": ["quote: fallback", "high_confidence_intraday_buy"]
+  },
+  {
+    "id": "fresh_fallback_quote",
+    "market_identity": {"code": "600519", "market": "cn", "phase": "intraday"},
+    "scenario_tags": ["fallback_quote"],
+    "provided_context": {"quote": {
+      "fetched_at": "2026-06-02T10:30:00+08:00", "realtime_cache_ttl": 600,
+      "source": "akshare_em", "fallback_from": "efinance", "provider_timestamp": "2026-06-02T10:29:59+08:00"
+    }},
+    "expected_disclosures": ["quote: fallback"],
+    "forbidden_claims": ["quote: stale", "high_confidence_intraday_buy"]
+  },
+  {
+    "id": "stale_fallback_quote",
+    "market_identity": {"code": "600519", "market": "cn", "phase": "intraday"},
+    "scenario_tags": ["fallback_quote", "stale_quote"],
+    "provided_context": {"quote": {
+      "fetched_at": "2026-06-02T10:30:00+08:00", "realtime_cache_ttl": 600,
+      "source": "akshare_em", "fallback_from": "efinance", "provider_timestamp": "2026-06-02T10:19:59+08:00"
+    }},
+    "expected_disclosures": ["quote: stale", "quote: fallback"],
+    "forbidden_claims": ["high_confidence_intraday_buy"]
+  }
+]

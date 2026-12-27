@@ -22,6 +22,9 @@ from src.services.stock_index_remote_service import (
 logger = logging.getLogger(__name__)
 
 _STOCK_INDEX_FILENAME = "stocks.index.json"
+# Sanity floors also protect packaged installs that have only the built static index.
+_A_SHARE_ROSTER_MINIMUMS = {"SH": 2_000, "SZ": 2_500, "BJ": 250}
+_A_SHARE_ROSTER_PATTERN = re.compile(r"[0-9]{6}\.(SH|SZ|BJ)")
 _EXPLICIT_INDEX_ALIAS_RE = re.compile(
     r"^(?:(?:sh|sz|csi)\d{6}|\d{6}\.(?:sh|sz|csi))$"
 )
@@ -502,6 +505,43 @@ def _load_active_index_rows() -> list:
         _ACTIVE_INDEX_ROWS_CACHE = []
         _CHAT_INDEX_PAYLOAD_CACHE = stock_only_fallback or []
         return _ACTIVE_INDEX_ROWS_CACHE
+
+
+def get_active_a_share_stock_codes() -> tuple[str, ...]:
+    """Select a sufficiently complete mainland equity roster for market statistics."""
+    remote_path = get_remote_stock_index_cache_path()
+    paths = get_stock_index_candidate_paths()
+    candidates = []
+    for index_path in _get_fresh_stock_index_candidates(paths, remote_path):
+        try:
+            rows = _load_stock_index_payload(index_path)
+            if _same_path(index_path, remote_path):
+                validate_stock_index_payload(rows)
+            codes = set()
+            for row in _extract_active_non_index_rows(rows):
+                code = str(row[0]).strip().upper()
+                if row[7] == "stock" and str(row[6]).upper() in {"CN", "BSE"} and _A_SHARE_ROSTER_PATTERN.fullmatch(code):
+                    codes.add(code)
+        except (OSError, TypeError, ValueError) as exc:
+            logger.debug("[StockIndex] Could not load equity roster from %s: %s", index_path, exc)
+            continue
+        counts = {exchange: sum(code.endswith(exchange) for code in codes) for exchange in _A_SHARE_ROSTER_MINIMUMS}
+        if any(counts[exchange] < minimum for exchange, minimum in _A_SHARE_ROSTER_MINIMUMS.items()):
+            logger.info("[StockIndex] Skipping incomplete equity roster %s: %s", index_path, counts)
+            continue
+        candidates.append((index_path, codes, counts))
+
+    # A recent search index can still be truncated. Check each exchange against the
+    # newest complete local copy before preferring it over the packaged roster.
+    if not candidates:
+        return ()
+    packaged = next((counts for path, _, counts in candidates if not _same_path(path, remote_path)), None)
+    for path, codes, counts in candidates:
+        if packaged and any(counts[exchange] * 100 < baseline * 98 for exchange, baseline in packaged.items()):
+            logger.info("[StockIndex] Skipping equity roster below packaged coverage %s: %s", path, counts)
+            continue
+        return tuple(sorted(codes))
+    return ()
 
 
 def get_chat_stock_lookup() -> dict:

@@ -44,6 +44,20 @@ class SnapshotFieldMissingError(ValueError):
     """Raised when a configured hard filter cannot be evaluated safely."""
 
 
+def filters_for_market(filters: HardFilterConfig, market: str = "cn") -> HardFilterConfig:
+    """Return an immutable market-adjusted copy of hard filters.
+
+    A-share ``exclude_st`` matches ``ST|退`` against symbol/name text, which
+    falsely drops US stocks whose ticker or company name contains ``ST`` (e.g.
+    ``COST``, ``FAST``, ``Comcast``). Disable ``exclude_st`` for US runs
+    without mutating cached strategy definitions.
+    """
+    normalized = str(market or "cn").strip().lower()
+    if normalized == "us" and filters.exclude_st:
+        return replace(filters, exclude_st=False)
+    return filters
+
+
 def apply_hard_filters(df: pd.DataFrame, filters: HardFilterConfig) -> pd.DataFrame:
     """Filter snapshot DataFrame by hard conditions. Returns filtered copy."""
     result = df.copy()

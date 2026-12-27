@@ -11,7 +11,11 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.services.screening.normalize import normalize_code as _normalize_code
+from src.services.screening.normalize import canonical_ticker_match_key, normalize_code
+
+
+def _normalize_code(value: object) -> str:
+    return normalize_code(value, allow_ticker=True)
 
 _CONTEXT_TRIM_MARKER = "[context_trimmed]"
 _CANDIDATE_CONTEXT_COLUMNS = {
@@ -57,6 +61,8 @@ def build_llm_context(
     event_profile: dict[str, object] | None = None,
     max_chars: int = 4000,
     degradation: list[str] | None = None,
+    market: str = "cn",
+    factor_weights: dict[str, float] | None = None,
 ) -> str:
     """Build bounded context text for the LLM soft ranker."""
     sections: list[_ContextSection] = []
@@ -131,7 +137,8 @@ def build_llm_context(
             line_aware=True,
         ))
 
-    snapshot_context = summarize_snapshot_context(snapshot_df, title="全市场快照")
+    snapshot_title = "美股样本快照" if market == "us" else "全市场快照"
+    snapshot_context = summarize_snapshot_context(snapshot_df, title=snapshot_title, market=market)
     if snapshot_context:
         sections.append(_section(
             snapshot_context,
@@ -142,7 +149,7 @@ def build_llm_context(
             line_aware=True,
         ))
 
-    candidate_context = summarize_snapshot_context(candidate_df, title="候选池快照")
+    candidate_context = summarize_snapshot_context(candidate_df, title="候选池快照", market=market)
     if candidate_context:
         sections.append(_section(
             candidate_context,
@@ -153,7 +160,11 @@ def build_llm_context(
             line_aware=True,
         ))
 
-    candidate_profile = summarize_candidate_profile(candidate_df)
+    candidate_profile = summarize_candidate_profile(
+        candidate_df,
+        market=market,
+        factor_weights=factor_weights,
+    )
     if candidate_profile:
         sections.append(_section(
             candidate_profile,
@@ -167,7 +178,12 @@ def build_llm_context(
     return _join_bounded_context_sections(sections, max_chars=max_chars, degradation=degradation)
 
 
-def summarize_snapshot_context(df: pd.DataFrame | None, *, title: str) -> str:
+def summarize_snapshot_context(
+    df: pd.DataFrame | None,
+    *,
+    title: str,
+    market: str = "cn",
+) -> str:
     """Summarize breadth, activity and extremes from a snapshot DataFrame."""
     if df is None or df.empty:
         return ""
@@ -187,7 +203,10 @@ def summarize_snapshot_context(df: pd.DataFrame | None, *, title: str) -> str:
     if "amount" in df.columns:
         amount = pd.to_numeric(df["amount"], errors="coerce").dropna()
         if not amount.empty:
-            lines.append(f"成交额中位数: {amount.median():.0f}")
+            if market == "us":
+                lines.append(f"估算成交额中位数(USD): {amount.median():.0f}")
+            else:
+                lines.append(f"成交额中位数: {amount.median():.0f}")
     if "volume_ratio" in df.columns:
         volume_ratio = pd.to_numeric(df["volume_ratio"], errors="coerce").dropna()
         if not volume_ratio.empty:
@@ -196,23 +215,55 @@ def summarize_snapshot_context(df: pd.DataFrame | None, *, title: str) -> str:
     return "\n".join(lines)
 
 
-def summarize_candidate_profile(df: pd.DataFrame | None) -> str:
+def _us_profile_factor_supported(
+    df: pd.DataFrame,
+    factor_key: str,
+    factor_weights: dict[str, float] | None,
+) -> bool:
+    if factor_weights and factor_weights.get(factor_key, 0.0) > 0:
+        return True
+    if factor_key == "value":
+        return any(
+            col in df.columns and pd.to_numeric(df[col], errors="coerce").notna().any()
+            for col in ("pe_ratio", "pb_ratio")
+        )
+    if factor_key == "size":
+        return "total_mv" in df.columns and pd.to_numeric(df["total_mv"], errors="coerce").notna().any()
+    if factor_key == "theme_heat":
+        return any(
+            col in df.columns and df[col].fillna("").astype(str).str.strip().ne("").any()
+            for col in ("industry", "concepts")
+        )
+    return True
+
+
+def summarize_candidate_profile(
+    df: pd.DataFrame | None,
+    *,
+    market: str = "cn",
+    factor_weights: dict[str, float] | None = None,
+) -> str:
     """Summarize factor conflicts and leadership inside the candidate pool."""
     if df is None or df.empty:
         return ""
 
     lines = ["【候选池结构】"]
     factor_cols = {
-        "价值": "factor_value_score",
-        "流动性": "factor_liquidity_score",
-        "动量": "factor_momentum_score",
-        "反转": "factor_reversal_score",
-        "活跃度": "factor_activity_score",
-        "稳定性": "factor_stability_score",
-        "市值容量": "factor_size_score",
-        "主题热度": "factor_theme_heat_score",
+        "价值": ("value", "factor_value_score"),
+        "流动性": ("liquidity", "factor_liquidity_score"),
+        "动量": ("momentum", "factor_momentum_score"),
+        "反转": ("reversal", "factor_reversal_score"),
+        "活跃度": ("activity", "factor_activity_score"),
+        "稳定性": ("stability", "factor_stability_score"),
+        "市值容量": ("size", "factor_size_score"),
+        "主题热度": ("theme_heat", "factor_theme_heat_score"),
     }
-    available = {label: col for label, col in factor_cols.items() if col in df.columns}
+    available = {
+        label: col
+        for label, (factor_key, col) in factor_cols.items()
+        if col in df.columns
+        and (market != "us" or _us_profile_factor_supported(df, factor_key, factor_weights))
+    }
     if available:
         averages = []
         for label, col in available.items():
@@ -350,10 +401,10 @@ def _read_candidate_context_files(
             raise FileNotFoundError(f"Candidate context file not found: {path}")
         rows = _load_candidate_context_rows(path)
         for row in rows:
-            code = _normalize_code(row.get("code", row.get("代码", "")))
+            match_key = canonical_ticker_match_key(row.get("code", row.get("代码", "")))
             item = _format_candidate_context_row(row, candidate_codes, candidate_names)
             if item:
-                chunks.append((candidate_order.get(code, len(candidate_order)), row_position, item))
+                chunks.append((candidate_order.get(match_key, len(candidate_order)), row_position, item))
             row_position += 1
     return "\n".join(item for _, _, item in sorted(chunks))
 
@@ -368,10 +419,10 @@ def _format_candidate_context_rows(
     candidate_codes = set(candidate_names)
     chunks = []
     for idx, row in enumerate(rows):
-        code = _normalize_code(row.get("code", row.get("代码", "")))
+        match_key = canonical_ticker_match_key(row.get("code", row.get("代码", "")))
         item = _format_candidate_context_row(row, candidate_codes, candidate_names)
         if item:
-            chunks.append((candidate_order.get(code, len(candidate_order)), idx, item))
+            chunks.append((candidate_order.get(match_key, len(candidate_order)), idx, item))
     return "\n".join(item for _, _, item in sorted(chunks))
 
 
@@ -379,11 +430,11 @@ def _candidate_maps(candidate_df: pd.DataFrame) -> tuple[dict[str, str], dict[st
     candidate_names: dict[str, str] = {}
     candidate_order: dict[str, int] = {}
     for idx, (_, row) in enumerate(candidate_df.iterrows()):
-        code = _normalize_code(row.get("code", row.get("代码", "")))
-        if not code:
+        match_key = canonical_ticker_match_key(row.get("code", row.get("代码", "")))
+        if not match_key:
             continue
-        candidate_names[code] = str(row.get("name", row.get("名称", "")) or "")
-        candidate_order.setdefault(code, idx)
+        candidate_names[match_key] = str(row.get("name", row.get("名称", "")) or "")
+        candidate_order.setdefault(match_key, idx)
     return candidate_names, candidate_order
 
 
@@ -392,9 +443,11 @@ def _format_candidate_context_row(
     candidate_codes: set[str],
     candidate_names: dict[str, str],
 ) -> str:
-    code = _normalize_code(row.get("code", row.get("代码", "")))
-    if code not in candidate_codes:
+    raw_code = row.get("code", row.get("代码", ""))
+    match_key = canonical_ticker_match_key(raw_code)
+    if match_key not in candidate_codes:
         return ""
+    display_code = _normalize_code(raw_code) or match_key
     fields = []
     for column, label in _CANDIDATE_CONTEXT_COLUMNS.items():
         value = _safe_context_value(row.get(column))
@@ -402,8 +455,8 @@ def _format_candidate_context_row(
             fields.append(f"{label}:{value}")
     if not fields:
         return ""
-    name = _safe_context_value(row.get("name") or row.get("名称")) or candidate_names.get(code, "")
-    return f"- {code} {name}: " + "；".join(fields)
+    name = _safe_context_value(row.get("name") or row.get("名称")) or candidate_names.get(match_key, "")
+    return f"- {display_code} {name}: " + "；".join(fields)
 
 
 def _load_candidate_context_rows(path: Path) -> list[dict[str, object]]:

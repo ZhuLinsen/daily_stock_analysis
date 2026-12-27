@@ -24,6 +24,8 @@ import {
   getProviderTemplateOfficialSources,
   getProviderTemplateRegistration,
   isKnownProviderTemplate,
+  matchesProviderDefaultBaseUrl,
+  matchesProviderDefaultModels,
 } from './llmProviderTemplates';
 import { LLM_CHANNEL_EDITOR_TEXT, type LlmChannelEditorLocale } from './llmChannelEditorText';
 import { SettingsHelpButton } from './SettingsHelpButton';
@@ -1082,13 +1084,19 @@ const PROTOCOL_ALIASES: Record<string, string> = {
   openai_compat: 'openai',
 };
 
-function isVendorModelGatewayBaseUrl(baseUrl: string): boolean {
+function isVendorModelGatewayBaseUrl(baseUrl: string, provider = ''): boolean {
   const trimmed = baseUrl.trim();
   if (!trimmed) {
     return false;
   }
   try {
-    const hostname = new URL(trimmed).hostname.toLowerCase();
+    const { hostname, protocol } = new URL(trimmed);
+    if (provider === 'bedrock' || provider === 'bedrock_mantle') {
+      // A relay owns the entire Bedrock-prefixed ID. Only AWS uses the prefix for routing.
+      return (protocol === 'https:' || protocol === 'http:')
+        && !hostname.endsWith('.amazonaws.com')
+        && !/^bedrock-mantle\.[^.]+\.api\.aws$/.test(hostname);
+    }
     return hostname === 'requesty.ai' || hostname.endsWith('.requesty.ai') || hostname === 'api.x6.ai';
   } catch {
     return false;
@@ -1106,19 +1114,12 @@ function normalizeModelForRuntime(
     return trimmedModel;
   }
 
-  // Mirrors normalize_llm_channel_model: Vendor model IDs keep the OpenAI gateway route.
-  if (
-    protocol === 'openai'
-    && trimmedModel.includes('/')
-    && trimmedModel.split('/', 1)[0].trim().toLowerCase() !== 'openai'
-    && isVendorModelGatewayBaseUrl(baseUrl)
-  ) {
-    return `openai/${trimmedModel}`;
-  }
-
   if (trimmedModel.includes('/')) {
     const rawPrefix = trimmedModel.split('/', 1)[0].trim();
     const lowerPrefix = rawPrefix.toLowerCase();
+    if (protocol === 'openai' && lowerPrefix !== 'openai' && isVendorModelGatewayBaseUrl(baseUrl, lowerPrefix)) {
+      return `openai/${trimmedModel}`;
+    }
     const canonicalPrefix = PROTOCOL_ALIASES[lowerPrefix] || lowerPrefix;
     const isProtocolPrefix = canonicalPrefix === protocol;
     if (isProtocolPrefix || modelProviderPrefixes.has(lowerPrefix) || modelProviderPrefixes.has(canonicalPrefix)) {
@@ -1801,6 +1802,16 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
   const discoveryRequestIdRef = useRef(0);
   const capabilityNonceRef = useRef<Record<string, number>>({});
   const capabilityRequestIdRef = useRef(0);
+  const buildPresetOriginMap = (list: ChannelConfig[]): Record<string, string> => {
+    const origins: Record<string, string> = {};
+    for (const ch of list) {
+      if (isKnownProviderTemplate(ch.name)) {
+        origins[ch.id] = ch.name;
+      }
+    }
+    return origins;
+  };
+  const presetOriginByChannelIdRef = useRef<Record<string, string>>(buildPresetOriginMap(initialChannels));
 
   useEffect(() => {
     if (prevChannelsRef.current === channelsFingerprint
@@ -1835,13 +1846,20 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     pendingSaveFeedbackFingerprintRef.current = null;
     if (isExplicitReset) {
       removedInitialChannelNamesRef.current = new Set();
+      presetOriginByChannelIdRef.current = buildPresetOriginMap(initialChannels);
       setChannels(initialChannels);
       setRuntimeConfig(initialRuntimeConfig);
     } else if (resetAfterSave) {
       removedInitialChannelNamesRef.current = new Set();
+      presetOriginByChannelIdRef.current = buildPresetOriginMap(initialChannels);
       setChannels(initialChannels);
       setRuntimeConfig(initialRuntimeConfig);
     } else {
+      for (const nextInitial of initialChannels) {
+        if (!(nextInitial.id in presetOriginByChannelIdRef.current) && isKnownProviderTemplate(nextInitial.name)) {
+          presetOriginByChannelIdRef.current[nextInitial.id] = nextInitial.name;
+        }
+      }
       setChannels((currentChannels) => {
         const removedInitialChannelNames = removedInitialChannelNamesRef.current;
         const currentChannelNames = new Set(currentChannels.map((channel) => channel.name.toLowerCase()));
@@ -2085,6 +2103,21 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
 
   const updateChannel = (index: number, field: keyof ChannelConfig, value: string | boolean) => {
     const currentChannel = channels[index];
+    let trackedSourcePresetId: string | undefined;
+    if (currentChannel && field === 'name' && typeof value === 'string') {
+      if (isKnownProviderTemplate(currentChannel.name)) {
+        presetOriginByChannelIdRef.current[currentChannel.id] = currentChannel.name;
+      }
+      trackedSourcePresetId = presetOriginByChannelIdRef.current[currentChannel.id];
+      const matchedTarget = getProviderTemplate(value);
+      if (matchedTarget) {
+        if (isKnownProviderTemplate(matchedTarget.channelId)) {
+          presetOriginByChannelIdRef.current[currentChannel.id] = matchedTarget.channelId;
+        } else {
+          delete presetOriginByChannelIdRef.current[currentChannel.id];
+        }
+      }
+    }
     setChannels((previous) => previous.map((channel, rowIndex) => {
       if (rowIndex !== index) return channel;
       const updated = { ...channel, [field]: value };
@@ -2092,13 +2125,14 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
       if (field === 'name' && typeof value === 'string') {
         const newPreset = getProviderTemplate(value);
         if (newPreset) {
-          const oldPreset = getProviderTemplate(channel.name);
-          if (!updated.baseUrl || updated.baseUrl === (oldPreset?.baseUrl ?? '')) {
+          const oldPreset = getProviderTemplate(channel.name)
+            ?? (trackedSourcePresetId ? getProviderTemplate(trackedSourcePresetId) : undefined);
+          if (matchesProviderDefaultBaseUrl(updated.baseUrl, oldPreset)) {
             updated.baseUrl = newPreset.baseUrl;
           }
           updated.protocol = newPreset.protocol;
           updated.apiSurface = 'chat_completions';
-          if (!updated.models || updated.models === (oldPreset?.placeholderModels ?? '')) {
+          if (matchesProviderDefaultModels(updated.models, oldPreset)) {
             updated.models = newPreset.placeholderModels;
           }
         }
@@ -2144,6 +2178,7 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     delete testNonceRef.current[removedChannelId];
     delete discoveryNonceRef.current[removedChannelId];
     delete capabilityNonceRef.current[removedChannelId];
+    delete presetOriginByChannelIdRef.current[removedChannelId];
     setVisibleKeys((previous) => omitChannelStateKey(previous, removedChannelId));
     setTestStates((previous) => omitChannelStateKey(previous, removedChannelId));
     setDiscoveryStates((previous) => omitChannelStateKey(previous, removedChannelId));
@@ -2158,6 +2193,9 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     }
     addChannelIdRef.current += 1;
     const newChannelId = `added:${addChannelIdRef.current}`;
+    if (isKnownProviderTemplate(preset.channelId)) {
+      presetOriginByChannelIdRef.current[newChannelId] = preset.channelId;
+    }
     setChannels((previous) => {
       const existingNames = new Set(previous.map((channel) => channel.name));
       const baseName = addPreset === 'custom' ? 'custom' : addPreset;

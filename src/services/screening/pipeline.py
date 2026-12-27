@@ -7,7 +7,7 @@ import copy
 import logging
 import math
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -20,6 +20,7 @@ from src.services.screening.daily import enrich_daily_features
 from src.services.screening.dsa_provider import apply_dsa_provider_context
 from src.services.screening.filter import (
     apply_hard_filters,
+    filters_for_market,
     hard_filter_rejection_summary,
     hard_filter_waterfall,
     requires_daily_features,
@@ -46,6 +47,7 @@ from src.services.screening.scorer import (
 from src.services.screening.selection_variant import apply_seeded_selection_variant
 from src.services.screening.snapshot import fetch_snapshot_with_fallback
 from src.services.screening.strategy import load_all_strategies
+from src.utils.sanitize import sanitize_diagnostic_text
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +83,7 @@ def screen(
 
     Args:
         strategy: Strategy name (matches a YAML file in strategies/).
-        market: Market scope, currently only "cn".
+        market: Market scope ("cn" or "us").
         max_output: Override max output count from strategy.
         use_llm: Whether to use LLM for L2 ranking.
         llm_context: Optional market/news/theme context supplied to the LLM ranker.
@@ -182,6 +184,30 @@ def _screen_with_config(
         available = ", ".join(strategies.keys()) or "(none)"
         raise ValueError(f"Strategy '{strategy}' not found. Available: {available}")
 
+    snapshot_options = dict(
+        fallback_snapshot_path=config.fallback_snapshot_path,
+        fallback_max_age_hours=config.snapshot_fallback_max_age_hours,
+        cache_ttl_seconds=config.snapshot_cache_ttl_seconds,
+        market=market,
+    )
+    snapshot_df = None
+    switched_strategy = False
+    if market == "us" and strategy == "us_momentum_quality":
+        _emit_progress(progress_callback, 20, "正在扫描美股行业行情")
+        try:
+            snapshot_df = fetch_snapshot_with_fallback(
+                config.snapshot_source_priority,
+                required_columns=["total_mv", "industry", "price", "amount", "change_pct"],
+                us_sector_scan=True,
+                **snapshot_options,
+            )
+        except RuntimeError as exc:
+            if "us_liquid_momentum" not in strategies:
+                raise
+            # History-only pools lack market caps. Switch filters, scoring and result labels together.
+            strategy = "us_liquid_momentum"
+            switched_strategy = True
+            degradation.append(f"US sector scan switched to us_liquid_momentum: {sanitize_diagnostic_text(exc)}")
     strat = strategies[strategy]
     effective_analysis_skills = normalize_analysis_skills(strat.analysis_skills)
     screening = strat.screening
@@ -190,6 +216,10 @@ def _screen_with_config(
             f"Strategy '{strategy}' does not support market '{market}'. "
             f"Supported: {', '.join(screening.market_scope)}"
         )
+    effective_hard_filters = filters_for_market(screening.hard_filters, market)
+    effective_portfolio_diversity_enabled = bool(
+        config.portfolio_diversity_enabled and market == "cn"
+    )
     output_count = max_output or screening.max_output
     analyzer_names = normalize_post_analyzers(
         post_analyzers if post_analyzers is not None else config.post_analyzers
@@ -200,32 +230,38 @@ def _screen_with_config(
         post_analysis_max_picks
         or deep_analysis_max_picks
     )
-    daily_needed = requires_daily_features(screening.hard_filters)
+    daily_needed = requires_daily_features(effective_hard_filters)
     daily_requested = config.daily_enrich_enabled if daily_enrich is None else daily_enrich
     daily_limit = daily_enrich_max_candidates or config.daily_enrich_max_candidates
-    snapshot_filters = without_daily_filters(screening.hard_filters) if daily_needed else screening.hard_filters
+    snapshot_filters = without_daily_filters(effective_hard_filters) if daily_needed else effective_hard_filters
 
     # 2. Fetch snapshot
-    _emit_progress(progress_callback, 25, "正在读取全市场快照")
-    snapshot_df = fetch_snapshot_with_fallback(
-        config.snapshot_source_priority,
-        required_columns=_required_snapshot_columns(snapshot_filters),
-        fallback_snapshot_path=config.fallback_snapshot_path,
-        fallback_max_age_hours=config.snapshot_fallback_max_age_hours,
-        cache_ttl_seconds=config.snapshot_cache_ttl_seconds,
-        market=market,
+    _emit_progress(
+        progress_callback,
+        25,
+        "正在读取美股样本快照" if market == "us" else "正在读取全市场快照",
     )
+    if snapshot_df is None:
+        snapshot_df = fetch_snapshot_with_fallback(
+            config.snapshot_source_priority,
+            required_columns=_required_snapshot_columns(snapshot_filters),
+            **snapshot_options,
+        )
     effective_industry_map_files = (
         list(industry_map_files)
         if industry_map_files is not None
-        else list(config.industry_map_files)
+        else (list(config.industry_map_files) if market == "cn" else [])
     )
     effective_industry_provider = (
         industry_provider
         if industry_provider is not None
         else config.industry_provider
     )
-    effective_industry_provider = str(effective_industry_provider or "none").strip().lower()
+    effective_industry_provider = (
+        "none"
+        if market != "cn"
+        else str(effective_industry_provider or "none").strip().lower()
+    )
     if effective_industry_map_files or effective_industry_provider not in {"", "none", "off", "false"}:
         snapshot_df, industry_notes = enrich_industry_concepts(
             snapshot_df,
@@ -238,8 +274,24 @@ def _screen_with_config(
         degradation.extend(f"Industry/concepts enrichment: {item}" for item in industry_notes)
     snapshot_count = len(snapshot_df)
     snapshot_source = str(snapshot_df.attrs.get("snapshot_source", ""))
-    source_errors = [str(item) for item in snapshot_df.attrs.get("source_errors", [])]
+    snapshot_meta = (
+        dict(snapshot_df.attrs.get("snapshot_meta"))
+        if isinstance(snapshot_df.attrs.get("snapshot_meta"), dict)
+        else {}
+    )
+    if switched_strategy:
+        snapshot_meta["strategy_fallback"] = strategy
+    source_errors = [
+        sanitize_diagnostic_text(item)
+        for item in snapshot_df.attrs.get("source_errors", [])
+        if str(item).strip()
+    ]
     degradation.extend(f"Snapshot source fallback: {item}" for item in source_errors)
+    degradation.extend(
+        sanitize_diagnostic_text(item)
+        for item in snapshot_df.attrs.get("us_coverage_warnings", [])
+        if str(item).strip()
+    )
     if bool(snapshot_df.attrs.get("fallback_used")):
         stale_age = snapshot_df.attrs.get("stale_age_hours")
         if stale_age is None:
@@ -275,6 +327,7 @@ def _screen_with_config(
             run_id=run_id,
             degradation=[*degradation, "No candidates after hard filter"],
             snapshot_source=snapshot_source,
+            snapshot_meta=snapshot_meta,
             source_errors=source_errors,
             strategy_version=strat.version,
             strategy_category=strat.category,
@@ -283,7 +336,7 @@ def _screen_with_config(
             post_analyzers=analyzer_names,
             daily_enriched=False,
             risk_enabled=config.risk_enabled,
-            portfolio_diversity_enabled=config.portfolio_diversity_enabled,
+            portfolio_diversity_enabled=effective_portfolio_diversity_enabled,
         )
 
     daily_enriched = False
@@ -292,17 +345,27 @@ def _screen_with_config(
         provisional = _sort_screened_candidates(compute_screen_scores(df, screening), screening)
         enrich_count = min(daily_limit, len(provisional))
         daily_candidates = provisional.head(enrich_count)
+        effective_daily_source = "yfinance" if market == "us" else config.daily_source
+        us_max_bar_date: date | None = None
+        if market == "us":
+            raw_as_of = str(snapshot_meta.get("as_of") or "").strip()[:10]
+            if raw_as_of:
+                try:
+                    us_max_bar_date = date.fromisoformat(raw_as_of)
+                except ValueError:
+                    us_max_bar_date = None
         try:
             enriched = enrich_daily_features(
                 daily_candidates,
                 max_rows=enrich_count,
                 lookback_days=config.daily_lookback_days,
-                source=config.daily_source,
+                source=effective_daily_source,
                 fetch_retries=config.daily_fetch_retries,
                 cache_dir=config.daily_history_cache_dir,
                 cache_ttl_seconds=config.daily_history_cache_ttl_hours * 3600,
                 max_workers=config.daily_fetch_max_workers,
                 history_fetcher=daily_history_fetcher,
+                max_bar_date=us_max_bar_date,
             )
             daily_enriched = True
             daily_errors = [str(item) for item in enriched.attrs.get("daily_errors", [])]
@@ -337,7 +400,7 @@ def _screen_with_config(
                 degradation.append(f"Daily K-line enrichment row errors: {sample}{suffix}")
             if daily_needed:
                 if explain_filters:
-                    daily_waterfall = hard_filter_waterfall(enriched, screening.hard_filters)
+                    daily_waterfall = hard_filter_waterfall(enriched, effective_hard_filters)
                     if daily_waterfall:
                         degradation.append(
                             "Daily hard-filter waterfall: "
@@ -345,10 +408,10 @@ def _screen_with_config(
                         )
                 daily_filter_rejections = hard_filter_rejection_summary(
                     enriched,
-                    screening.hard_filters,
+                    effective_hard_filters,
                     limit=6,
                 )
-                df = apply_hard_filters(enriched, screening.hard_filters)
+                df = apply_hard_filters(enriched, effective_hard_filters)
                 after_filter_count = len(df)
                 if daily_filter_rejections:
                     degradation.append(
@@ -378,12 +441,13 @@ def _screen_with_config(
             run_id=run_id,
             degradation=[*degradation, "No candidates after daily hard filter"],
             snapshot_source=snapshot_source,
+            snapshot_meta=snapshot_meta,
             source_errors=source_errors,
             post_analyzers=analyzer_names,
             daily_enriched=daily_enriched,
             daily_enrich_count=daily_enrich_count,
             risk_enabled=config.risk_enabled,
-            portfolio_diversity_enabled=config.portfolio_diversity_enabled,
+            portfolio_diversity_enabled=effective_portfolio_diversity_enabled,
         )
 
     # 4. Compute screen_score
@@ -398,7 +462,8 @@ def _screen_with_config(
     df_top = df.head(top_k)
 
     # 6. Build Pick list
-    picks = _df_to_picks(df_top)
+    effective_weights = normalized_factor_weights(screening)
+    picks = _df_to_picks(df_top, market=market, factor_weights=effective_weights)
 
     # 6.5. Host-provided candidate context, e.g. DSA realtime quote,
     # fundamentals, and news. This runs before LLM ranking so L2 can use it.
@@ -425,7 +490,7 @@ def _screen_with_config(
             if collect_llm_candidate_context is None
             else collect_llm_candidate_context
         )
-        if should_collect_candidate_context:
+        if should_collect_candidate_context and market == "cn":
             candidate_context_rows, candidate_context_errors = collect_candidate_context(
                 df_top,
                 max_rows=(
@@ -469,6 +534,8 @@ def _screen_with_config(
             event_profile=screening.event_profile,
             max_chars=config.llm_context_max_chars,
             degradation=llm_context_degradation,
+            market=market,
+            factor_weights=effective_weights,
         )
         degradation.extend(llm_context_degradation)
         llm_prompt_degradation: list[str] = []
@@ -529,7 +596,7 @@ def _screen_with_config(
     # 9. LLM-driven portfolio overlay. This runs before trimming so an
     # over-crowded sector can make room for a comparable candidate elsewhere.
     portfolio_concentration_notes: list[str] = []
-    if config.portfolio_diversity_enabled:
+    if effective_portfolio_diversity_enabled and screening.portfolio_profile.get("mode") != "hard_cap":
         picks, portfolio_concentration_notes = apply_portfolio_overlay(
             picks,
             max_same_sector=config.portfolio_max_same_llm_sector,
@@ -576,6 +643,13 @@ def _screen_with_config(
         )
         degradation.extend(post_degradation)
 
+    if screening.portfolio_profile.get("mode") == "hard_cap":
+        # Apply after post-analysis re-ranking and before rotation, even without an LLM.
+        picks, portfolio_concentration_notes = apply_portfolio_overlay(
+            picks, profile=screening.portfolio_profile,
+        )
+        effective_portfolio_diversity_enabled = True
+
     # Apply selection variant after post-analyzers to ensure rotation respects
     # final_score adjustments made by L3 analyzers (e.g. scorecard/dsa).
     selection_variant = apply_seeded_selection_variant(
@@ -614,13 +688,14 @@ def _screen_with_config(
         ranking_mode="llm" if llm_ranked else "factor",
         degradation=degradation,
         snapshot_source=snapshot_source,
+        snapshot_meta=snapshot_meta,
         source_errors=source_errors,
         deep_analysis_requested=("dsa" in analyzer_names),
         post_analyzers=analyzer_names,
         daily_enriched=daily_enriched,
         daily_enrich_count=daily_enrich_count,
         risk_enabled=config.risk_enabled,
-        portfolio_diversity_enabled=config.portfolio_diversity_enabled,
+        portfolio_diversity_enabled=effective_portfolio_diversity_enabled,
         portfolio_concentration_notes=portfolio_concentration_notes,
         result_variant_applied=selection_variant.applied,
         result_variant_pool_size=selection_variant.pool_size,
@@ -641,7 +716,30 @@ def _emit_progress(
         logger.debug("Screening progress callback failed: %s", exc)
 
 
-def _df_to_picks(df: pd.DataFrame) -> list[Pick]:
+def _is_us_factor_supported(
+    factor: str,
+    row: pd.Series,
+    factor_weights: dict[str, float] | None,
+) -> bool:
+    if factor_weights and factor_weights.get(factor, 0.0) > 0:
+        return True
+    if factor == "value":
+        return _safe_float(row.get("pe_ratio")) is not None or _safe_float(row.get("pb_ratio")) is not None
+    if factor == "size":
+        return _safe_float(row.get("total_mv")) is not None
+    if factor == "activity":
+        return _safe_float(row.get("turnover_rate")) is not None or _safe_float(row.get("volume_ratio")) is not None
+    if factor in {"theme_heat", "topic_alignment"}:
+        return bool(_safe_text(row.get("industry")) or _safe_text(row.get("concepts")))
+    return True
+
+
+def _df_to_picks(
+    df: pd.DataFrame,
+    *,
+    market: str = "cn",
+    factor_weights: dict[str, float] | None = None,
+) -> list[Pick]:
     """Convert DataFrame rows to Pick objects."""
     picks = []
     factor_cols = factor_score_columns()
@@ -650,6 +748,7 @@ def _df_to_picks(df: pd.DataFrame) -> list[Pick]:
             factor: _safe_float(row.get(col)) or 0.0
             for factor, col in factor_cols.items()
             if col in df.columns
+            and (market != "us" or _is_us_factor_supported(factor, row, factor_weights))
         }
         picks.append(Pick(
             rank=i + 1,

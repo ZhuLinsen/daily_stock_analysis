@@ -364,7 +364,7 @@ def _apply_deployment_generation_policy(
     """Apply per-deployment temperature policy right before protocol serialization.
 
     Ensures:
-    1. Models that reject ``temperature`` (e.g. Claude 5+, GPT-5/6, o-series)
+    1. Models that reject ``temperature`` (e.g. Claude 5+, GPT-5/6, o-series, MiniMax M4)
        omit it even when a YAML deployment sets ``litellm_params.temperature``.
     2. Mixed-provider shared aliases preserve the caller's requested temperature
        when failing over from an omitting deployment to a non-omitting backup.

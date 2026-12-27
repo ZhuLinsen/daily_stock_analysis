@@ -212,7 +212,7 @@ class TickFlowFetcher(BaseFetcher):
         if raw.empty:
             return pd.DataFrame(columns=["code", *STANDARD_COLUMNS])
 
-        normalized = pd.DataFrame()
+        normalized = pd.DataFrame(index=raw.index)
         normalized["date"] = self._extract_date_series(raw)
         normalized["code"] = normalize_stock_code(stock_code)
         for column in ("open", "high", "low", "close", "amount"):
@@ -220,21 +220,34 @@ class TickFlowFetcher(BaseFetcher):
 
         # TickFlow daily volume is in lots for A-shares; project standard is shares.
         normalized["volume"] = self._cn_lots_to_shares(raw.get("volume"))
-
+        has_upstream_pct_chg = False
         if "pct_chg" in raw.columns:
             normalized["pct_chg"] = pd.to_numeric(raw["pct_chg"], errors="coerce")
+            has_upstream_pct_chg = True
         elif "change_pct" in raw.columns:
             normalized["pct_chg"] = self._ratio_series_to_percent(raw["change_pct"])
-        else:
-            close = pd.to_numeric(normalized["close"], errors="coerce")
-            normalized["pct_chg"] = close.pct_change().fillna(0.0) * 100.0
+            has_upstream_pct_chg = True
 
-        normalized = normalized.dropna(subset=["date", "close", "volume"])
-        normalized = normalized.sort_values("date", ascending=True).reset_index(drop=True)
+        normalized = normalized.dropna(subset=["date"]).sort_values("date", ascending=True).reset_index(drop=True)
+
+        from .base import derive_pct_chg_with_missing_dates
+
+        pct_chg_missing_dates: frozenset[str] = frozenset()
+        if not has_upstream_pct_chg:
+            raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                normalized.get("date"),
+                normalized["close"],
+            )
+            normalized["pct_chg"] = raw_pct_chg.fillna(0.0)
+
+        self._remember_close_gaps(normalized)
+        normalized = normalized.dropna(subset=["close", "volume"]).reset_index(drop=True)
         result = normalized[["code", *STANDARD_COLUMNS]]
         result.attrs["price_adjustment"] = (
             "unadjusted" if self.kline_adjust == "none" else self.kline_adjust
         )
+        if pct_chg_missing_dates:
+            result.attrs["pct_chg_missing_dates"] = pct_chg_missing_dates
         return result
 
     @staticmethod
@@ -615,7 +628,9 @@ class TickFlowFetcher(BaseFetcher):
             return 0
 
         if end_date is None:
-            end_date = datetime.now().strftime("%Y-%m-%d")
+            from src.core.trading_calendar import get_effective_trading_date
+
+            end_date = get_effective_trading_date("cn").strftime("%Y-%m-%d")
         if start_date is None:
             lookback_days = min(requested_days * 2, _MAX_DAILY_PREFETCH_LOOKBACK_DAYS)
             start_dt = datetime.strptime(end_date, "%Y-%m-%d") - timedelta(days=lookback_days)

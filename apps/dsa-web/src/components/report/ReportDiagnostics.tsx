@@ -1,9 +1,11 @@
 import type React from 'react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Activity, Check, ChevronDown, Copy, TriangleAlert, Workflow } from 'lucide-react';
+import { AnalysisContextSummary } from './AnalysisContextSummary';
 import { historyApi } from '../../api/history';
 import { formatUiText, UI_TEXT } from '../../i18n/uiText';
 import type {
+  AnalysisContextPackOverview,
   ReportLanguage,
   RunDiagnosticComponent,
   RunDiagnosticComponentStatus,
@@ -17,6 +19,7 @@ import { Badge, Button, Card, StatusDot } from '../common';
 interface ReportDiagnosticsProps {
   recordId?: number;
   summary?: RunDiagnosticSummary;
+  overview?: AnalysisContextPackOverview | null;
   language?: ReportLanguage;
   onOpenRunFlow?: (recordId: number) => void;
 }
@@ -28,6 +31,7 @@ const COMPONENT_ORDER = [
   'realtime_quote',
   'daily_data',
   'news',
+  'chip',
   'llm',
   'notification',
   'history',
@@ -40,16 +44,17 @@ const TEXT = {
     loading: '诊断加载中...',
     unavailable: '运行诊断暂不可用',
     noComponents: '暂无组件诊断',
-    components: '关键链路',
+    issues: '异常',
+    gaps: '缺少记录',
+    incomplete: '记录不完整',
+    chip: { estimated: '本地估算', recovered: '已获取', unavailable: '未获取', later: '初始输入无筹码' },
+    missingNews: '（初始输入没有新闻，后续是否补充未记录）',
+    input: { available: '已进入分析', missing: '未进入分析', not_supported: '不支持此项', fetch_failed: '获取失败，未进入分析', partial: '部分输入', fallback: '备用数据', stale: '数据过期', estimated: '估算数据', unknown: '未记录输入情况' },
     advanced: '高级字段',
     copy: '复制排障信息',
     copied: '已复制',
     copyFailed: '复制失败',
     scope: '抓取 / LLM / 保存 / 通知链路',
-    trace: 'Trace',
-    task: 'Task',
-    query: 'Query',
-    trigger: '触发来源',
     overall: {
       normal: '正常',
       degraded: '部分降级',
@@ -58,7 +63,7 @@ const TEXT = {
     },
     component: {
       ok: '正常',
-      degraded: '最近失败后已降级',
+      degraded: '已降级',
       failed: '失败',
       unknown: '未知',
       not_configured: '未配置',
@@ -71,16 +76,17 @@ const TEXT = {
     loading: 'Loading diagnostics...',
     unavailable: 'Diagnostics unavailable',
     noComponents: 'No component diagnostics',
-    components: 'Key Path',
+    issues: 'Issues',
+    gaps: 'Missing records',
+    incomplete: 'Incomplete records',
+    chip: { estimated: 'Local estimate', recovered: 'Retrieved', unavailable: 'Unavailable', later: 'Absent from initial inputs' },
+    missingNews: 'The initial input had no news. Later additions were not tracked.',
+    input: { available: 'Included', missing: 'Not included', not_supported: 'Unsupported', fetch_failed: 'Fetch failed, not included', partial: 'Partial input', fallback: 'Fallback data', stale: 'Stale data', estimated: 'Estimated data', unknown: 'Input not recorded' },
     advanced: 'Advanced Fields',
     copy: 'Copy diagnostics',
     copied: 'Copied',
     copyFailed: 'Copy failed',
     scope: 'Fetch / LLM / save / notification path',
-    trace: 'Trace',
-    task: 'Task',
-    query: 'Query',
-    trigger: 'Trigger',
     overall: {
       normal: 'Normal',
       degraded: 'Degraded',
@@ -89,7 +95,7 @@ const TEXT = {
     },
     component: {
       ok: 'Normal',
-      degraded: 'Recent failure',
+      degraded: 'Reduced coverage',
       failed: 'Failed',
       unknown: 'Unknown',
       not_configured: 'Not configured',
@@ -102,16 +108,17 @@ const TEXT = {
     loading: '진단 불러오는 중...',
     unavailable: '실행 진단을 사용할 수 없음',
     noComponents: '컴포넌트 진단 없음',
-    components: '핵심 경로',
+    issues: '이상',
+    gaps: '기록 누락',
+    incomplete: '기록 불완전',
+    chip: { estimated: '로컬 추정치', recovered: '수집 완료', unavailable: '수집 불가', later: '초기 입력에 없음' },
+    missingNews: '초기 입력에 뉴스가 없었으며 이후 추가 여부는 기록되지 않았습니다.',
+    input: { available: '분석에 포함', missing: '분석에 미포함', not_supported: '지원 안 됨', fetch_failed: '수집 실패로 미포함', partial: '일부 입력', fallback: '대체 데이터', stale: '오래된 데이터', estimated: '추정 데이터', unknown: '입력 기록 없음' },
     advanced: '고급 필드',
     copy: '진단 정보 복사',
     copied: '복사됨',
     copyFailed: '복사 실패',
     scope: '수집 / LLM / 저장 / 알림 경로',
-    trace: 'Trace',
-    task: 'Task',
-    query: 'Query',
-    trigger: '트리거',
     overall: {
       normal: '정상',
       degraded: '부분 강등',
@@ -120,7 +127,7 @@ const TEXT = {
     },
     component: {
       ok: '정상',
-      degraded: '최근 실패 후 강등',
+      degraded: '일부 제한',
       failed: '실패',
       unknown: '알 수 없음',
       not_configured: '미설정',
@@ -145,11 +152,10 @@ const COMPONENT_STATUS_STYLE: Record<RunDiagnosticComponentStatus, { variant: Ba
   skipped: { variant: 'default', tone: 'neutral' },
 };
 
-const compactId = (value?: string): string | null => {
-  const text = (value || '').trim();
-  if (!text) return null;
-  if (text.length <= 28) return text;
-  return `${text.slice(0, 10)}...${text.slice(-8)}`;
+const INPUT_KEYS: Record<string, string> = {
+  realtime_quote: 'quote',
+  daily_data: 'daily_bars',
+  chip: 'chip',
 };
 
 const getOrderedComponents = (
@@ -169,6 +175,7 @@ const getOrderedComponents = (
 export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
   recordId,
   summary,
+  overview,
   language = 'zh',
   onOpenRunFlow,
 }) => {
@@ -241,24 +248,22 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
   const loadFailed = !summary && Boolean(fetchedForRecord?.failed);
   const isLoading = Boolean(recordId && !summary && !fetchedForRecord);
 
+  const hasInputs = Boolean(overview?.blocks?.length);
   const visibleSummary = useMemo<RunDiagnosticSummary | null>(() => {
     if (loadedSummary) {
       return loadedSummary;
     }
-    if (!recordId && !summary) {
-      return null;
-    }
-    if (!isLoading && !loadFailed) {
+    if (!hasInputs && !isLoading && !loadFailed) {
       return null;
     }
     return {
       status: 'unknown',
       statusLabel: text.overall.unknown,
-      reason: loadFailed ? text.unavailable : text.loading,
+      reason: isLoading ? text.loading : text.unavailable,
       components: {},
       copyText: '',
     };
-  }, [isLoading, loadFailed, loadedSummary, recordId, summary, text]);
+  }, [hasInputs, isLoading, loadFailed, loadedSummary, text]);
 
   const copyIdentity = `${recordId ?? ''}\u0000${visibleSummary?.copyText ?? ''}`;
   const [prevCopyIdentity, setPrevCopyIdentity] = useState(copyIdentity);
@@ -281,14 +286,80 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
     return null;
   }
 
-  const statusStyle = OVERALL_STATUS_STYLE[visibleSummary.status] || OVERALL_STATUS_STYLE.unknown;
-  const statusLabel = text.overall[visibleSummary.status] || visibleSummary.statusLabel;
   const components = getOrderedComponents(visibleSummary.components);
-  const traceId = compactId(visibleSummary.traceId);
-  const taskId = compactId(visibleSummary.taskId);
-  const queryId = compactId(visibleSummary.queryId);
+  const inputCards = new Map<string, React.ReactNode>();
+  const serviceCards: React.ReactNode[] = [];
+  for (const component of components) {
+    const inputKey = INPUT_KEYS[component.key];
+    const details = component.details;
+    const recorded = details?.analysisInputStatus ?? details?.analysis_input_status;
+    const block = overview?.blocks?.find(item => item.key === inputKey);
+    const status = block?.status ?? recorded;
+    // Agent searches can run after the input snapshot. Keep the run's news
+    // diagnosis authoritative, including when it confirms later delivery.
+    const missingNews = component.key === 'news' && component.status === 'degraded'
+      && recorded === 'missing' && !(details?.evidenceScope ?? details?.evidence_scope);
+    const inputStatus = typeof status === 'string' && Object.hasOwn(text.input, status)
+      ? text.input[status as keyof typeof text.input] : text.input.unknown;
+    const chipSources = component.key === 'chip' ? details?.successfulSources ?? details?.successful_sources : null;
+    const chipOutcome = Array.isArray(chipSources) && component.status === 'degraded'
+      ? (chipSources.length ? text.chip.recovered : text.chip.unavailable) : null;
+    const estimatedChip = component.key === 'chip' && (component.status === 'degraded' || component.status === 'ok')
+      && (status === 'estimated' || recorded === 'estimated') && chipOutcome !== text.chip.unavailable;
+    const componentLabel = estimatedChip ? text.chip.estimated : chipOutcome ?? (text.component[component.status] || component.status);
+    const showInput = inputKey && component.status !== 'skipped'
+      && (status || (component.status !== 'unknown' && !chipOutcome));
+    const style = estimatedChip && component.status === 'degraded'
+      ? { variant: 'info', tone: 'info' } as const
+      : COMPONENT_STATUS_STYLE[component.status] ?? COMPONENT_STATUS_STYLE.unknown;
+    const card = (
+      <div key={component.key} className="home-subpanel min-w-0 p-3">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
+            <span className="break-words text-sm font-medium text-foreground">{component.label}</span>
+            {showInput && (
+              <span className="text-xs text-secondary-text">
+                {component.key === 'chip' && status === 'missing' && (component.status === 'ok' || chipOutcome === text.chip.recovered)
+                  ? text.chip.later : estimatedChip && status === 'estimated' ? text.input.available : inputStatus}
+              </span>
+            )}
+          </div>
+          <Badge variant={style.variant} className="shrink-0 gap-1.5 shadow-none">
+            <StatusDot tone={style.tone} className="h-1.5 w-1.5" />
+            {componentLabel}
+          </Badge>
+        </div>
+        <p className="mt-1 break-words text-xs leading-5 text-secondary-text">
+          {!estimatedChip && block?.source && !component.message?.toLowerCase().includes(block.source.toLowerCase()) && `${block.source} · `}
+          {component.message}{missingNews && ` ${text.missingNews}`}
+        </p>
+      </div>
+    );
+    const key = inputKey ?? component.key;
+    if (inputKey || key === 'news' || overview?.blocks?.some(item => item.key === key)) {
+      inputCards.set(key, card);
+    } else {
+      serviceCards.push(card);
+    }
+  }
+  const inputIssues = overview?.blocks?.filter(block =>
+    !inputCards.has(block.key) && ['missing', 'fetch_failed'].includes(block.status)).length ?? 0;
+  const issues = inputIssues + components.filter(({ status }) => status === 'failed' || status === 'degraded').length;
+  const gaps = components.filter(({ status }) => status === 'unknown').length;
+  const incomplete = visibleSummary.status === 'normal' && (gaps > 0 || issues > 0);
+  const statusStyle = OVERALL_STATUS_STYLE[incomplete ? 'unknown' : visibleSummary.status] || OVERALL_STATUS_STYLE.unknown;
+  const statusLabel = incomplete ? text.incomplete : text.overall[visibleSummary.status] || visibleSummary.statusLabel || text.overall.unknown;
+  const reason = typeof visibleSummary.reason === 'string' ? visibleSummary.reason.trim() : '';
+  const showReason = reason && reason !== statusLabel && reason !== visibleSummary.statusLabel && reason !== text.overall[visibleSummary.status]
+    && !components.some(({ message }) => message === reason);
   const hasCopyText = Boolean(visibleSummary.copyText && !isLoading);
   const advancedPayload = {
+    initialInputs: hasInputs ? {
+      counts: overview?.counts,
+      newsResultCount: overview?.metadata?.newsResultCount,
+      blocks: overview?.blocks.map(({ key, status, source, warnings, missingReasons }) =>
+        ({ key, status, source, warnings, missingReasons })),
+    } : undefined,
     traceId: visibleSummary.traceId,
     taskId: visibleSummary.taskId,
     queryId: visibleSummary.queryId,
@@ -304,7 +375,7 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
     }, {}),
   };
   const hasAdvancedPayload = Boolean(
-    visibleSummary.traceId
+    hasInputs || visibleSummary.traceId
     || visibleSummary.taskId
     || visibleSummary.queryId
     || visibleSummary.stockCode
@@ -351,16 +422,21 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
   return (
     <Card variant="bordered" padding="none" className="home-panel-card text-left">
       <details data-testid="run-diagnostics" className="group">
-        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-3">
           <div className="flex min-w-0 items-center gap-3">
             <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-cyan/10 text-cyan">
               <Activity className="h-4 w-4" aria-hidden="true" />
             </span>
             <span className="min-w-0">
-              <span className="label-uppercase">{text.eyebrow}</span>
-              <span className="mt-0.5 block truncate text-base font-semibold text-foreground">
+              <span className="label-uppercase mr-2 hidden sm:inline">{text.eyebrow}</span>
+              <span className="text-base font-semibold text-foreground">
                 {text.title}
               </span>
+              {(issues > 0 || gaps > 0) && (
+                <span className="block text-xs text-secondary-text">
+                  {[issues && `${text.issues} ${issues}`, gaps && `${text.gaps} ${gaps}`].filter(Boolean).join(' · ')}
+                </span>
+              )}
             </span>
           </div>
           <span className="flex shrink-0 items-center gap-2">
@@ -371,42 +447,16 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
               <StatusDot tone={statusStyle.tone} className="h-1.5 w-1.5" />
               {statusLabel}
             </Badge>
-            <span className="hidden home-accent-chip px-2 py-0.5 text-xs text-muted-text md:inline-flex">
+            <span className="sr-only">
               {text.scope}
             </span>
             <ChevronDown className="h-4 w-4 text-muted-text transition-transform group-open:rotate-180" aria-hidden="true" />
           </span>
         </summary>
 
-        <div className="home-divider space-y-4 border-t px-4 pb-4 pt-3">
+        <div className="home-divider @container space-y-3 border-t px-4 pb-4 pt-3">
           <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
-            <div className="min-w-0 space-y-2">
-              <p className="text-sm leading-6 text-foreground">
-                {visibleSummary.reason}
-              </p>
-              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-text">
-                {traceId ? (
-                  <span className="home-accent-chip px-2 py-0.5 font-mono">
-                    {text.trace}: {traceId}
-                  </span>
-                ) : null}
-                {taskId ? (
-                  <span className="home-accent-chip px-2 py-0.5 font-mono">
-                    {text.task}: {taskId}
-                  </span>
-                ) : null}
-                {queryId ? (
-                  <span className="home-accent-chip px-2 py-0.5 font-mono">
-                    {text.query}: {queryId}
-                  </span>
-                ) : null}
-                {visibleSummary.triggerSource ? (
-                  <span className="home-accent-chip px-2 py-0.5">
-                    {text.trigger}: {visibleSummary.triggerSource}
-                  </span>
-                ) : null}
-              </div>
-            </div>
+            {showReason && <p className="min-w-0 text-sm leading-6 text-foreground">{reason}</p>}
             <div className="flex shrink-0 flex-wrap items-center gap-2">
               {recordId !== undefined && onOpenRunFlow ? (
                 <Button
@@ -439,37 +489,15 @@ export const ReportDiagnostics: React.FC<ReportDiagnosticsProps> = ({
             </div>
           </div>
 
-          <div>
-            <span className="label-uppercase">{text.components}</span>
-            <div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-2">
-              {components.length > 0 ? components.map((component) => {
-                const componentStyle = COMPONENT_STATUS_STYLE[component.status] || COMPONENT_STATUS_STYLE.unknown;
-                const componentLabel = text.component[component.status] || component.status;
-                return (
-                  <div key={component.key} className="home-subpanel p-3">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium text-foreground">
-                          {component.label}
-                        </p>
-                        <p className="mt-1 text-xs leading-5 text-secondary-text">
-                          {component.message}
-                        </p>
-                      </div>
-                      <Badge variant={componentStyle.variant} className="shrink-0 gap-1.5 shadow-none">
-                        <StatusDot tone={componentStyle.tone} className="h-1.5 w-1.5" />
-                        {componentLabel}
-                      </Badge>
-                    </div>
-                  </div>
-                );
-              }) : (
-                <p className="home-subpanel p-3 text-sm text-secondary-text">
-                  {text.noComponents}
-                </p>
-              )}
+          <AnalysisContextSummary overview={overview} cards={inputCards} language={reportLanguage} />
+          {serviceCards.length > 0 && (
+            <div className="grid grid-cols-1 gap-2 @min-[32rem]:grid-cols-3">
+              {serviceCards}
             </div>
-          </div>
+          )}
+          {!components.length && !hasInputs && (
+            <p className="home-subpanel p-3 text-sm text-secondary-text">{text.noComponents}</p>
+          )}
 
           {hasAdvancedPayload ? (
             <details className="home-subpanel group/advanced p-3">

@@ -168,19 +168,21 @@ export const historyApi = {
 
   /**
    * 按日期获取各股当日最新分析（issue #1661 首页历史区日期回看）
-   * @param date 北京时间（Asia/Shanghai）的分析生成日期 YYYY-MM-DD
+   * @param date 北京时间（Asia/Shanghai）的分析生成日期 YYYY-MM-DD；
+   *              缺省/空串时不按日期筛选，返回全部历史记录倒序（issue #2789）
    */
   getDaily: async (
-    date: string,
+    date: string | null | undefined,
     options: { signal?: AbortSignal; language?: string; page?: number; limit?: number } = {},
   ): Promise<DailyHistoryListResponse> => {
+    const queryParams: Record<string, string | number> = {
+      language: options.language ?? 'zh',
+      page: options.page ?? 1,
+      limit: options.limit ?? 20,
+    };
+    if (date) queryParams.date = date;
     const response = await apiClient.get<Record<string, unknown>>('/api/v1/history/daily', {
-      params: {
-        date,
-        language: options.language ?? 'zh',
-        page: options.page ?? 1,
-        limit: options.limit ?? 20,
-      },
+      params: queryParams,
       signal: options.signal,
     });
 

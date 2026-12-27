@@ -9,6 +9,7 @@ import math
 import re
 
 _NULL_TEXT_VALUES = {"", "nan", "none", "<na>", "na", "null"}
+_STRUCTURED_CODE_NULL_VALUES = {"", "none", "null", "<na>"}
 
 # US-style ticker: ASCII letters/digits with optional dot/dash separators,
 # at least one letter (pure digits are A-share codes).
@@ -39,9 +40,19 @@ def normalize_code(value: object, *, width: int = 6, allow_ticker: bool = False)
     LLM ranking JSON, stored picks) — free-text mining paths must stay strict
     so garbage tokens keep dropping to "".
     """
-    text = safe_text(value, max_len=80)
-    if not text:
+    if value is None:
         return ""
+    if isinstance(value, float) and math.isnan(value):
+        return ""
+    if allow_ticker:
+        raw_text = str(value).strip()[:80]
+        if not raw_text or raw_text.lower() in _STRUCTURED_CODE_NULL_VALUES or raw_text == "nan":
+            return ""
+        text = raw_text
+    else:
+        text = safe_text(value, max_len=80)
+        if not text:
+            return ""
     if text.endswith(".0") and text[:-2].isdigit():
         text = text[:-2]
     if text.isdigit():
@@ -53,6 +64,22 @@ def normalize_code(value: object, *, width: int = 6, allow_ticker: bool = False)
         return text.upper()
     digits = "".join(ch for ch in text if ch.isdigit())
     return digits.zfill(width)[-width:] if digits else ""
+
+
+def canonical_ticker_match_key(value: object) -> str:
+    """Return an alias-invariant key for matching structured stock codes.
+
+    A-share 6-digit codes keep their numeric key; US single-letter share classes
+    canonicalize ``BRK-B`` / ``BRK.B`` to ``BRK.B`` while preserving longer
+    Yahoo suffixes like ``BAC-PL``.
+    """
+    code = normalize_code(value, allow_ticker=True)
+    if not code or code.isdigit():
+        return code
+    from data_provider.us_index_mapping import normalize_us_hyphen_symbol
+
+    alias = normalize_us_hyphen_symbol(code)
+    return alias or code
 
 
 def safe_float(value: object, default: float | None = None) -> float | None:

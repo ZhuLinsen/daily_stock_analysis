@@ -12,10 +12,12 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import re
 import time
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional
 import uuid
 
+from src.llm.generation_params import anthropic_claude_5_plus_version, is_minimax_m4_model
 from src.llm.native_resolve import resolve_anthropic_endpoint_url, resolve_env_reference
 from src.llm.native_types import (
     DeploymentSpec,
@@ -57,6 +59,21 @@ _REASONING_EFFORT_BUDGETS: Dict[str, int] = {
     "medium": 4096,
     "high": 8192,
 }
+
+_ADAPTIVE_EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
+_DISABLING_EFFORT_LEVELS = frozenset({"none", "off", "disabled", "disable", "minimal"})
+_DISABLING_THINKING_TYPES = frozenset({"disabled", "disable", "off", "none"})
+_GLM_ALWAYS_THINKING_RE = re.compile(
+    r"(?:^|[/:.])glm-(?:5\.[3-9]|5\.\d{2,}|[6-9](?:\.\d+)?)(?:$|[-.:@])"
+)
+
+
+def _is_minimax_m4_model(wire_model: str) -> bool:
+    return is_minimax_m4_model(wire_model)
+
+
+def _is_glm_always_thinking_model(wire_model: str) -> bool:
+    return bool(_GLM_ALWAYS_THINKING_RE.search(str(wire_model or "").strip().lower()))
 
 _FILTERED_KWARGS = frozenset(
     {
@@ -298,12 +315,14 @@ def _convert_anthropic_tool_choice(tool_choice: Any) -> Optional[Dict[str, Any]]
 def _resolve_thinking_config(
     kwargs: Mapping[str, Any],
     merged_extra: Mapping[str, Any],
+    *,
+    use_effort_budget: bool = True,
 ) -> Optional[Dict[str, Any]]:
     explicit = kwargs.get("thinking") or merged_extra.get("thinking")
     if isinstance(explicit, Mapping):
         return copy.deepcopy(dict(explicit))
     raw_effort = kwargs.get("reasoning_effort") or merged_extra.get("reasoning_effort")
-    if raw_effort is None:
+    if not use_effort_budget or raw_effort is None:
         return None
     effort = str(raw_effort).strip().lower()
     if effort in _REASONING_EFFORT_BUDGETS:
@@ -477,14 +496,70 @@ def build_anthropic_payload(
     if isinstance(kwargs.get("extra_body"), Mapping):
         merged_extra.update(kwargs["extra_body"])
 
-    model = wire_model.lower()
-    uses_adaptive_thinking = model in {"claude-sonnet-5-5", "claude-opus-5-5"}
-    thinking_cfg = _resolve_thinking_config(kwargs, merged_extra)
-    if uses_adaptive_thinking and thinking_cfg:
-        if thinking_cfg.get("type") == "enabled":
+    claude_5_version = anthropic_claude_5_plus_version(wire_model)
+    is_claude_5_plus = claude_5_version is not None
+    is_minimax_m4 = _is_minimax_m4_model(wire_model)
+    is_glm_always_thinking = _is_glm_always_thinking_model(wire_model)
+
+    raw_effort = kwargs.get("reasoning_effort") or merged_extra.get("reasoning_effort")
+    effort = str(raw_effort or "").strip().lower()
+    extra_output_cfg = merged_extra.get("output_config")
+    extra_effort = (
+        str(extra_output_cfg.get("effort") or "").strip().lower()
+        if isinstance(extra_output_cfg, Mapping)
+        else ""
+    )
+    effective_effort = extra_effort or effort
+
+    thinking_cfg = _resolve_thinking_config(
+        kwargs,
+        merged_extra,
+        use_effort_budget=not (is_claude_5_plus or is_minimax_m4),
+    )
+    if is_claude_5_plus and claude_5_version is not None:
+        claude_5_tier, claude_5_major, claude_5_minor = claude_5_version
+        version_tuple = (claude_5_major, claude_5_minor or 0)
+        is_sonnet_55 = claude_5_tier == "sonnet" and version_tuple == (5, 5)
+        forbids_disabled_thinking = (
+            (claude_5_tier == "opus" and version_tuple >= (5, 5))
+            or claude_5_tier in {"fable", "mythos"}
+        )
+        if thinking_cfg is None and effort in _ADAPTIVE_EFFORT_LEVELS:
             thinking_cfg = {"type": "adaptive"}
-        elif thinking_cfg.get("type") == "disabled":
-            thinking_cfg = {"type": "between_tools"} if model == "claude-sonnet-5-5" else None
+        elif isinstance(thinking_cfg, Mapping):
+            ttype = str(thinking_cfg.get("type") or "").strip().lower()
+            if ttype == "enabled":
+                thinking_cfg = {"type": "adaptive"}
+            elif ttype in _DISABLING_THINKING_TYPES:
+                if is_sonnet_55:
+                    thinking_cfg = (
+                        {"type": "adaptive"}
+                        if effective_effort in {"xhigh", "max"}
+                        else {"type": "between_tools"}
+                    )
+                elif forbids_disabled_thinking:
+                    # Opus 5.5+, Fable 5+, and Mythos 5+ enforce adaptive thinking and reject disabled.
+                    thinking_cfg = None
+                else:
+                    # Sonnet 5, Opus 5, and Haiku 5/5.5 support disabled at effort <= high (rejected at xhigh/max).
+                    thinking_cfg = (
+                        {"type": "adaptive"}
+                        if effective_effort in {"xhigh", "max"}
+                        else {"type": "disabled"}
+                    )
+            elif ttype == "between_tools":
+                if is_sonnet_55 and effective_effort not in {"xhigh", "max"}:
+                    thinking_cfg = {"type": "between_tools"}
+                else:
+                    thinking_cfg = {"type": "adaptive"}
+    elif is_minimax_m4 and isinstance(thinking_cfg, Mapping):
+        ttype = str(thinking_cfg.get("type") or "").strip().lower()
+        if ttype == "enabled" or ttype in _DISABLING_THINKING_TYPES:
+            thinking_cfg = {"type": "adaptive"}
+    elif is_glm_always_thinking and isinstance(thinking_cfg, Mapping):
+        ttype = str(thinking_cfg.get("type") or "").strip().lower()
+        if ttype in _DISABLING_THINKING_TYPES:
+            thinking_cfg = None
     thinking_enabled = (
         isinstance(thinking_cfg, Mapping)
         and str(thinking_cfg.get("type") or "").lower() == "enabled"
@@ -555,14 +630,26 @@ def build_anthropic_payload(
         if value is not None and key not in {"thinking", "reasoning_effort"} and not str(key).startswith("_dsa_"):
             body[key] = copy.deepcopy(value)
 
-    if uses_adaptive_thinking:
+    if is_claude_5_plus:
         for param in ("temperature", "top_p", "top_k"):
             body.pop(param, None)
-        effort = str(kwargs.get("reasoning_effort") or merged_extra.get("reasoning_effort") or "").lower()
-        if effort in {"low", "medium", "high", "xhigh", "max"}:
+        if effort in _ADAPTIVE_EFFORT_LEVELS:
             output_config = body.setdefault("output_config", {})
             if isinstance(output_config, dict):
                 output_config.setdefault("effort", effort)
+    elif is_minimax_m4:
+        for param in ("temperature", "top_p"):
+            body.pop(param, None)
+        normalized_m4_effort = "low" if effort in _DISABLING_EFFORT_LEVELS else effort
+        if normalized_m4_effort in _ADAPTIVE_EFFORT_LEVELS:
+            output_config = body.setdefault("output_config", {})
+            if isinstance(output_config, dict):
+                output_config.setdefault("effort", normalized_m4_effort)
+        existing_m4_oc = body.get("output_config")
+        if isinstance(existing_m4_oc, dict):
+            existing_oc_effort = str(existing_m4_oc.get("effort") or "").strip().lower()
+            if existing_oc_effort in _DISABLING_EFFORT_LEVELS:
+                existing_m4_oc["effort"] = "low"
 
     # P2: Keep caller parallel_tool_calls=False authoritative AFTER extra_body merge.
     if anthropic_tools and caller_disable_parallel:

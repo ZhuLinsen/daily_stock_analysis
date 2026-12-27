@@ -64,11 +64,22 @@ including the first call and any reuse of a cached non-retriable failure.
 Successful empty results remain successful. Nested errors, partial-data warnings,
 and a `status` field alone do not change this flag.
 
-The original serialized result still reaches the model. Failure classification
-does not add retries, change cache eligibility, or abort the agent loop; a tool
-failure can be followed by a successful final `done` response. Trajectory failure
-and retry metrics consume the corrected log status. The external ToolSurface
-envelope's `ok` field retains its separate execution-envelope semantics.
+The original serialized result still reaches the model for successful tool
+calls (with nested diagnostic error strings sanitized and reserved guidance
+keys stripped). For failed tool calls, the runner sends a controlled, sanitized
+JSON failure envelope to the model (`error`, `retriable`, `success`, optional
+`timeout` or validated stock-scope identifiers) so raw provider prose,
+credentials, URLs, tracebacks, or prompt injections cannot enter model context.
+Within a run, a coordinator-owned failure ledger enforces bounded per-request
+retry budgets (default `1` retry for transient read-only failures including
+provider-reported transient timeouts unless `retriable: false`; `0` retries for
+runner-enforced timeouts, `retriable: false`, scope/schema/parse errors, and
+side-effecting tools), coalesces duplicate in-batch exact-key calls, and applies
+non-blocking cooldown checks; suppressed duplicate retries reuse the cached
+failure envelope (`cached: true`) without adding new SSE event types or altering
+existing `done` / `error` semantics. Trajectory failure and retry metrics
+continue to consume `tool_calls_log`. The external ToolSurface envelope's `ok`
+field retains its separate execution-envelope semantics.
 
 ### Optional `tool_done.summary`
 
@@ -99,6 +110,10 @@ name such as `中芯国际` still needs an unambiguous code.
 The change does not add response fields, SSE event types or report formatting.
 
 ## Acceptance And Session State
+
+Stored messages with the same timestamp are ordered by message ID. When the
+Agent loads recent history, it takes the newest IDs first within a tie and
+then presents the selected messages in chronological order.
 
 The endpoint checks the existing access and backend capability boundaries first.
 It prepares analysis context outside the acceptance write transaction, then

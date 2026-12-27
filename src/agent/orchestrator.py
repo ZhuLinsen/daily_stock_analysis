@@ -719,6 +719,7 @@ class AgentOrchestrator:
                         tc for tc in (stage_result.meta.get("tool_calls_log") or [])
                     )
                     models_used.extend(stage_result.meta.get("models_used", []))
+                    self._merge_stage_tool_failures(ctx, stage_result)
 
                 elapsed_s = time.time() - t0
                 if tech_result.status == StageStatus.FAILED:
@@ -884,6 +885,7 @@ class AgentOrchestrator:
                             tc for tc in (stage_result.meta.get("tool_calls_log") or [])
                         )
                         models_used.extend(stage_result.meta.get("models_used", []))
+                        self._merge_stage_tool_failures(ctx, stage_result)
                         if stage_result.status == StageStatus.FAILED:
                             self._record_degraded_stage(ctx, stage_result.stage_name, stage_result)
                     ctx.opinions.extend(batch.opinions)
@@ -951,6 +953,7 @@ class AgentOrchestrator:
                 tc for tc in (result.meta.get("tool_calls_log") or [])
             )
             models_used.extend(result.meta.get("models_used", []))
+            self._merge_stage_tool_failures(ctx, result)
             elapsed_s = time.time() - t0
             if progress_callback:
                 progress_callback(stream_event(
@@ -1200,6 +1203,8 @@ class AgentOrchestrator:
                 if k not in base_data or base_data[k] != v:
                     ctx.data[k] = v
             for k, v in (sub_ctx.meta or {}).items():
+                if k == "tool_failures":
+                    continue
                 if k not in base_meta or base_meta[k] != v:
                     ctx.meta[k] = v
 
@@ -1213,6 +1218,32 @@ class AgentOrchestrator:
                 ))
 
         return tech_result, intel_result
+
+    @staticmethod
+    def _merge_stage_tool_failures(ctx: AgentContext, stage_result: StageResult) -> None:
+        """Deterministically merge validated low-sensitivity stage tool failures on the main thread."""
+        from src.agent.tool_semantics import (
+            MAX_HANDOFF_FACTS,
+            ToolFailureFact,
+            rank_and_bound_failure_facts,
+        )
+
+        incoming = stage_result.meta.get("tool_failures")
+        if not isinstance(incoming, (list, tuple)):
+            return
+        valid_incoming = [item for item in incoming if type(item) is ToolFailureFact]
+        if not valid_incoming:
+            return
+        existing = ctx.meta.get("tool_failures")
+        valid_existing = (
+            [item for item in existing if type(item) is ToolFailureFact]
+            if isinstance(existing, (list, tuple))
+            else []
+        )
+        ctx.meta["tool_failures"] = rank_and_bound_failure_facts(
+            [*valid_existing, *valid_incoming],
+            limit=MAX_HANDOFF_FACTS,
+        )
 
     def _build_specialist_agents(self, ctx: AgentContext) -> list:
         """Build specialist sub-agents based on requested skills.
@@ -1639,6 +1670,9 @@ class AgentOrchestrator:
             analysis_context_pack_summary = context.get("analysis_context_pack_summary")
             if isinstance(analysis_context_pack_summary, str) and analysis_context_pack_summary:
                 ctx.meta["analysis_context_pack_summary"] = analysis_context_pack_summary
+            analysis_memory_section = context.get("analysis_memory_section")
+            if isinstance(analysis_memory_section, str) and analysis_memory_section.strip():
+                ctx.meta["analysis_memory_section"] = analysis_memory_section
 
             # Pre-populate data fields that the caller already has
             for data_key in (
@@ -2393,8 +2427,59 @@ class AgentOrchestrator:
                 if volume_status_text
                 else "N/A"
             )
+            from src.core.intraday_volume import _US_TZ, extract_quote_session_date
+
+            trend_vr_basis = trend_dict.get("volume_ratio_basis")
+            trend_vr_session = extract_quote_session_date(
+                {"session_date": trend_dict.get("volume_ratio_session_date")},
+                market_tz=_US_TZ,
+            )
+            rt_quote_session = (
+                extract_quote_session_date(realtime_dict, market_tz=_US_TZ)
+                if isinstance(realtime_dict, dict)
+                else None
+            )
+            rt_suppressed = bool(
+                isinstance(realtime_dict, dict)
+                and (
+                    realtime_dict.get("volume_ratio_suppressed")
+                    or realtime_dict.get("volume_ratio_basis") == "intraday_unavailable"
+                )
+            )
+            rt_session_mismatched = bool(
+                (trend_vr_session is not None and rt_quote_session != trend_vr_session)
+                or (
+                    isinstance(realtime_dict, dict)
+                    and (
+                        realtime_dict.get("is_stale_for_session")
+                        or realtime_dict.get("is_unverified_for_session")
+                    )
+                )
+            )
+            if trend_vr_basis == "intraday_unavailable" or rt_suppressed:
+                paired_volume_ratio = "N/A"
+            elif trend_vr_basis == "intraday_rvol_5d":
+                paired_volume_ratio = (
+                    _clean_metric(_r(trend_dict.get("volume_ratio_5d")))
+                    if trend_dict.get("volume_ratio_5d") is not None
+                    else "N/A"
+                )
+            elif rt_session_mismatched:
+                paired_volume_ratio = (
+                    _clean_metric(_r(trend_dict.get("volume_ratio_5d")))
+                    if trend_dict.get("volume_ratio_5d") is not None
+                    else "N/A"
+                )
+            else:
+                paired_volume_ratio = _clean_metric(realtime_dict.get("volume_ratio", "N/A"))
+            paired_turnover_rate = (
+                "N/A"
+                if rt_session_mismatched
+                else _clean_metric(realtime_dict.get("turnover_rate", "N/A"))
+            )
+            fallback_rt_for_price = {} if rt_session_mismatched else realtime_dict
             data_perspective["price_position"] = {
-                "current_price": _r(_pick(trend_dict, "current_price", realtime_dict, "price")),
+                "current_price": _r(_pick(trend_dict, "current_price", fallback_rt_for_price, "price")),
                 "ma5": _r(_pick(trend_dict, "ma5", tech_raw, "ma5")),
                 "ma10": _r(_pick(trend_dict, "ma10", tech_raw, "ma10")),
                 "ma20": _r(_pick(trend_dict, "ma20", tech_raw, "ma20")),
@@ -2404,8 +2489,8 @@ class AgentOrchestrator:
                 "resistance_level": resistance_val if resistance_val is not None else "N/A",
             }
             data_perspective["volume_analysis"] = {
-                "volume_ratio": _clean_metric(realtime_dict.get("volume_ratio", "N/A")),
-                "turnover_rate": _clean_metric(realtime_dict.get("turnover_rate", "N/A")),
+                "volume_ratio": paired_volume_ratio,
+                "turnover_rate": paired_turnover_rate,
                 "volume_status": localized_volume_status,
                 "volume_meaning": coerce_text(tech_raw.get("reasoning"), default="") if tech_raw else "",
             }

@@ -6,18 +6,149 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from collections import Counter
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
-from requests import Response
+import pytest
+from requests import ReadTimeout, Response
 
+from data_provider import DataFetcherManager, tencent_fetcher
 from data_provider.tencent_fetcher import (
     TencentFetcher,
     _is_star_market,
     _lots_to_shares,
     _to_tencent_symbol,
 )
+from src.services import market_sentiment
+
+
+def _market_quote(
+    symbol, *, price="10", previous="10", amount="100000000", amount_wan="10000",
+    upper="11", lower="9", status="", timestamp="20261207150500",
+):
+    fields = [""] * 88
+    fields[1:5] = ["样例", symbol[2:], price, previous]
+    fields[30] = timestamp
+    fields[35] = f"{price}/500/{amount}" if amount else ""
+    fields[37] = amount_wan
+    fields[40] = status
+    fields[47:49] = [upper, lower]
+    return f'v_{symbol}="{"~".join(fields)}";'
+
+
+def _quote_response(body):
+    response = Response()
+    response.status_code = 200
+    response._content = body.encode("gbk")
+    return response
+
+
+def _set_market_roster(monkeypatch, codes):
+    monkeypatch.setattr(tencent_fetcher, "get_market_now", lambda _: datetime(2026, 12, 7, 16))
+    monkeypatch.setattr(tencent_fetcher, "get_active_a_share_stock_codes", lambda: tuple(codes))
+
+
+def test_tencent_market_stats_runs_last_and_aggregates_exchange_quotes(monkeypatch):
+    _set_market_roster(monkeypatch, (
+        "600000.SH", "600001.SH", "600002.SH", "000001.SZ", "000002.SZ", "920001.BJ",
+    ))
+    tencent = TencentFetcher()
+    tencent.priority = -1
+    primary = SimpleNamespace(name="EfinanceFetcher", priority=0, get_market_stats=MagicMock())
+    manager = DataFetcherManager(fetchers=[tencent, primary])
+    monkeypatch.setattr(manager, "_get_tickflow_fetcher", lambda: None)
+    primary.get_market_stats.return_value = {"up_count": 99}
+
+    rows = [
+        _market_quote("sh600000", price="10.50", upper="10.50", amount="123000000"),
+        _market_quote("sh600001", status="S", amount="0"),
+        _market_quote("sh600002", status="D"),
+        _market_quote("sz000001", price="9.00", amount=""),
+        _market_quote("sz000002"),
+        _market_quote("bj920001", price="13.00", upper="13.00"),
+    ]
+    with patch("data_provider.tencent_fetcher.requests.get") as request:
+        assert manager.get_market_stats() == {"up_count": 99}
+        request.assert_not_called()
+
+        primary.get_market_stats.return_value = None
+        request.side_effect = [ReadTimeout, _quote_response("\r\n".join(rows))]
+        stats = manager.get_market_stats(include_provider=True, allow_cache=False)
+
+    primary.get_market_stats.assert_called_with(allow_cache=False)
+    assert request.call_count == 2
+    assert all(call.kwargs["timeout"] == (3, 5) for call in request.call_args_list)
+    assert stats == {
+        "provider": "TencentFetcher",
+        "up_count": 2, "down_count": 1, "flat_count": 1,
+        "limit_up_count": 2, "limit_down_count": 1, "total_amount": 3.23,
+        "coverage": {"received": 6, "expected": 6, "trade_date": "2026-12-07"},
+    }
+
+
+@pytest.mark.parametrize("active_timestamp", ["20261207100000", "20261207150000"])
+def test_tencent_sentiment_uses_closing_quotes_only(monkeypatch, active_timestamp):
+    _set_market_roster(monkeypatch, ("600000.SH", "600001.SH", "000001.SZ", "920001.BJ"))
+    manager = DataFetcherManager(fetchers=[TencentFetcher()])
+    monkeypatch.setattr(manager, "_get_tickflow_fetcher", lambda: None)
+    now = datetime(2026, 12, 7, 16)
+    monkeypatch.setattr(market_sentiment, "get_market_now", lambda _: now)
+    monkeypatch.setattr(market_sentiment, "DataFetcherManager", lambda: manager)
+    rows = [
+        _market_quote("sh600000", price="11", timestamp=active_timestamp),
+        _market_quote("sh600001", status="S", amount="0", timestamp="20261207100000"),
+        _market_quote("sz000001"),
+        _market_quote("bj920001"),
+    ]
+    with patch.object(tencent_fetcher.requests, "get", return_value=_quote_response("\n".join(rows))):
+        assert manager.get_market_stats(purpose="market_review:cn")["up_count"] == 1
+        metrics, trace = market_sentiment._market_breadth(now.date())
+
+    if active_timestamp.endswith("100000"):
+        assert trace["status"] == "source_unavailable"
+        assert all(value is None for value in metrics.values())
+    else:
+        assert trace["status"] == "available"
+        assert trace["coverage"]["closing_quotes_verified"]
+        assert trace["coverage"]["received"] == 4
+        assert metrics["advancing_count"] == 1
+        assert metrics["turnover_yuan"] == 200_000_000
+
+
+@pytest.mark.parametrize("stale_extra_quote", [False, True])
+def test_tencent_market_stats_handles_lost_batch_without_publishing_low_coverage(
+    monkeypatch, stale_extra_quote,
+):
+    codes = ["600000.SH", "000001.SZ", "920001.BJ"]
+    codes.extend(f"{600001 + index:06d}.SH" for index in range(97))
+    _set_market_roster(monkeypatch, codes)
+    monkeypatch.setattr(tencent_fetcher, "_QUOTE_BATCH_SIZE", 2)
+    requests_by_symbol = Counter()
+
+    def get_quotes(url, **kwargs):
+        symbols = url.split("=")[1].split(",")
+        requests_by_symbol.update(symbols)
+        if "sh600000" in symbols:
+            raise ReadTimeout
+        rows = []
+        for symbol in symbols:
+            timestamp = "20261204150500" if symbol == "sz000001" and stale_extra_quote else "20261207150500"
+            rows.append(_market_quote(symbol, timestamp=timestamp))
+        return _quote_response("\n".join(rows))
+
+    monkeypatch.setattr(tencent_fetcher.requests, "get", get_quotes)
+    stats = TencentFetcher().get_market_stats()
+    assert requests_by_symbol["sh600000"] == 2
+    if stale_extra_quote:
+        assert requests_by_symbol["sz000001"] == 2
+        assert stats is None
+    else:
+        assert stats["coverage"]["received"] == stats["flat_count"] == 98
+        assert stats["coverage"]["expected"] == 100
 
 
 def _read_priority_from_fresh_process(value: str | None) -> int:

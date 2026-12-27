@@ -15,7 +15,9 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optio
 from urllib.parse import urlsplit
 import uuid
 
+from src.llm.generation_params import is_minimax_m4_model
 from src.llm.native_resolve import (
+    BEDROCK_PROVIDERS,
     is_official_openai_url,
     resolve_env_reference,
     resolve_openai_endpoint_url,
@@ -25,6 +27,7 @@ from src.llm.native_types import (
     NativeAPIError,
     NativeChoice,
     NativeCompletionResponse,
+    NativeConfigError,
     NativeFunctionCall,
     NativeIncompleteStreamError,
     NativeMessage,
@@ -38,6 +41,7 @@ from src.llm.native_types import (
     parse_strict_bool,
 )
 from src.llm.sse import SSEStreamState, iter_sse_json_events
+from src.llm.bedrock_wire import Route as BedrockRoute, Stream as BedrockStream
 
 _CHAT_COMPLETIONS_OPTIONAL_KEYS = (
     "temperature",
@@ -369,13 +373,19 @@ _REASONING_CONTENT_PROVIDERS: frozenset[str] = frozenset(
         "xiaomi_mimo",
     }
 )
-_REASONING_CONTENT_HOSTS: frozenset[str] = frozenset(
+_MINIMAX_HOSTS: frozenset[str] = frozenset(
     {
-        "api.deepseek.com",
         "api.minimax.io",
+        "api.minimax.cn",
         "api.minimax.com",
         "api.minimaxi.com",
         "api.minimax.chat",
+    }
+)
+_REASONING_CONTENT_HOSTS: frozenset[str] = frozenset(
+    {
+        "api.deepseek.com",
+        *_MINIMAX_HOSTS,
         "api.moonshot.ai",
         "api.moonshot.cn",
         "dashscope.aliyuncs.com",
@@ -403,6 +413,73 @@ _GEMINI_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
 _GEMINI_STRICT_THOUGHT_SIGNATURE_RE = re.compile(
     r"(?:^|[/.:])gemini-(?:[3-9]|\d{2,})(?:[.\-]|$)"
 )
+_GLM_ALWAYS_THINKING_RE = re.compile(
+    r"(?:^|[/:.])glm-(?:5\.[3-9]|5\.\d{2,}|[6-9](?:\.\d+)?)(?:$|[-.:@])"
+)
+_DISABLING_THINKING_TYPES = frozenset({"disabled", "disable", "off", "none"})
+_DISABLING_EFFORT_VALUES = frozenset({"none", "off", "disabled", "disable", "minimal"})
+
+
+def _is_minimax_m4_model(wire_model: str) -> bool:
+    """Return True for MiniMax M4 family models (M4 / M4-Highspeed)."""
+    return is_minimax_m4_model(wire_model)
+
+
+def _is_minimax_responses_target(
+    wire_model: str,
+    *,
+    provider: str = "",
+    endpoint_url: str = "",
+) -> bool:
+    """Return True when targeting MiniMax's OpenAI-compatible ``/v1/responses`` surface."""
+    if str(provider or "").strip().lower() == "minimax":
+        return True
+    if endpoint_url:
+        try:
+            host = (urlsplit(endpoint_url).hostname or "").strip().lower()
+        except ValueError:
+            host = ""
+        if host in _MINIMAX_HOSTS:
+            return True
+    leaf = str(wire_model or "").strip().lower().split("/")[-1]
+    return leaf.startswith("minimax-")
+
+
+def _is_glm_always_thinking_model(wire_model: str) -> bool:
+    """Return True for Zhipu GLM-5.3+ / GLM-5.4+ models that enforce thinking and ``low|high|max`` effort."""
+    return bool(_GLM_ALWAYS_THINKING_RE.search(str(wire_model or "").strip().lower()))
+
+
+def _normalize_minimax_m4_effort(value: Any) -> Any:
+    if value is None:
+        return None
+    norm = str(value).strip().lower()
+    if norm in _DISABLING_EFFORT_VALUES:
+        return "low"
+    return value
+
+
+def _normalize_glm_always_thinking_effort(value: Any) -> Any:
+    if value is None:
+        return None
+    norm = str(value).strip().lower()
+    if norm in _DISABLING_EFFORT_VALUES:
+        return "low"
+    if norm == "medium":
+        return "high"
+    if norm == "xhigh":
+        return "max"
+    return value
+
+
+def _thinking_config_disables_thinking(thinking_cfg: Any) -> bool:
+    if thinking_cfg is False:
+        return True
+    if isinstance(thinking_cfg, Mapping):
+        t_type = str(thinking_cfg.get("type") or "").strip().lower()
+        if t_type in _DISABLING_THINKING_TYPES or thinking_cfg.get("enabled") is False:
+            return True
+    return False
 
 
 def _is_non_reasoning_content_model(wire_model: str) -> bool:
@@ -447,7 +524,7 @@ def _allows_assistant_reasoning_content(
         t_type = str(thinking_cfg.get("type") or "").strip().lower()
         if t_type in {"disabled", "disable", "off", "none"} or thinking_cfg.get("enabled") is False:
             return False
-        if t_type in {"enabled", "enable", "on", "thinking"} or thinking_cfg.get("enabled") is True:
+        if t_type in {"enabled", "enable", "on", "thinking", "adaptive"} or thinking_cfg.get("enabled") is True:
             return True
     elif isinstance(thinking_cfg, bool):
         return thinking_cfg
@@ -719,9 +796,40 @@ def build_chat_completions_payload(
         "max_tokens" in body
         and "max_completion_tokens" not in body
         and provider not in {"azure", "azure_ai"}
-        and _uses_max_completion_tokens(wire_model)
+        and (provider in BEDROCK_PROVIDERS or _uses_max_completion_tokens(wire_model))
     ):
         body["max_completion_tokens"] = body.pop("max_tokens")
+
+    # Normalize always-on thinking, unsupported sampling params, and effort constraints
+    # for MiniMax M4 family and GLM-5.3+/5.4+ BEFORE reasoning_content eligibility checks
+    # so legacy disabled configs or sampling params never trigger HTTP 400.
+    if _is_minimax_m4_model(wire_model):
+        body.pop("temperature", None)
+        body.pop("top_p", None)
+        raw_thinking = body.get("thinking")
+        if _thinking_config_disables_thinking(raw_thinking) or (
+            isinstance(raw_thinking, Mapping)
+            and str(raw_thinking.get("type") or "").strip().lower() == "enabled"
+        ):
+            body["thinking"] = {"type": "adaptive"}
+        if "reasoning_effort" in body and body["reasoning_effort"] is not None:
+            body["reasoning_effort"] = _normalize_minimax_m4_effort(body["reasoning_effort"])
+        if isinstance(body.get("reasoning"), Mapping) and body["reasoning"].get("effort") is not None:
+            normalized_reasoning = copy.deepcopy(dict(body["reasoning"]))
+            normalized_reasoning["effort"] = _normalize_minimax_m4_effort(normalized_reasoning["effort"])
+            body["reasoning"] = normalized_reasoning
+    elif _is_glm_always_thinking_model(wire_model):
+        raw_thinking = body.get("thinking")
+        if _thinking_config_disables_thinking(raw_thinking):
+            if isinstance(raw_thinking, Mapping):
+                normalized_thinking = copy.deepcopy(dict(raw_thinking))
+                normalized_thinking.pop("enabled", None)
+                normalized_thinking["type"] = "enabled"
+                body["thinking"] = normalized_thinking
+            else:
+                body["thinking"] = {"type": "enabled"}
+        if "reasoning_effort" in body and body["reasoning_effort"] is not None:
+            body["reasoning_effort"] = _normalize_glm_always_thinking_effort(body["reasoning_effort"])
 
     if not _allows_assistant_reasoning_content(
         wire_model,
@@ -831,6 +939,7 @@ def parse_chat_completion_response(
             content=msg_raw.get("content") if isinstance(msg_raw, Mapping) else None,
             tool_calls=tool_calls,
             reasoning_content=reasoning,
+            provider_blocks=msg_raw.get("provider_blocks") if provider in BEDROCK_PROVIDERS else None,
             content_blocks=msg_content_blocks,
         )
         choices.append(
@@ -897,6 +1006,7 @@ def parse_chat_completion_stream_chunk(
             content=raw_delta.get("content") if isinstance(raw_delta, Mapping) else None,
             tool_calls=tool_calls,
             reasoning_content=reasoning,
+            provider_blocks=raw_delta.get("provider_blocks") if provider in BEDROCK_PROVIDERS else None,
         )
         choices.append(
             NativeChoice(
@@ -1047,12 +1157,65 @@ def _convert_response_format_for_responses(response_format: Any) -> Optional[Dic
     return None
 
 
-def _extract_responses_reasoning_items(msg: Mapping[str, Any]) -> List[Dict[str, Any]]:
-    """Collect encrypted reasoning items from ``provider_blocks`` or list ``content`` for stateless replay."""
+def _normalize_minimax_reasoning_summary(raw_summary: Any) -> List[Dict[str, str]]:
+    """Extract MiniMax Create Response ``InputItem.summary`` parts (``summary_text`` only)."""
+    if not isinstance(raw_summary, list):
+        return []
+    parts: List[Dict[str, str]] = []
+    for entry in raw_summary:
+        if not isinstance(entry, Mapping):
+            continue
+        text = entry.get("text")
+        if text is None or text == "":
+            continue
+        etype = str(entry.get("type") or "summary_text").strip()
+        if etype != "summary_text":
+            continue
+        parts.append({"type": "summary_text", "text": str(text)})
+    return parts
+
+
+def _responses_reasoning_item(
+    block: Mapping[str, Any],
+    *,
+    require_summary: bool = False,
+    minimax_schema: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Carry the documented wire fields needed to replay a stateless Responses reasoning item."""
+    if minimax_schema:
+        # MiniMax Create Response InputItem schema for type=reasoning only declares
+        # ``summary`` (array of ``summary_text`` items) and does not declare ``id``,
+        # ``encrypted_content``, ``content``, or ``status``.
+        summary_parts = _normalize_minimax_reasoning_summary(block.get("summary"))
+        if not summary_parts:
+            return None
+        return {
+            "type": "reasoning",
+            "summary": summary_parts,
+        }
+    item: Dict[str, Any] = {"type": "reasoning"}
+    if block.get("id"):
+        item["id"] = block["id"]
+    if isinstance(block.get("summary"), list):
+        item["summary"] = copy.deepcopy(block["summary"])
+    elif require_summary:
+        item["summary"] = []
+    if block.get("encrypted_content") is not None:
+        item["encrypted_content"] = block["encrypted_content"]
+    return item
+
+
+def _extract_responses_reasoning_items(
+    msg: Mapping[str, Any],
+    *,
+    minimax_schema: bool = False,
+) -> List[Dict[str, Any]]:
+    """Collect reasoning items from ``provider_blocks`` or list ``content`` for stateless replay."""
     items: List[Dict[str, Any]] = []
     seen_ids: set[str] = set()
+    seen_primary_fingerprints: set[str] = set()
 
-    def _collect(source: Any) -> None:
+    def _collect(source: Any, *, is_fallback: bool = False) -> None:
         if not isinstance(source, list):
             return
         for blk in source:
@@ -1061,21 +1224,25 @@ def _extract_responses_reasoning_items(msg: Mapping[str, Any]) -> List[Dict[str,
             item_id = str(blk.get("id") or "")
             if item_id and item_id in seen_ids:
                 continue
+            replayed = _responses_reasoning_item(
+                blk,
+                require_summary=True,
+                minimax_schema=minimax_schema,
+            )
+            if replayed is None:
+                continue
             if item_id:
                 seen_ids.add(item_id)
-            replayed: Dict[str, Any] = {"type": "reasoning"}
-            if item_id:
-                replayed["id"] = item_id
-            if isinstance(blk.get("summary"), list):
-                replayed["summary"] = copy.deepcopy(blk["summary"])
             else:
-                replayed["summary"] = []
-            if blk.get("encrypted_content") is not None:
-                replayed["encrypted_content"] = blk["encrypted_content"]
+                fingerprint = json.dumps(replayed, sort_keys=True, ensure_ascii=False)
+                if is_fallback and fingerprint in seen_primary_fingerprints:
+                    continue
+                if not is_fallback:
+                    seen_primary_fingerprints.add(fingerprint)
             items.append(replayed)
 
-    _collect(msg.get("provider_blocks"))
-    _collect(msg.get("content"))
+    _collect(msg.get("provider_blocks"), is_fallback=False)
+    _collect(msg.get("content"), is_fallback=True)
     return items
 
 
@@ -1086,9 +1253,16 @@ def build_responses_api_payload(
     stream: bool = False,
     deployment_extra_body: Optional[Mapping[str, Any]] = None,
     deployment_request_defaults: Optional[Mapping[str, Any]] = None,
+    endpoint_url: str = "",
+    provider: str = "openai",
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Translate Chat Completions-style inputs into an OpenAI Responses API JSON body."""
+    is_minimax_target = _is_minimax_responses_target(
+        wire_model,
+        provider=provider,
+        endpoint_url=endpoint_url,
+    )
     instructions_parts: List[str] = []
     input_items: List[Dict[str, Any]] = []
 
@@ -1153,17 +1327,14 @@ def build_responses_api_payload(
                         continue
                     btype = str(blk.get("type") or "")
                     if btype == "reasoning":
-                        _flush_pending_text()
-                        r_item: Dict[str, Any] = {"type": "reasoning"}
-                        if blk.get("id"):
-                            r_item["id"] = blk["id"]
-                        if blk.get("summary") is not None:
-                            r_item["summary"] = copy.deepcopy(blk["summary"])
-                        else:
-                            r_item["summary"] = []
-                        if blk.get("encrypted_content") is not None:
-                            r_item["encrypted_content"] = blk["encrypted_content"]
-                        input_items.append(r_item)
+                        r_item = _responses_reasoning_item(
+                            blk,
+                            require_summary=True,
+                            minimax_schema=is_minimax_target,
+                        )
+                        if r_item is not None:
+                            _flush_pending_text()
+                            input_items.append(r_item)
                     elif btype == "function_call":
                         _flush_pending_text()
                         cid = str(blk.get("call_id") or blk.get("id") or f"call_{uuid.uuid4().hex[:8]}")
@@ -1191,7 +1362,10 @@ def build_responses_api_payload(
                         }
                     )
             else:
-                for reasoning_item in _extract_responses_reasoning_items(msg):
+                for reasoning_item in _extract_responses_reasoning_items(
+                    msg,
+                    minimax_schema=is_minimax_target,
+                ):
                     input_items.append(reasoning_item)
                 converted_content = (
                     _convert_content_parts_for_responses(raw_content, role="assistant")
@@ -1337,8 +1511,33 @@ def build_responses_api_payload(
         if value is not None and key not in {"store", "parallel_tool_calls"} and not str(key).startswith("_dsa_"):
             body[key] = value
 
-    # When store=False, request encrypted reasoning content for stateless replay.
-    if store_value is False:
+    # Normalize always-on thinking, unsupported sampling params, and effort constraints
+    # for MiniMax M4 family on Responses API.
+    # Zhipu GLM Responses API natively supports reasoning.effort=none/minimal to skip thinking,
+    # so GLM Responses payloads are forwarded verbatim.
+    if _is_minimax_m4_model(wire_model):
+        body.pop("temperature", None)
+        body.pop("top_p", None)
+        extra_effort = body.pop("reasoning_effort", None)
+        if extra_effort is not None:
+            existing_r = body.get("reasoning")
+            if isinstance(existing_r, Mapping):
+                merged_r = copy.deepcopy(dict(existing_r))
+                merged_r.setdefault("effort", extra_effort)
+                body["reasoning"] = merged_r
+            else:
+                body["reasoning"] = {"effort": extra_effort}
+        if isinstance(body.get("reasoning"), Mapping) and body["reasoning"].get("effort") is not None:
+            normalized_r = copy.deepcopy(dict(body["reasoning"]))
+            normalized_r["effort"] = _normalize_minimax_m4_effort(normalized_r["effort"])
+            body["reasoning"] = normalized_r
+        if _thinking_config_disables_thinking(body.get("thinking")):
+            body.pop("thinking", None)
+
+    # When store=False, request encrypted reasoning content for stateless replay on
+    # OpenAI Responses endpoints. MiniMax's Create Response schema does not declare
+    # ``include`` or ``encrypted_content``, so skip auto-appending ``include`` there.
+    if store_value is False and not is_minimax_target:
         existing_include = body.get("include")
         include_list = list(existing_include) if isinstance(existing_include, list) else []
         if "reasoning.encrypted_content" not in include_list:
@@ -1353,10 +1552,16 @@ def parse_responses_api_response(
     *,
     default_model: str = "",
     provider: str = "openai",
+    endpoint_url: str = "",
     secrets: Iterable[str] = (),
 ) -> NativeCompletionResponse:
     """Normalize an OpenAI Responses API JSON payload into :class:`NativeCompletionResponse`."""
     check_in_band_json_error(payload, provider=provider, secrets=secrets)
+    is_minimax_target = _is_minimax_responses_target(
+        default_model or str(payload.get("model") or ""),
+        provider=provider,
+        endpoint_url=endpoint_url,
+    )
 
     status = str(payload.get("status") or "").strip().lower()
     if status == "failed":
@@ -1415,17 +1620,20 @@ def parse_responses_api_response(
                 )
             )
         elif itype == "reasoning":
-            reasoning_block: Dict[str, Any] = {"type": "reasoning"}
-            if item.get("id"):
-                reasoning_block["id"] = item["id"]
+            reasoning_block = _responses_reasoning_item(
+                item,
+                minimax_schema=is_minimax_target,
+            )
             if isinstance(item.get("summary"), list):
-                reasoning_block["summary"] = copy.deepcopy(item["summary"])
                 for summary_item in item["summary"]:
                     if isinstance(summary_item, Mapping) and summary_item.get("text"):
                         reasoning_parts.append(str(summary_item["text"]))
-            if item.get("encrypted_content") is not None:
-                reasoning_block["encrypted_content"] = item["encrypted_content"]
-            provider_blocks.append(reasoning_block)
+            if isinstance(item.get("content"), list):
+                for content_item in item["content"]:
+                    if isinstance(content_item, Mapping) and content_item.get("text"):
+                        reasoning_parts.append(str(content_item["text"]))
+            if reasoning_block is not None:
+                provider_blocks.append(reasoning_block)
 
     if not text_parts and isinstance(payload.get("output_text"), str) and payload.get("output_text"):
         text_parts.append(payload["output_text"])
@@ -1464,6 +1672,7 @@ def _iter_responses_stream_chunks(
     *,
     default_model: str = "",
     provider: str = "openai",
+    endpoint_url: str = "",
     secrets: Iterable[str] = (),
     cancel_check: Optional[Callable[[], None]] = None,
 ) -> Iterator[NativeStreamChunk]:
@@ -1910,20 +2119,18 @@ def _iter_responses_stream_chunks(
                     chunks_out.append(reconciled)
         return chunks_out
 
-    def _build_reasoning_block(item: Mapping[str, Any]) -> Dict[str, Any]:
-        block: Dict[str, Any] = {"type": "reasoning"}
-        if item.get("id"):
-            block["id"] = item["id"]
-        if isinstance(item.get("summary"), list):
-            block["summary"] = copy.deepcopy(item["summary"])
-        if item.get("encrypted_content") is not None:
-            block["encrypted_content"] = item["encrypted_content"]
-        return block
+    def _is_minimax_stream() -> bool:
+        return _is_minimax_responses_target(
+            model_name or default_model,
+            provider=provider,
+            endpoint_url=endpoint_url,
+        )
 
     def _collect_unemitted_reasoning(resp_mapping: Optional[Mapping[str, Any]]) -> List[Dict[str, Any]]:
         # F7: Emit canonical reasoning items in wire order without duplicating IDs whose
         # ciphertext arrived on response.completed instead of response.output_item.done.
         missing: List[Dict[str, Any]] = []
+        minimax_target = _is_minimax_stream()
         if isinstance(resp_mapping, Mapping):
             for out_idx, out_item in enumerate(resp_mapping.get("output") or []):
                 if not isinstance(out_item, Mapping) or out_item.get("type") != "reasoning":
@@ -1933,8 +2140,20 @@ def _iter_responses_stream_chunks(
                     continue
                 emitted_reasoning_ids.add(rkey)
                 prior = pending_reasoning_blocks.pop(rkey, None)
-                block = _build_reasoning_block(out_item)
-                if prior and block.get("encrypted_content") is None and prior.get("encrypted_content") is not None:
+                block = _responses_reasoning_item(
+                    out_item,
+                    minimax_schema=minimax_target,
+                )
+                if block is None:
+                    if prior is not None:
+                        missing.append(prior)
+                    continue
+                if (
+                    not minimax_target
+                    and prior
+                    and block.get("encrypted_content") is None
+                    and prior.get("encrypted_content") is not None
+                ):
                     block["encrypted_content"] = prior["encrypted_content"]
                 missing.append(block)
         for rkey, pending_block in list(pending_reasoning_blocks.items()):
@@ -2053,13 +2272,17 @@ def _iter_responses_stream_chunks(
             # to response.completed/incomplete so wire order is preserved with zero duplicate IDs.
             item = data.get("item")
             if isinstance(item, Mapping) and item.get("type") == "reasoning":
+                minimax_target = _is_minimax_stream()
                 rkey = str(
                     item.get("id")
                     or f"idx:{data.get('output_index', len(emitted_reasoning_ids) + len(pending_reasoning_blocks))}"
                 )
-                rblock = _build_reasoning_block(item)
-                has_cipher = item.get("encrypted_content") is not None
-                if rkey not in emitted_reasoning_ids:
+                rblock = _responses_reasoning_item(
+                    item,
+                    minimax_schema=minimax_target,
+                )
+                has_cipher = (not minimax_target) and item.get("encrypted_content") is not None
+                if rblock is not None and rkey not in emitted_reasoning_ids:
                     if has_cipher and not pending_reasoning_blocks:
                         emitted_reasoning_ids.add(rkey)
                         yield NativeStreamChunk(
@@ -2412,6 +2635,8 @@ def prepare_openai_request(
             stream=stream,
             deployment_extra_body=entry.extra_body,
             deployment_request_defaults=effective_defaults,
+            endpoint_url=url,
+            provider=entry.provider or "openai",
             **caller_kwargs,
         )
     else:
@@ -2428,6 +2653,31 @@ def prepare_openai_request(
     for param in omit_set:
         payload.pop(param, None)
 
+    if entry.provider in BEDROCK_PROVIDERS:
+        if entry.auth_mode != "bedrock_sigv4" and not has_header_case_insensitive(headers, "authorization"):
+            raise NativeConfigError(
+                "Provide a Bedrock channel key or configure direct inference with AWS credentials.",
+                provider=entry.provider, error_code="missing_credentials",
+            )
+        route = BedrockRoute(entry.api_base, entry.wire_model, responses=entry.protocol == "openai_responses")
+        if stream:
+            route.stream_decoder()
+        url = route.url(stream)
+        if entry.protocol == "openai_responses":
+            # The native Responses adapter already owns the payload and both decoders.
+            payload.update(model=route.model, store=False)
+        else:
+            if route.uses_anthropic_messages:
+                # The Chat sanitizer strips the signed blocks required on tool continuation.
+                payload["messages"] = messages
+            payload = route.payload(payload)
+            token = None
+            if route.api == "messages":
+                for name in list(headers):
+                    if name.lower() == "authorization":
+                        token = headers.pop(name).removeprefix("Bearer ")
+            headers.update(route.headers(token, stream))
+
     return url, headers, payload, req_timeout
 
 
@@ -2442,14 +2692,29 @@ def parse_openai_response(
             payload,
             default_model=entry.wire_model,
             provider=entry.provider or "openai",
+            endpoint_url=entry.endpoint_url or entry.api_base or "",
             secrets=secrets,
         )
+    if entry.provider in BEDROCK_PROVIDERS:
+        check_in_band_json_error(payload, provider=entry.provider, secrets=secrets)
+        payload = BedrockRoute(entry.api_base, entry.wire_model).completion(dict(payload))
     return parse_chat_completion_response(
         payload,
         default_model=entry.wire_model,
         provider=entry.provider or "openai",
         secrets=secrets,
     )
+
+
+def _bedrock_stream_chunks(
+    entry: DeploymentSpec, chunks: Iterable[bytes], secrets: Iterable[str],
+    cancel_check: Optional[Callable[[], None]],
+) -> Iterator[NativeStreamChunk]:
+    decoder = BedrockStream(BedrockRoute(entry.api_base, entry.wire_model))
+    for data in decoder.decode(chunks, secrets=secrets, cancel_check=cancel_check):
+        part = parse_chat_completion_stream_chunk(data, provider=entry.provider, secrets=secrets)
+        if part is not None:
+            yield part
 
 
 def iter_openai_stream_chunks(
@@ -2464,9 +2729,12 @@ def iter_openai_stream_chunks(
             byte_chunks,
             default_model=entry.wire_model,
             provider=entry.provider or "openai",
+            endpoint_url=entry.endpoint_url or entry.api_base or "",
             secrets=secrets,
             cancel_check=cancel_check,
         )
+    if entry.provider in BEDROCK_PROVIDERS:
+        return _bedrock_stream_chunks(entry, byte_chunks, secrets, cancel_check)
     return _iter_chat_stream_chunks(
         byte_chunks,
         default_model=entry.wire_model,

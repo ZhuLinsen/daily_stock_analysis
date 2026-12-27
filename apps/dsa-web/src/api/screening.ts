@@ -16,6 +16,7 @@ export type ScreeningStatus = {
   contractVersion?: string | null;
   version?: string | null;
   strategyCount?: number | null;
+  supportedMarkets?: string[];
   referenceProject?: string | null;
   referenceRevision?: string | null;
   sourceHealth?: Record<string, Record<string, Record<string, unknown>>>;
@@ -230,7 +231,23 @@ export type ScreeningHotspotsResponse = {
   details?: Record<string, ScreeningHotspotDetail>;
 };
 
+export type ScreeningSnapshotMeta = {
+  market?: string;
+  provider?: string;
+  asOf?: string;
+  currency?: string;
+  universeSource?: string;
+  strategyFallback?: string;
+  universeHash?: string;
+  requestedCount?: number;
+  receivedCount?: number;
+  cacheUsed?: boolean;
+  stale?: boolean;
+  staleAgeHours?: number | null;
+};
+
 export type ScreeningScreenResponse = {
+  effectiveFactorWeights?: Record<string, number>;
   enabled: boolean;
   candidates: ScreeningCandidate[];
   candidateCount: number;
@@ -239,6 +256,8 @@ export type ScreeningScreenResponse = {
   analysisSkills?: string[];
   market?: string;
   snapshotCount?: number;
+  snapshotSource?: string;
+  snapshotMeta?: ScreeningSnapshotMeta;
   afterFilterCount?: number;
   llmRanked?: boolean;
   llmMarketView?: string;

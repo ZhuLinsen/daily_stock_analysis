@@ -90,6 +90,13 @@ class PipelineTerminationFact:
         object.__setattr__(self, "last_completed_stage", normalized_stage)
 
 
+from src.agent.tool_semantics import (
+    MAX_HANDOFF_FACTS,
+    ToolFailureFact,
+    rank_and_bound_failure_facts,
+)
+
+
 @dataclass(frozen=True)
 class AgentRuntimeFacts:
     """Immutable internal snapshot carried by ``AgentResult``.
@@ -107,6 +114,7 @@ class AgentRuntimeFacts:
     evidence_debate_trigger_reason: Optional[str] = None
     risk_review_required: bool = False
     risk_review_status: Optional[StageStatus] = None
+    tool_failures: Tuple[ToolFailureFact, ...] = ()
 
 
 def build_agent_runtime_facts(ctx: AgentContext) -> AgentRuntimeFacts:
@@ -114,6 +122,15 @@ def build_agent_runtime_facts(ctx: AgentContext) -> AgentRuntimeFacts:
     brief = ctx.meta.get("evidence_debate_brief")
     trigger_reason = brief.get("trigger_reason") if isinstance(brief, dict) else None
     review_status = ctx.meta.get("risk_review_status")
+    raw_tool_failures = ctx.meta.get("tool_failures")
+    validated_tool_failures = (
+        rank_and_bound_failure_facts(
+            [item for item in raw_tool_failures if type(item) is ToolFailureFact],
+            limit=MAX_HANDOFF_FACTS,
+        )
+        if isinstance(raw_tool_failures, (list, tuple))
+        else ()
+    )
     return AgentRuntimeFacts(
         base_agent_opinions=tuple(_iter_base_agent_opinions(ctx)),
         skill_opinions=tuple(_iter_skill_opinions(ctx)),
@@ -125,6 +142,7 @@ def build_agent_runtime_facts(ctx: AgentContext) -> AgentRuntimeFacts:
         ) else None,
         risk_review_required=ctx.meta.get("risk_review_required") is True,
         risk_review_status=review_status if isinstance(review_status, StageStatus) else None,
+        tool_failures=validated_tool_failures,
     )
 
 

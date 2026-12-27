@@ -9,7 +9,11 @@ from typing import Any, Optional
 
 from src.schemas.decision_action import build_action_fields, normalize_decision_action
 from src.schemas.decision_profile import normalize_decision_profile
-from src.schemas.decision_scale import action_for_score, score_action_conflicts_without_guardrail
+from src.schemas.decision_scale import (
+    action_for_score,
+    extract_decision_guardrail_reason,
+    score_action_conflicts_without_guardrail,
+)
 from src.services.decision_profile_policy import (
     PROFILE_POLICY_VERSION,
     SCORING_VERSION,
@@ -350,25 +354,9 @@ def _extract_guardrail_reason(
     score: Optional[int],
     raw_action: Optional[str],
 ) -> Optional[str]:
-    dashboard = raw_result.get("dashboard") if isinstance(raw_result.get("dashboard"), Mapping) else {}
-    calibration = (
-        dashboard.get("decision_score_calibration")
-        if isinstance(dashboard.get("decision_score_calibration"), Mapping)
-        else {}
-    )
-    stability = (
-        dashboard.get("decision_stability")
-        if isinstance(dashboard.get("decision_stability"), Mapping)
-        else {}
-    )
-    for candidate in (
-        calibration.get("guardrail_reason"),
-        stability.get("reason"),
-        raw_result.get("guardrail_reason"),
-    ):
-        text = str(candidate or "").strip()
-        if text:
-            return text
+    reason = extract_decision_guardrail_reason(raw_result)
+    if reason:
+        return reason
     if score_action_conflicts_without_guardrail(score=score, action=raw_action):
         candidates = [raw_result.get("operation_advice")]
         if action_for_score(score) == "buy":

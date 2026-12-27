@@ -404,10 +404,16 @@ def render(
             "alert": "sell",
         }.get(display_action, display_action)
         _, se, _ = get_signal_level(signal_action or display_advice, r.sentiment_score, report_language)
+        from src.services.candlestick_evidence import format_candlestick_evidence
+
         rn = get_localized_stock_name(r.name, r.code, report_language)
         sorted_enriched.append({
             "result": r,
             "empty_news_disclosure": empty_news_disclosure(r, report_language),
+            "candlestick_evidence": format_candlestick_evidence(
+                getattr(r, "candlestick_patterns", None),
+                report_language,
+            ),
             "signal_text": display_advice,
             "signal_emoji": se,
             "stock_name": _escape_md(rn),

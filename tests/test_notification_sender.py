@@ -1434,6 +1434,24 @@ class TestGotifySender(unittest.TestCase):
 class TestAstrbotSender(unittest.TestCase):
     """Unit tests for AstrbotSender."""
 
+    @mock.patch("src.notification_sender.astrbot_sender.requests.post")
+    def test_failures_do_not_log_webhook_paths_or_response_bodies(self, mock_post):
+        url = "https://astrbot.example/hooks/private-route?key=private-query"
+        sender = AstrbotSender(_config(astrbot_url=url))
+        rejected = _response(403)
+        rejected.text = "Rejected hook private-route"
+        mock_post.side_effect = [rejected, requests.ConnectionError(f"Failed to connect to {url}")]
+
+        with self.assertLogs("src.notification_sender.astrbot_sender", level="DEBUG") as logs:
+            self.assertFalse(sender.send_to_astrbot("hello"))
+            self.assertFalse(sender.send_to_astrbot("hello"))
+        output = "\n".join(logs.output)
+        self.assertIn("HTTP 403", output)
+        self.assertIn("ConnectionError", output)
+        self.assertNotIn("private-route", output)
+        self.assertNotIn("private-query", output)
+        self.assertNotIn("Rejected hook", output)
+
     def test_send_returns_false_when_no_url(self):
         cfg = _config()
         sender = AstrbotSender(cfg)
@@ -2306,6 +2324,8 @@ class TestPushplusSender(unittest.TestCase):
         sender = PushplusSender(cfg)
         result = sender.send_to_pushplus("hello")
         self.assertTrue(result)
+        mock_post.assert_called_once()
+        self.assertEqual(mock_post.call_args.args[0], "https://www.pushplus.plus/send")
 
     @mock.patch("src.notification_sender.pushplus_sender.requests.post")
     def test_send_strips_hidden_market_region_metadata_from_content(self, mock_post):
@@ -2316,6 +2336,7 @@ class TestPushplusSender(unittest.TestCase):
         result = sender.send_to_pushplus("[dsa-market-region]: # (cn)\n\n# 🎯 Market Review\n\nBody")
 
         self.assertTrue(result)
+        self.assertEqual(mock_post.call_args.args[0], "https://www.pushplus.plus/send")
         self.assertEqual(
             mock_post.call_args.kwargs["json"]["content"],
             "# 🎯 Market Review\n\nBody",
@@ -2332,6 +2353,9 @@ class TestPushplusSender(unittest.TestCase):
 
         self.assertTrue(result)
         self.assertGreaterEqual(mock_post.call_count, 2)
+        self.assertTrue(
+            all(call.args[0] == "https://www.pushplus.plus/send" for call in mock_post.call_args_list)
+        )
 
     @mock.patch("src.notification_sender.pushplus_sender.time.sleep", return_value=None)
     @mock.patch("src.notification_sender.pushplus_sender.requests.post")
@@ -2344,7 +2368,30 @@ class TestPushplusSender(unittest.TestCase):
 
         self.assertTrue(result)
         self.assertGreaterEqual(mock_post.call_count, 2)
-        self.assertTrue(all(call.kwargs["timeout"] == 7 for call in mock_post.call_args_list))
+        self.assertTrue(
+            all(
+                call.args[0] == "https://www.pushplus.plus/send" and call.kwargs["timeout"] == 7
+                for call in mock_post.call_args_list
+            )
+        )
+
+    @mock.patch("src.notification_sender.pushplus_sender.render_email_card_html", return_value="<div>card</div>")
+    @mock.patch("src.notification_sender.pushplus_sender.requests.post")
+    def test_send_viewmodel_html_uses_https_without_http_fallback(self, mock_post, _mock_render):
+        mock_post.return_value = _response(200, {"code": 200})
+        cfg = _config(pushplus_token="TOKEN")
+        sender = PushplusSender(cfg)
+
+        self.assertTrue(sender.send_to_pushplus("fallback md", viewmodel=object()))
+        mock_post.assert_called_once()
+        self.assertEqual(mock_post.call_args.args[0], "https://www.pushplus.plus/send")
+        self.assertEqual(mock_post.call_args.kwargs["json"]["template"], "html")
+
+        mock_post.reset_mock()
+        mock_post.side_effect = requests.exceptions.SSLError("TLS handshake failed")
+        self.assertFalse(sender.send_to_pushplus("hello"))
+        mock_post.assert_called_once()
+        self.assertEqual(mock_post.call_args.args[0], "https://www.pushplus.plus/send")
 
     @mock.patch("src.notification_sender.pushplus_sender.requests.post")
     def test_send_skips_empty_or_metadata_only_content(self, mock_post):

@@ -38,6 +38,8 @@ class BacktestRunResponse(BaseModel):
 
 class BacktestResultItem(BaseModel):
     analysis_history_id: int
+    analysis_query_id: Optional[str] = None
+    analysis_created_at: Optional[str] = None
     code: str
     stock_name: Optional[str] = None
     analysis_date: Optional[str] = None

@@ -20,7 +20,7 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor, Future
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional, Dict, List, Any, TYPE_CHECKING, Tuple, Literal, Callable
 
@@ -136,6 +136,9 @@ class TaskInfo:
     # parser 来源的可选资产类型（``index``/``stock``/``None``）；SSE 与任务列表
     # 从这里透传，不得在消费端重新猜测。
     asset_type: Optional[str] = None
+    # Internal batch-frozen UTC cutoff strictly scoped to cross-asset cache reuse
+    # (never overrides stock analysis execution-time current_time).
+    cross_asset_reference_time: Optional[datetime] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert task info into an API-friendly dictionary."""
@@ -191,6 +194,7 @@ class TaskInfo:
             dedupe_key=self.dedupe_key,
             analysis_target=self.analysis_target,
             asset_type=self.asset_type,
+            cross_asset_reference_time=self.cross_asset_reference_time,
         )
 
 
@@ -468,8 +472,9 @@ class AnalysisTaskQueue:
         # Align per-code targets with the canonicalized code list. Index targets
         # keep their parser canonical id (lowercase ``sh000016`` / ``csi930955``)
         # so the pipeline and fetchers see the exact identity the API resolved;
-        # stock codes keep the legacy canonicalization path.
-        targets_by_index: Dict[int, Any] = {}
+        # stock codes keep the legacy canonicalization path. Keep each code and
+        # target paired so skipping blank codes cannot shift target indices.
+        canonical_entries: List[Tuple[str, Any]] = []
         for idx, code in enumerate(stock_codes):
             target = (
                 analysis_targets[idx]
@@ -477,21 +482,16 @@ class AnalysisTaskQueue:
                 else None
             )
             if target is not None and getattr(target, "asset_type", None) == "index":
-                targets_by_index[idx] = target
-
-        canonical_codes = []
-        for idx, code in enumerate(stock_codes):
-            target = targets_by_index.get(idx)
-            if target is not None:
-                canonical_codes.append(target.canonical_id)
+                canonical_entries.append((target.canonical_id, target))
             else:
                 normalized = resolve_index_stock_code_for_analysis(code)
                 if normalized:
-                    canonical_codes.append(normalized)
+                    canonical_entries.append((normalized, None))
+
+        batch_cross_asset_reference_time = datetime.now(timezone.utc)
 
         with self._data_lock:
-            for idx, stock_code in enumerate(canonical_codes):
-                analysis_target = targets_by_index.get(idx)
+            for stock_code, analysis_target in canonical_entries:
                 dedupe_key = _dedupe_task_key(stock_code, analysis_target)
                 if dedupe_key in self._analyzing_stocks:
                     existing_task_id = self._analyzing_stocks[dedupe_key]
@@ -518,6 +518,7 @@ class AnalysisTaskQueue:
                     dedupe_key=dedupe_key,
                     analysis_target=analysis_target,
                     asset_type=asset_type_from_analysis_target(analysis_target),
+                    cross_asset_reference_time=batch_cross_asset_reference_time,
                 )
                 self._tasks[task_id] = task_info
                 self._analyzing_stocks[dedupe_key] = task_id
@@ -788,6 +789,7 @@ class AnalysisTaskQueue:
             analysis_phase = task.analysis_phase
             query_source = task.query_source or "api"
             portfolio_context = dict(task.portfolio_context) if isinstance(task.portfolio_context, dict) else None
+            cross_asset_reference_time = task.cross_asset_reference_time
             task.status = TaskStatus.PROCESSING
             task.started_at = datetime.now()
             task.message = "正在分析中..."
@@ -815,21 +817,24 @@ class AnalysisTaskQueue:
                     trigger_source=query_source,
                     event_sink=lambda event: self.append_task_flow_event(task_id, event),
                 )
-            result = service.analyze_stock(
-                stock_code=stock_code,
-                report_type=report_type,
-                force_refresh=force_refresh,
-                query_id=task_id,
-                trace_id=trace_id,
-                send_notification=notify,
-                progress_callback=_on_progress,
-                skills=skills,
-                analysis_phase=analysis_phase,
-                query_source=query_source,
-                portfolio_context=portfolio_context,
-                report_language=report_language,
-                analysis_target=analysis_target,
-            )
+            analyze_kwargs: Dict[str, Any] = {
+                "stock_code": stock_code,
+                "report_type": report_type,
+                "force_refresh": force_refresh,
+                "query_id": task_id,
+                "trace_id": trace_id,
+                "send_notification": notify,
+                "progress_callback": _on_progress,
+                "skills": skills,
+                "analysis_phase": analysis_phase,
+                "query_source": query_source,
+                "portfolio_context": portfolio_context,
+                "report_language": report_language,
+                "analysis_target": analysis_target,
+            }
+            if cross_asset_reference_time is not None:
+                analyze_kwargs["cross_asset_reference_time"] = cross_asset_reference_time
+            result = service.analyze_stock(**analyze_kwargs)
             reset_run_diagnostic_context(diag_token)
             diag_token = None
             

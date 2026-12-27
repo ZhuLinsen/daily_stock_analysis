@@ -39,9 +39,9 @@ python evals/agent_trajectory/run_eval.py --all --json-out eval_report.json
 | `expected_hit_rate` / `missing_expected` | 期望工具仍按**工具名**命中(股票范围另行报告);`expected_total` 为去重后的期望数 |
 | `optional_tools_used` | 期望集合之外实际调用的工具;`allow_optional_tools=false` 时记为违规 |
 | `redundant_calls` | 同一 (tool, args-key) 对在首次出现之后的每一次出现(不论成败)。args-key = `json.dumps(arguments, sort_keys=True, default=str)`,与运行时缓存键同思路 |
-| `retries` | 紧跟**失败**之后重试同一 (tool, args-key) 对;`retries ⊆ redundant_calls`。成功会清除该对的失败态:`fail → success → success` 只计 1 次 retry(后一次 success 仅计冗余) |
+| `retries` | 紧跟**失败**之后重试同一 (tool, args-key) 对;`retries ⊆ redundant_calls`。成功会清除该对的失败态:`fail → success → success` 只计 1 次 retry(后一次 success 仅计冗余)。运行期执行重试预算与冷却期抑制在 runner 内部控制是否再次调用 handler，被抑制的重复请求仍以 `cached=true` 记录在轨迹中，不改变上述指标定义 |
 | `failed_calls` | `success=false` 的条目数 |
-| `cached_calls` | `cached=true` 的条目数(runner 语义:复用不可重试的失败结果) |
+| `cached_calls` | `cached=true` 的条目数(runner 语义:复用不可重试、冷却中或超出重试预算的失败结果，以及同批次合并复用的重复调用结果) |
 | `distinct_steps` / `max_steps_touched` | 日志 step 与 `AgentResult.total_steps` 取较大者(最后纯回答轮不产生工具调用,日志会低估);`max_steps_touched` 为 `max(step) >= allowed_max_steps` 的启发式 |
 
 ## Multi-Agent 阶段轨迹

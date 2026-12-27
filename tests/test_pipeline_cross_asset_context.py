@@ -23,7 +23,7 @@ cross-asset behaviour — the "不配置=零行为差异" guarantee.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -436,7 +436,11 @@ class TestPipelineIntegration:
 
         factory.assert_called_once_with()
         service.get_context.assert_called_once_with(
-            "cn", TRADE_DATE, "600519", config=pipeline.config
+            "cn",
+            TRADE_DATE,
+            "600519",
+            config=pipeline.config,
+            cutoff_at=datetime(2026, 6, 6, 10, 0, tzinfo=timezone(timedelta(hours=8))),
         )
         context = _analyzer_context(pipeline.analyzer)
         assert context["cross_asset_context"]["risk_appetite"] == "risk_off"

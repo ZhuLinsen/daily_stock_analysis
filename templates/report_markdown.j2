@@ -80,6 +80,10 @@
 {% endif %}
 
 {{ market_snapshot(result) }}
+{% if e.candlestick_evidence %}
+
+**{{ labels.candlestick_patterns_label }}**: {{ e.candlestick_evidence }}
+{% endif %}
 
 {% if data_persp %}
 ### 📊 {{ labels.data_perspective_heading }}

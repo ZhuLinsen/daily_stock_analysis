@@ -457,10 +457,14 @@ class InferMarketPhaseTestCase(unittest.TestCase):
             ),
             (
                 datetime(2026, 3, 27, 15, 50, tzinfo=ZoneInfo("Asia/Hong_Kong")),
-                trading_calendar.MarketPhase.CLOSING_AUCTION,
+                trading_calendar.MarketPhase.INTRADAY,
             ),
             (
                 datetime(2026, 3, 27, 16, 0, tzinfo=ZoneInfo("Asia/Hong_Kong")),
+                trading_calendar.MarketPhase.CLOSING_AUCTION,
+            ),
+            (
+                datetime(2026, 3, 27, 16, 10, tzinfo=ZoneInfo("Asia/Hong_Kong")),
                 trading_calendar.MarketPhase.POSTMARKET,
             ),
         )

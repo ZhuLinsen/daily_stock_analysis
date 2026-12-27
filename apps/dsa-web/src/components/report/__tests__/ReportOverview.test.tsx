@@ -376,4 +376,127 @@ describe('ReportOverview', () => {
 
     expect(screen.getByText('自选')).toBeInTheDocument();
   });
+
+  it('renders validated candlestick patterns inline across zh, en, and ko', () => {
+    const patterns = [
+      {
+        patternId: 'morning_star' as const,
+        direction: 'bullish' as const,
+        strength: 'strong' as const,
+        confirmedDate: '2026-06-12',
+      },
+      {
+        patternId: 'double_bottom' as const,
+        direction: 'bullish' as const,
+        strength: 'strong' as const,
+        confirmedDate: '2026-06-11',
+      },
+    ];
+
+    const { rerender } = render(
+      <ReportOverview
+        meta={{ ...baseMeta, reportLanguage: 'zh' }}
+        summary={baseSummary}
+        details={{
+          candlestickPatterns: patterns,
+          emptyNewsDisclosure: '⚠️ 未配置搜索渠道。',
+        }}
+      />,
+    );
+
+    expect(screen.getByText('近期 K 线形态')).toBeInTheDocument();
+    const firstRow = screen.getByText('早晨之星').closest('li');
+    expect(firstRow).toHaveTextContent('2026-06-12');
+    expect(firstRow).toHaveTextContent('偏多');
+    expect(screen.getByText('双底突破').closest('li')).toHaveTextContent('2026-06-11');
+    // Existing news disclosure remains the sole role="note" in the conclusion area
+    expect(screen.getAllByRole('note')).toHaveLength(1);
+
+    rerender(
+      <ReportOverview
+        meta={{ ...baseMeta, reportLanguage: 'en' }}
+        summary={baseSummary}
+        details={{ candlestickPatterns: [patterns[0]] }}
+      />,
+    );
+    expect(screen.getByText('Recent candlestick patterns')).toBeInTheDocument();
+    expect(screen.getByText('Morning Star').closest('li')).toHaveTextContent('Bullish');
+
+    rerender(
+      <ReportOverview
+        meta={{ ...baseMeta, reportLanguage: 'ko' }}
+        summary={baseSummary}
+        details={{
+          candlestickPatterns: [
+            {
+              patternId: 'hammer',
+              direction: 'bullish',
+              strength: 'medium',
+              confirmedDate: '2026-06-11',
+            },
+            {
+              patternId: 'morning_star',
+              direction: 'bullish',
+              strength: 'strong',
+              confirmedDate: '2026-06-12',
+            },
+            {
+              patternId: 'double_bottom',
+              direction: 'bullish',
+              strength: 'strong',
+              confirmedDate: '2026-06-12',
+            },
+          ],
+        }}
+      />,
+    );
+    expect(screen.getByText('최근 캔들 패턴')).toBeInTheDocument();
+    // Canonical sort: 2026-06-12 double_bottom (rank 4) before 2026-06-12 morning_star (rank 3), hammer dropped
+    const list = screen.getByText('이중 바닥 돌파').closest('ul');
+    expect(list?.firstElementChild).toHaveTextContent('이중 바닥 돌파');
+    expect(list?.lastElementChild).toHaveTextContent('샛별형');
+    expect(list?.children).toHaveLength(2);
+  });
+
+  it('silently omits candlestick row for empty, null, legacy, or malformed payloads', () => {
+    const { rerender } = render(
+      <ReportOverview meta={baseMeta} summary={baseSummary} details={{ candlestickPatterns: [] }} />,
+    );
+    expect(screen.queryByText('近期 K 线形态')).not.toBeInTheDocument();
+
+    rerender(
+      <ReportOverview meta={baseMeta} summary={baseSummary} details={{ candlestickPatterns: null }} />,
+    );
+    expect(screen.queryByText('近期 K 线形态')).not.toBeInTheDocument();
+
+    rerender(
+      <ReportOverview
+        meta={baseMeta}
+        summary={baseSummary}
+        details={{
+          candlestickPatterns: [
+            {
+              patternId: '__proto__' as never,
+              direction: 'bullish',
+              strength: 'strong',
+              confirmedDate: '2026-06-12',
+            },
+            {
+              patternId: 'morning_star',
+              direction: 'bullish',
+              strength: 'strong',
+              confirmedDate: '2026-02-30',
+            },
+            {
+              patternId: 'morning_star',
+              direction: 'bearish',
+              strength: 'strong',
+              confirmedDate: '2026-06-12',
+            },
+          ],
+        }}
+      />,
+    );
+    expect(screen.queryByText('近期 K 线形态')).not.toBeInTheDocument();
+  });
 });
