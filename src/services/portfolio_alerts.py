@@ -411,10 +411,12 @@ def _evaluate_stop_loss(rule: PortfolioRiskAlert, report: Dict[str, Any]) -> Dic
     items = list(stop_loss.get("items") or [])
     if mode == "breach":
         affected = [item for item in items if bool(item.get("is_triggered"))]
-        triggered = bool(affected)
+        count = int(stop_loss.get("triggered_count", len(affected)))
+        triggered = count > 0
     else:
         affected = items
-        triggered = bool(stop_loss.get("near_alert")) and bool(affected)
+        count = int(stop_loss.get("near_count", len(affected)))
+        triggered = bool(stop_loss.get("near_alert")) and count > 0
 
     threshold_key = "stop_loss_alert_pct" if mode == "breach" else "stop_loss_near_ratio"
     threshold = _threshold(report, threshold_key)
@@ -431,7 +433,7 @@ def _evaluate_stop_loss(rule: PortfolioRiskAlert, report: Dict[str, Any]) -> Dic
         "triggered_count": stop_loss.get("triggered_count", 0),
     })
     message = (
-        f"{_display_account(report)} stop-loss {mode}: {len(affected)} affected symbols"
+        f"{_display_account(report)} stop-loss {mode}: {count} affected symbols"
         if triggered
         else f"{_display_account(report)} stop-loss {mode}: no affected symbols"
     )

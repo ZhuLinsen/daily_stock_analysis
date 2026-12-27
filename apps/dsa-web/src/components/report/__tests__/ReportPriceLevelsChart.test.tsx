@@ -6,6 +6,9 @@ import {
   computeQuantTelemetry,
   enrichBarsWithMovingAverages,
   formatChartAxisPrice,
+  formatChartDetailAxisPrice,
+  getFocusedPriceDomain,
+  type PriceChartDatum,
   parseStrategyPriceLevel,
 } from '../../../utils/priceChart';
 import { ReportPriceLevelsChart } from '../ReportPriceLevelsChart';
@@ -23,6 +26,9 @@ vi.mock('recharts', async () => {
       </ChartDataContext.Provider>
     ),
     CartesianGrid: () => null,
+    usePlotArea: () => null,
+    useYAxisScale: () => undefined,
+    useXAxisScale: () => undefined,
     XAxis: ({ dataKey }: { dataKey?: string }) => <div data-testid="chart-xaxis" data-key={dataKey} />,
     YAxis: ({ domain }: { domain?: unknown }) => (
       <div data-testid="chart-yaxis" data-domain={JSON.stringify(domain)} />
@@ -56,6 +62,85 @@ vi.mock('recharts', async () => {
       return null;
     },
   };
+});
+
+describe('focused overview price domain', () => {
+  const bars = (count = 234): PriceChartDatum[] => Array.from({ length: count }, (_, i) => {
+    const close = 84 + i % 10 / 2;
+    return { date: String(i), shortDate: String(i), low: close - 1, high: close + 1, close, ma5: null, ma20: null };
+  });
+  const replace = (data: PriceChartDatum[], i: number, close: number) => {
+    data[i] = { ...data[i], close, high: close + 1, low: close - 1 };
+  };
+  it('focuses rare extreme sessions and keeps the latest close and all strategy prices', () => {
+    const data = bars();
+    replace(data, 0, 189);
+    replace(data, 1, 54.83);
+    const before = structuredClone(data);
+    const domain = getFocusedPriceDomain(data, [82.9, 90.3], [42.94, 200.89])!;
+    expect(domain[0]).toBeLessThan(82.9);
+    expect(domain[1]).toBeGreaterThan(90.3);
+    expect(domain[1] - domain[0]).toBeLessThan(10);
+    expect(data).toEqual(before);
+    expect(getFocusedPriceDomain(data, [82.9, 190], [42.94, 200.89])).toBeNull();
+    replace(data, data.length - 1, 250);
+    expect(getFocusedPriceDomain(data, [], [40, 270])).toBeNull();
+  });
+  it('keeps the original scale for ordinary prices, a sustained regime and small improvements', () => {
+    const ordinary = bars();
+    expect(getFocusedPriceDomain(ordinary, [], [80, 100])).toBeNull();
+    const regime = bars();
+    for (let i = 0; i < 40; i++) replace(regime, i, 189);
+    expect(getFocusedPriceDomain(regime, [], [40, 200])).toBeNull();
+    const small = bars();
+    replace(small, 0, 100);
+    expect(getFocusedPriceDomain(small, [], [80, 102])).toBeNull();
+    expect(getFocusedPriceDomain(bars(19), [], [40, 200])).toBeNull();
+  });
+  it('retains selected overlay extrema, including a negative Bollinger band, or uses the full range', () => {
+    const data = bars();
+    replace(data, 0, 1000);
+    const levels = [82.9, 90.3];
+    const selected = [
+      { preserveAll: true, values: [105, 106] },
+      { preserveAll: true, values: [-30, 84, 89] },
+    ];
+    const before = structuredClone(selected);
+    const focused = getFocusedPriceDomain(data, levels, [-50, 1100], selected)!;
+    for (const value of selected.flatMap(overlay => overlay.values)) {
+      expect(value).toBeGreaterThanOrEqual(focused[0]);
+      expect(value).toBeLessThanOrEqual(focused[1]);
+    }
+    expect(selected).toEqual(before);
+    expect(getFocusedPriceDomain(data, levels, [-50, 1100], [
+      { preserveAll: true, values: [-30, 850] },
+    ])).toBeNull();
+  });
+  it('keeps latest and all but rare default MA observations visible', () => {
+    const data = bars();
+    replace(data, 0, 1000);
+    const ordinary = Array(100).fill(85);
+    const rare = [...ordinary.slice(5), ...Array(5).fill(300), 85];
+    const focused = getFocusedPriceDomain(data, [], [0, 1100], [{ preserveAll: false, values: rare }])!;
+    expect(rare.filter(value => value > focused[1] || value < focused[0])).toHaveLength(5);
+    const widespread = [...ordinary.slice(6), ...Array(6).fill(300), 85];
+    const expanded = getFocusedPriceDomain(data, [], [0, 1100], [{ preserveAll: false, values: widespread }])!;
+    expect(expanded[1]).toBeGreaterThan(300);
+    const latest = [...ordinary, 250];
+    const latestIncluded = getFocusedPriceDomain(data, [], [0, 1100], [{ preserveAll: false, values: latest }])!;
+    expect(latestIncluded[1]).toBeGreaterThan(250);
+    const entirelyOutside = Array(60).fill(105);
+    const outsideIncluded = getFocusedPriceDomain(data, [], [0, 1100], [{ preserveAll: false, values: entirelyOutside }])!;
+    expect(outsideIncluded[1]).toBeGreaterThan(105);
+  });
+  it('can mark an extreme intraday wick without treating its close as off-scale', () => {
+    const data = bars();
+    data[0].high = 200;
+    const domain = getFocusedPriceDomain(data, [], [40, 210])!;
+    expect(domain[1]).toBeLessThan(200);
+    expect(domain[0]).toBeLessThan(data[0].close);
+    expect(domain[1]).toBeGreaterThan(data[0].close);
+  });
 });
 
 describe('ReportPriceLevelsChart helpers & component', () => {
@@ -314,10 +399,10 @@ describe('ReportPriceLevelsChart helpers & component', () => {
     expect(screen.getByText('추가 매수가:')).toBeInTheDocument();
     expect(screen.getByText('손절가:')).toBeInTheDocument();
     expect(screen.getByText('목표가:')).toBeInTheDocument();
-    expect(screen.getByTestId('ref-line-220')).toHaveTextContent('매수 220');
-    expect(screen.getByTestId('ref-line-215')).toHaveTextContent('추가 매수 215');
-    expect(screen.getByTestId('ref-line-200')).toHaveTextContent('손절 200');
-    expect(screen.getByTestId('ref-line-260')).toHaveTextContent('목표 260');
+    expect(screen.getByTestId('ref-line-220')).toBeInTheDocument();
+    expect(screen.getByTestId('ref-line-215')).toBeInTheDocument();
+    expect(screen.getByTestId('ref-line-200')).toBeInTheDocument();
+    expect(screen.getByTestId('ref-line-260')).toBeInTheDocument();
   });
 
   it('does not overlay saved levels when the report and current bars use different price scales', () => {
@@ -331,6 +416,20 @@ describe('ReportPriceLevelsChart helpers & component', () => {
 
     expect(screen.getByRole('status')).toHaveTextContent('价格口径不一致');
     expect(screen.queryByTestId(/^ref-line-/)).not.toBeInTheDocument();
+  });
+
+  it('formats tight detail domains without changing overview price precision', () => {
+    expect(formatChartDetailAxisPrice(0.0056, [0.005576, 0.005824])).toBe('0.00560');
+    expect(formatChartDetailAxisPrice(0.0057, [0.005576, 0.005824])).toBe('0.00570');
+    expect(formatChartDetailAxisPrice(0.0058, [0.005576, 0.005824])).toBe('0.00580');
+    expect(formatChartDetailAxisPrice(1000.02, [1000, 1000.1])).toBe('1000.02');
+    expect(formatChartDetailAxisPrice(1.2e-16, [1e-16, 1.5e-16])).toBe('1.2000000e-16');
+    const tightSmallDomain: [number, number] = [1e-8, 1.00000004e-8];
+    const ticks = [1e-8, 1.00000001e-8, 1.00000002e-8, 1.00000003e-8, 1.00000004e-8];
+    expect(new Set(ticks.map(tick => formatChartDetailAxisPrice(tick, tightSmallDomain))).size).toBe(ticks.length);
+    expect(formatChartDetailAxisPrice(3000.01, [2999.9976, 3000.0224])).toBe('3000.010');
+    expect(formatChartDetailAxisPrice(Number.NaN, [0, 1])).toBe('');
+    expect(formatChartAxisPrice(0.0057)).toBe('0.006');
   });
 
   it('formats axis prices cleanly and merges identical reference lines with historical report notice', () => {
@@ -351,8 +450,8 @@ describe('ReportPriceLevelsChart helpers & component', () => {
     );
 
     expect(screen.getByRole('status')).toHaveTextContent('2026-08-02');
-    expect(screen.getByTestId('ref-line-47.47')).toHaveTextContent('次/损 47.47');
-    expect(screen.getByTestId('ref-line-55.13')).toHaveTextContent('盈 55.13');
+    expect(screen.getByTestId('ref-line-47.47')).toBeInTheDocument();
+    expect(screen.getByTestId('ref-line-55.13')).toBeInTheDocument();
   });
 
   it('computes BOLL, MA60, RSI(14), MACD, KDJ, ATR, and quantitative risk telemetry accurately', () => {

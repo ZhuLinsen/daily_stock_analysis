@@ -120,6 +120,15 @@ class DatabaseInstanceMeta(Base):
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
 
 
+class StockDailyCloseGap(Base):
+    """Explicit missing-close dates, separate from bars consumed by ordinary quote readers."""
+
+    __tablename__ = "stock_daily_close_gap"
+
+    code = Column(String(10), primary_key=True)
+    date = Column(Date, primary_key=True)
+
+
 class StockDaily(Base):
     """
     股票日线数据模型
@@ -158,6 +167,10 @@ class StockDaily(Base):
     # 数据来源
     data_source = Column(String(50))  # 记录数据来源（如 AkshareFetcher）
 
+    # 成交量与 OHLC 溯源标记（可空；存量历史行保持 NULL，不回填不改写）
+    volume_provenance = Column(String(16), nullable=True)  # observed | missing | NULL
+    ohlc_provenance = Column(String(16), nullable=True)  # observed | imputed | NULL
+
     # canonical_id：Phase 1 前缀格式的稳定分析目标键（如 sh000300 / sh600519 / AAPL）。
     # Expand-Contract PR2：仅加列 + 双写，读路径仍用 ``code`` 列；PR3/PR4 再切读路径。
     # 可空：存量行由自愈式迁移 backfill；新写由 ``save_daily_data`` 推导或显式传入。
@@ -184,6 +197,12 @@ class StockDaily(Base):
         volume_ratio = self.volume_ratio
         if volume_ratio is not None and not math.isfinite(volume_ratio):
             volume_ratio = None  # 兼容旧日线记录中持久化的无穷量比
+        volume = self.volume
+        if (
+            self.volume_provenance == 'missing'
+            or (volume is not None and (not math.isfinite(volume) or volume < 0))
+        ):
+            volume = None
         return {
             'code': self.code,
             'date': self.date,
@@ -191,7 +210,7 @@ class StockDaily(Base):
             'high': self.high,
             'low': self.low,
             'close': self.close,
-            'volume': self.volume,
+            'volume': volume,
             'amount': self.amount,
             'pct_chg': self.pct_chg,
             'ma5': self.ma5,
@@ -1542,6 +1561,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_llm_usage_telemetry_columns()
             self._ensure_decision_signal_profile_schema()
             self._ensure_stock_daily_canonical_id()
+            self._ensure_stock_daily_provenance_columns()
             self._ensure_portfolio_cash_source_uid()
             self._ensure_intelligence_item_scope_values()
             self._ensure_schema_migration_record()
@@ -2463,6 +2483,40 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         self._backfill_stock_daily_canonical_id()
         self._backfill_canonical_ids()
         self._ensure_stock_daily_canonical_id_index()
+
+    def _ensure_stock_daily_provenance_columns(self) -> None:
+        """Self-healing SQLite migration: add nullable provenance columns without rewriting legacy rows."""
+        if not self._is_sqlite_engine:
+            return
+        inspector = inspect(self._engine)
+        if not inspector.has_table(StockDaily.__tablename__):
+            return
+
+        try:
+            existing = {
+                column["name"]
+                for column in inspector.get_columns(StockDaily.__tablename__)
+            }
+        except Exception as exc:
+            logger.error(
+                "[StockDaily] failed to inspect provenance columns; "
+                "provenance migration cannot continue safely: %s",
+                exc,
+            )
+            raise
+
+        for col_name in ("volume_provenance", "ohlc_provenance"):
+            if col_name in existing:
+                continue
+            try:
+                with self._engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE {StockDaily.__tablename__} "
+                        f"ADD COLUMN {col_name} VARCHAR(16)"
+                    )
+            except OperationalError as exc:
+                if not self._is_sqlite_duplicate_column_error(exc, col_name):
+                    raise
 
     def _ensure_stock_daily_canonical_id_index(self) -> None:
         """Create the plain ``ix_stock_daily_canonical_id`` index (idempotent)."""
@@ -3773,12 +3827,13 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             else:
                 conditions.append(AnalysisHistory.created_at >= cutoff_date)
 
-            if code:
+            if code is not None:
                 if isinstance(code, (list, tuple, set)):
-                    codes = [c for c in code if c]
-                    if codes:
-                        conditions.append(AnalysisHistory.code.in_(codes))
-                else:
+                    codes = list(dict.fromkeys(str(c) for c in code if c))
+                    if not codes:
+                        return []
+                    conditions.append(AnalysisHistory.code.in_(codes))
+                elif code:
                     conditions.append(AnalysisHistory.code == code)
 
             # exclude_query_id only applies when not doing exact lookup (query_id is None)
@@ -3793,7 +3848,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             results = session.execute(
                 select(AnalysisHistory)
                 .where(and_(*conditions))
-                .order_by(desc(AnalysisHistory.created_at))
+                .order_by(desc(AnalysisHistory.created_at), desc(AnalysisHistory.id))
                 .limit(limit)
             ).scalars().all()
 
@@ -3855,12 +3910,13 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         with self.get_session() as session:
             conditions = []
             
-            if code:
-                if isinstance(code, list):
-                    codes = [c for c in code if c]
-                    if codes:
-                        conditions.append(AnalysisHistory.code.in_(codes))
-                else:
+            if code is not None:
+                if isinstance(code, (list, tuple, set)):
+                    codes = list(dict.fromkeys(str(c) for c in code if c))
+                    if not codes:
+                        return [], 0
+                    conditions.append(AnalysisHistory.code.in_(codes))
+                elif code:
                     conditions.append(AnalysisHistory.code == code)
             if report_type:
                 conditions.append(AnalysisHistory.report_type == report_type)
@@ -3882,7 +3938,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             data_query = (
                 select(AnalysisHistory)
                 .where(where_clause)
-                .order_by(desc(AnalysisHistory.created_at))
+                .order_by(desc(AnalysisHistory.created_at), desc(AnalysisHistory.id))
                 .offset(offset)
                 .limit(limit)
             )
@@ -4004,7 +4060,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         counts_by_code: Dict[str, int] = {}
         with self.get_session() as session:
             if all(code_groups.values()):
-                codes = sorted({code for aliases in code_groups.values() for code in aliases})
+                codes = sorted({str(code) for aliases in code_groups.values() for code in aliases if code})
                 # Include legacy SQLite builds with a 999-variable limit.
                 batch_size = 900
                 for offset in range(0, len(codes), batch_size):
@@ -4267,6 +4323,49 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             
             return list(results)
     
+    def get_daily_close_gaps(self, code: str, start: date, end: date) -> frozenset:
+        with self.get_session() as session:
+            return frozenset(session.execute(
+                select(StockDailyCloseGap.date).where(
+                    StockDailyCloseGap.code == code, StockDailyCloseGap.date.between(start, end),
+                )
+            ).scalars())
+
+    def get_data_range_with_close_gaps(
+        self,
+        code: str,
+        start_date: date,
+        end_date: date,
+    ) -> Tuple[List[StockDaily], frozenset]:
+        """Read daily bars and missing-close gap markers from one consistent snapshot."""
+        with self.get_session() as session:
+            if self._is_sqlite_engine:
+                # SQLite's legacy autocommit SELECTs can span concurrent commits.
+                # Explicit BEGIN pins both queries to the same SQLite snapshot.
+                session.connection().exec_driver_sql("BEGIN")
+            bars = list(
+                session.execute(
+                    select(StockDaily)
+                    .where(
+                        and_(
+                            StockDaily.code == code,
+                            StockDaily.date >= start_date,
+                            StockDaily.date <= end_date,
+                        )
+                    )
+                    .order_by(StockDaily.date)
+                ).scalars().all()
+            )
+            gaps = frozenset(
+                session.execute(
+                    select(StockDailyCloseGap.date).where(
+                        StockDailyCloseGap.code == code,
+                        StockDailyCloseGap.date.between(start_date, end_date),
+                    )
+                ).scalars()
+            )
+            return bars, gaps
+
     def save_daily_data(
         self, 
         df: pd.DataFrame, 
@@ -4323,11 +4422,40 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
         now = datetime.now()
         records_by_date: Dict[date, Dict[str, Any]] = {}
+        from data_provider.base import (
+            VOLUME_PROVENANCE_MISSING,
+            extract_daily_provenance_attrs,
+            resolve_daily_row_provenance,
+        )
         from src.core.candlestick_patterns import _is_explicitly_unclosed_row
+        provenance_attrs = extract_daily_provenance_attrs(df)
         for row in df.to_dict(orient='records'):
             if _is_explicitly_unclosed_row(row, df.columns):
                 continue
             row_date = self._normalize_daily_date(row.get('date'))
+            row_date_iso = row_date.isoformat()
+            volume_prov, ohlc_prov = resolve_daily_row_provenance(
+                df,
+                row,
+                row_date_iso,
+                provenance_attrs=provenance_attrs,
+            )
+            volume_val = (
+                None
+                if volume_prov == VOLUME_PROVENANCE_MISSING
+                else self._normalize_sql_value(row.get('volume'))
+            )
+            if volume_val is not None and volume_val < 0:
+                volume_val = None
+                volume_prov = VOLUME_PROVENANCE_MISSING
+            amount_val = (
+                None
+                if (
+                    provenance_attrs["amount_unavailable"]
+                    or row_date_iso in provenance_attrs["amount_missing_dates"]
+                )
+                else self._normalize_sql_value(row.get('amount'))
+            )
             records_by_date[row_date] = {
                 'code': code,
                 'date': row_date,
@@ -4335,14 +4463,16 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 'high': self._normalize_sql_value(row.get('high')),
                 'low': self._normalize_sql_value(row.get('low')),
                 'close': self._normalize_sql_value(row.get('close')),
-                'volume': self._normalize_sql_value(row.get('volume')),
-                'amount': self._normalize_sql_value(row.get('amount')),
+                'volume': volume_val,
+                'amount': amount_val,
                 'pct_chg': self._normalize_sql_value(row.get('pct_chg')),
                 'ma5': self._normalize_sql_value(row.get('ma5')),
                 'ma10': self._normalize_sql_value(row.get('ma10')),
                 'ma20': self._normalize_sql_value(row.get('ma20')),
                 'volume_ratio': self._normalize_sql_value(row.get('volume_ratio')),
                 'data_source': data_source,
+                'volume_provenance': volume_prov,
+                'ohlc_provenance': ohlc_prov,
                 'canonical_id': canonical_id,
                 'created_at': now,
                 'updated_at': now,
@@ -4353,6 +4483,20 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
         records = list(records_by_date.values())
         batch_dates = list(records_by_date.keys())
+        valid_close_dates = {
+            row_date
+            for row_date, record in records_by_date.items()
+            if isinstance(record.get('close'), (int, float))
+            and not isinstance(record.get('close'), bool)
+            and math.isfinite(record['close'])
+            and record['close'] > 0
+        }
+        normalized_gaps = {
+            self._normalize_daily_date(day)
+            for day in df.attrs.get("missing_close_dates", ())
+            if day is not None
+        }
+        gaps = normalized_gaps.difference(valid_close_dates)
 
         def _write(session: Session) -> int:
             if data_source == "HiThinkFetcher":
@@ -4373,10 +4517,20 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                         code,
                     )
                     return 0
+            # Keep gap metadata and bars in one transaction. A later real bar heals its date.
+            known_gaps = session.execute(
+                select(StockDailyCloseGap).where(StockDailyCloseGap.code == code)
+            ).scalars().all()
+            new_gaps = gaps.difference(gap.date for gap in known_gaps)
+            for gap in known_gaps:
+                if gap.date in valid_close_dates:
+                    session.delete(gap)
+            session.add_all(StockDailyCloseGap(code=code, date=day) for day in new_gaps)
+
             if self._is_sqlite_engine:
                 # SQLite has a per-statement bind-parameter limit (commonly 999).
-                # Each record has ~17 columns, so chunk upserts to stay within bounds.
-                _SQLITE_CHUNK = 50
+                # Each record has 19 columns, so chunk upserts to stay within bounds.
+                _SQLITE_CHUNK = 45
                 # `_run_write_transaction()` opens SQLite writes with
                 # `BEGIN IMMEDIATE`, so existence checks and upsert execute
                 # within one stable write window.
@@ -4419,6 +4573,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                                 'ma20': excluded.ma20,
                                 'volume_ratio': excluded.volume_ratio,
                                 'data_source': excluded.data_source,
+                                # Unknown provenance (NULL) must overwrite stale provenance on refresh.
+                                'volume_provenance': excluded.volume_provenance,
+                                'ohlc_provenance': excluded.ohlc_provenance,
                                 # D1 degrade: never overwrite a previously
                                 # backfilled non-NULL canonical_id with NULL.
                                 'canonical_id': func.coalesce(
@@ -4461,6 +4618,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     existing.ma20 = record['ma20']
                     existing.volume_ratio = record['volume_ratio']
                     existing.data_source = record['data_source']
+                    existing.volume_provenance = record['volume_provenance']
+                    existing.ohlc_provenance = record['ohlc_provenance']
                     if record['canonical_id'] is not None:
                         existing.canonical_id = record['canonical_id']
                     existing.updated_at = record['updated_at']
@@ -4518,17 +4677,36 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         }
         
         if yesterday_data:
-            context['yesterday'] = yesterday_data.to_dict()
+            yesterday_dict = yesterday_data.to_dict()
+            today_dict = context['today']
+            context['yesterday'] = yesterday_dict
             
-            # 计算相比昨日的变化
-            if yesterday_data.volume and yesterday_data.volume > 0:
+            # 计算相比昨日的变化（今日或昨日成交量缺失时不计算）
+            today_vol = today_dict.get('volume')
+            yesterday_vol = yesterday_dict.get('volume')
+            if (
+                today_vol is not None
+                and yesterday_vol is not None
+                and math.isfinite(today_vol)
+                and math.isfinite(yesterday_vol)
+                and yesterday_vol > 0
+                and today_vol >= 0
+            ):
                 context['volume_change_ratio'] = round(
-                    today_data.volume / yesterday_data.volume, 2
+                    today_vol / yesterday_vol, 2
                 )
             
-            if yesterday_data.close and yesterday_data.close > 0:
+            today_close = today_dict.get('close')
+            yesterday_close = yesterday_dict.get('close')
+            if (
+                today_close is not None
+                and yesterday_close is not None
+                and math.isfinite(today_close)
+                and math.isfinite(yesterday_close)
+                and yesterday_close > 0
+            ):
                 context['price_change_ratio'] = round(
-                    (today_data.close - yesterday_data.close) / yesterday_data.close * 100, 2
+                    (today_close - yesterday_close) / yesterday_close * 100, 2
                 )
             
             # 均线形态判断
