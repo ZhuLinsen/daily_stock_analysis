@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from fractions import Fraction
 from functools import lru_cache
 from threading import Lock
@@ -16,7 +16,7 @@ from src.config import Config, get_config
 from src.repositories.portfolio_repo import FxQuoteChanged, PortfolioRepository, SnapshotBasis, SnapshotChanged
 from src.services.decision_signal_service import DecisionSignalService
 from src.services.decision_signal_summary import summarize_decision_signal
-from src.services.portfolio_service import FxQuality, PortfolioService
+from src.services.portfolio_service import FxQuality, PortfolioService, make_close_lookup
 
 logger = logging.getLogger(__name__)
 
@@ -279,8 +279,11 @@ class PortfolioRiskService:
         account_ids = [account_id] if account_id is not None else [
             account.id for account in self.repo.list_accounts(include_inactive=False)
         ]
+        current_time = datetime.now(timezone.utc)
         current_date = start_date
         while current_date <= as_of_date:
+            historical = current_date < as_of_date
+            lookup_close = None
             for aid in account_ids:
                 row = by_key.get((aid, current_date))
                 saved_prices = None
@@ -288,19 +291,25 @@ class PortfolioRiskService:
                     payload = self._snapshot_payload(row)
                     # A later exchange close cannot be reused for a historical valuation.
                     # Keep the original row as the write guard even when rebuilding its prices.
-                    if current_date == as_of_date or not self._has_later_close(payload, current_date):
+                    if not historical or not self._has_later_close(payload, current_date):
                         inputs = payload.get("fx_inputs")
                         if inputs is not None and matches(inputs):
                             continue
                         saved_prices = self.portfolio_service.snapshot_prices(payload)
+                if historical and lookup_close is None:
+                    # The report day, not the server clock, bounds historical replay.
+                    lookup_close = make_close_lookup(
+                        self.portfolio_service.repo, current_date, current_time=current_time, server_day=as_of_date,
+                    )
                 self.portfolio_service.get_portfolio_snapshot(
                     account_id=aid,
+                    lookup_close=lookup_close,
                     as_of=current_date,
                     snapshot_only=True,
                     expected_snapshot=SnapshotBasis(row.id, row.payload) if row is not None else SnapshotBasis(),
                     saved_prices=saved_prices,
                     cost_method=cost_method,
-                    include_realtime=include_realtime,
+                    include_realtime=include_realtime and not historical,
                 )
             current_date += timedelta(days=1)
 

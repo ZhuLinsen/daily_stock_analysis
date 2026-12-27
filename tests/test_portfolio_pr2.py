@@ -848,6 +848,42 @@ class PortfolioPr2TestCase(unittest.TestCase):
             self.assertEqual(report["drawdown"]["max_drawdown_pct"], 20)
             self.assertIn(("cn", "000001"), self.service.repo.list_cached_position_identities(account_id=aid))
 
+    def test_risk_api_caps_backfill_when_exchange_is_a_day_ahead(self) -> None:
+        import json
+
+        day, following = date(2026, 1, 13), date(2026, 1, 14)
+        aid = self.service.create_account(name="Shanghai", broker="Demo", market="cn", base_currency="CNY")["id"]
+        self.service.record_cash_ledger(account_id=aid, event_date=day, direction="in", amount=1000, currency="CNY")
+        self.service.record_trade(
+            account_id=aid, symbol="600519", trade_date=day, side="buy", quantity=10, price=100,
+            market="cn", currency="CNY",
+        )
+        self._save_close("600519", day, 100)
+        self._save_close("600519", following, 80)
+        # Shanghai has closed on Jan 14 while the server is still on Jan 13.
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant, patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(75, "test")) as live:
+            clock.today.return_value = day
+            instant.now.return_value = datetime(2026, 1, 14, 7, 30, tzinfo=timezone.utc)
+            for realtime in (False, True):
+                with self.subTest(include_realtime=realtime):
+                    if realtime:
+                        # Replace the prior historical point with a valid live valuation.
+                        snapshot = self.service.get_portfolio_snapshot(account_id=aid, include_realtime=False)
+                        self.assertEqual(snapshot["total_equity"], 800)
+                    response = self.client.get(
+                        "/api/v1/portfolio/risk",
+                        params={"account_id": aid, "as_of": following.isoformat(), "include_realtime": realtime},
+                    )
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(response.json()["drawdown"]["max_drawdown_pct"], 20)
+                    with self.db.get_session() as session:
+                        saved = session.query(PortfolioDailySnapshot).filter_by(account_id=aid, snapshot_date=day).one()
+                        self.assertEqual(saved.total_equity, 1000)
+                        self.assertEqual(json.loads(saved.payload)["positions"][0]["price_date"], day.isoformat())
+            live.assert_not_called()
+
     def test_fx_revaluation_discards_close_beyond_historical_snapshot_date(self) -> None:
         day, following = date(2026, 1, 13), date(2026, 1, 14)
         aid = self._fx_cash_account("CNY")
