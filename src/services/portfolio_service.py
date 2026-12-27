@@ -9,14 +9,16 @@ import math
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from fractions import Fraction
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from functools import lru_cache
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from sqlalchemy.exc import IntegrityError
 
 from data_provider.base import canonical_stock_code, normalize_stock_code
 from src.config import get_config
+from src.core.trading_calendar import get_completed_trading_date
 from src.repositories.portfolio_repo import (
     DuplicateTradeDedupHashError,
     DuplicateTradeUidError,
@@ -121,6 +123,54 @@ class _ResolvedPositionPrice:
     is_stale: bool
     is_available: bool
     provider: Optional[str] = None
+
+
+_CloseLookup = Callable[[str, str], _ResolvedPositionPrice]
+
+
+def make_close_lookup(
+    repo: PortfolioRepository, as_of: date, *, current_time: datetime, server_day: Optional[date] = None,
+) -> _CloseLookup:
+    """Use one market clock for price selection and freshness across all quote keys."""
+
+    @lru_cache(maxsize=None)
+    def completed_session(market: str) -> Optional[date]:
+        # A batch can target a session already completed ahead of its reference
+        # timezone. Only explicit historical valuations cap the exchange clock.
+        if server_day is not None and as_of > server_day:
+            return None
+        cutoff = as_of if server_day is not None and as_of < server_day else None
+        return get_completed_trading_date(market, current_time=current_time, as_of=cutoff)
+
+    def lookup_close(market: str, symbol: str) -> _ResolvedPositionPrice:
+        completed = completed_session(market)
+        # Only a verified close may extend the current price lookup past the
+        # server day. Ledger events and FX remain bounded by the snapshot date.
+        through = max(as_of, completed) if completed is not None else as_of
+        close = repo.get_latest_close_with_date(
+            symbol=symbol, as_of=through, market=market, completed=completed,
+        )
+        if close is not None:
+            close_price, close_date = close
+            if close_price > 0:
+                return _ResolvedPositionPrice(
+                    price=float(close_price),
+                    source="history_close",
+                    price_date=close_date,
+                    # The server may be a day ahead while the exchange is still trading.
+                    is_stale=close_date < (completed or as_of),
+                    is_available=True,
+                )
+
+        return _ResolvedPositionPrice(
+            price=0.0,
+            source="missing",
+            price_date=None,
+            is_stale=True,
+            is_available=False,
+        )
+
+    return lookup_close
 
 
 class PortfolioService:
@@ -701,10 +751,17 @@ class PortfolioService:
         cost_method: str = "fifo",
         include_realtime: bool = True,
         read_only: bool = False,
+        snapshot_only: bool = False,
+        lookup_close: Optional[_CloseLookup] = None,
         unrounded_prices: bool = False,
     ) -> Dict[str, Any]:
         """Replay holdings; read-only callers skip live quotes and snapshot writes."""
-        as_of_date = as_of or date.today()
+        today = date.today()
+        as_of_date = as_of or today
+        if lookup_close is None:
+            lookup_close = make_close_lookup(
+                self.repo, as_of_date, current_time=datetime.now(timezone.utc), server_day=today,
+            )
         method = self._normalize_cost_method(cost_method)
 
         if account_id is not None:
@@ -733,10 +790,11 @@ class PortfolioService:
                 as_of_date=as_of_date,
                 cost_method=method,
                 include_realtime=include_realtime and not read_only,
+                lookup_close=lookup_close,
             )
 
             if not read_only:
-                self.repo.replace_positions_lots_and_snapshot(
+                daily_snapshot = dict(
                     account_id=account.id,
                     snapshot_date=as_of_date,
                     cost_method=method,
@@ -750,10 +808,16 @@ class PortfolioService:
                     tax_total=account_snapshot["tax_total"],
                     fx_stale=account_snapshot["fx_stale"],
                     payload=json.dumps(account_snapshot["payload"], ensure_ascii=False),
-                    positions=account_snapshot["positions_cache"],
-                    lots=account_snapshot["lots_cache"],
-                    valuation_currency=account.base_currency,
                 )
+                if snapshot_only:
+                    self.repo.upsert_daily_snapshot(**daily_snapshot)
+                else:
+                    self.repo.replace_positions_lots_and_snapshot(
+                        **daily_snapshot,
+                        positions=account_snapshot["positions_cache"],
+                        lots=account_snapshot["lots_cache"],
+                        valuation_currency=account.base_currency,
+                    )
 
             aggregate["limitations"] = _merge_portfolio_limitations(
                 aggregate["limitations"],
@@ -1116,6 +1180,7 @@ class PortfolioService:
         self,
         *,
         account: Any,
+        lookup_close: _CloseLookup,
         as_of_date: date,
         cost_method: str,
         include_realtime: bool,
@@ -1274,6 +1339,7 @@ class PortfolioService:
 
         raw_positions, lot_rows, market_value_base, total_cost_base, stale_pos = self._build_positions(
             account=account,
+            lookup_close=lookup_close,
             as_of_date=as_of_date,
             cost_method=cost_method,
             fifo_lots=fifo_lots,
@@ -1351,6 +1417,7 @@ class PortfolioService:
         self,
         *,
         account: Any,
+        lookup_close: _CloseLookup,
         as_of_date: date,
         cost_method: str,
         fifo_lots: Dict[Tuple[str, str, str], List[Dict[str, Any]]],
@@ -1422,6 +1489,8 @@ class PortfolioService:
                 )
 
             price_info = self._resolve_position_price(
+                market=market,
+                lookup_close=lookup_close,
                 symbol=symbol,
                 as_of_date=as_of_date,
                 realtime_prices=realtime_prices,
@@ -1487,6 +1556,8 @@ class PortfolioService:
         self,
         *,
         symbol: str,
+        market: str,
+        lookup_close: _CloseLookup,
         as_of_date: date,
         realtime_prices: Optional[Dict[str, Tuple[Optional[float], Optional[str]]]] = None,
         include_realtime: bool = True,
@@ -1508,25 +1579,7 @@ class PortfolioService:
                     provider=provider,
                 )
 
-        close = self.repo.get_latest_close_with_date(symbol=symbol, as_of=as_of_date)
-        if close is not None:
-            close_price, close_date = close
-            if close_price > 0:
-                return _ResolvedPositionPrice(
-                    price=float(close_price),
-                    source="history_close",
-                    price_date=close_date,
-                    is_stale=close_date < as_of_date,
-                    is_available=True,
-                )
-
-        return _ResolvedPositionPrice(
-            price=0.0,
-            source="missing",
-            price_date=None,
-            is_stale=True,
-            is_available=False,
-        )
+        return lookup_close(market, symbol)
 
     def _prefetch_realtime_position_prices(
         self,
