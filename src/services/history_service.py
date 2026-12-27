@@ -1970,6 +1970,7 @@ class HistoryService:
                 news_evidence_present=persisted_news_evidence_present(
                     raw_result, news_result_count
                 ),
+                analysis_context_pack_overview=analysis_context_pack_overview,
                 data_sources=raw_result.get("data_sources", ""),
                 success=raw_result.get("success", True),
                 error_message=raw_result.get("error_message"),
@@ -1977,7 +1978,6 @@ class HistoryService:
                 change_pct=raw_result.get("change_pct"),
                 model_used=raw_result.get("model_used"),
                 candlestick_patterns=candlestick_patterns,
-                analysis_context_pack_overview=analysis_context_pack_overview,
             )
             # These optional runtime markers are excluded from AnalysisResult.__init__.
             # Preserve unknown for historical reports that never recorded them.

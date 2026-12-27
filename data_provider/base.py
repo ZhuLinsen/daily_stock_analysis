@@ -5520,21 +5520,14 @@ class DataFetcherManager:
         status_values = list(active_statuses.values())
         if institution_status == "ok":
             status_values.append("ok")
-        non_cf_supported_statuses = [
-            status
-            for block_key, status in active_statuses.items()
-            if block_key != "capital_flow" and status != "not_supported"
-        ]
-        if institution_status == "ok":
-            non_cf_supported_statuses.append("ok")
-        supported_statuses = [value for value in status_values if value != "not_supported"]
-        if not supported_statuses:
+        if all(value == "not_supported" for value in status_values):
             result_ctx["status"] = "not_supported"
             result_ctx["data_quality"] = "unavailable"
         elif (
-            non_cf_supported_statuses
-            and all(value == "failed" for value in non_cf_supported_statuses)
-            and capital_flow_status in {"failed", "not_supported"}
+            # A failed capital-flow request alone is not a failure of the
+            # entire bundle. Any usable block, including institution, survives.
+            all(value in {"failed", "not_supported"} for value in status_values)
+            and any(value == "failed" for key, value in active_statuses.items() if key != "capital_flow")
         ):
             result_ctx["status"] = "failed"
             result_ctx["data_quality"] = "unavailable"
