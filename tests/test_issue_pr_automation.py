@@ -61,6 +61,15 @@ def run_script(step, scenarios):
             const lastEditedAt = scans > 1 && c.lateEdit ? stamp : c.lastEditedAt ?? null;
             return {repository:{issue:{lastEditedAt}}};
           }
+          if (query.includes('isPinned') && issueByNum.has(vars.number)) {
+            if (c.pinCheckNull === 'repository') return {repository:null};
+            if (c.pinCheckNull === 'issue') return {repository:{issue:null}};
+            if (c.pinCheckNull === 'value') return {repository:{issue:{isPinned:null}}};
+            const truePinned = Array.isArray(c.pinned)
+              ? c.pinned
+              : (c.pinned || (scans > 1 && c.latePin) ? [42] : []);
+            return {repository:{issue:{isPinned:truePinned.includes(vars.number)}}};
+          }
           const pageInfo = {hasNextPage:false};
           if (vars.after === 'first-page' && vars.number === 1 && query.includes('closingIssuesReferences')) {
             if (c.nextNull === 'repository') return {repository:null};
@@ -232,17 +241,38 @@ def test_preclose_refresh_preserves_confirmed_protection_across_issues():
     ]
 
 
-def test_nullable_pinned_issues_still_allows_normal_stale_and_close_and_fails_safely_on_incomplete_pages():
+def test_nullable_pinned_issues_verifies_issue_is_pinned_and_fails_safely_on_incomplete_pages():
     step = workflow("stale.yml")["jobs"]["stale"]["steps"][1]
-    normal_cases = [
+    # When pinnedIssues is null/incomplete, per-issue Issue.isPinned still allows
+    # confirmed unpinned issues to be marked stale/closed while protecting pinned
+    # issues (even when pinned before the stale label on both scans).
+    verified_cases = [
         {"initialNull": "pinnedIssues", "issue": {"labels": []}},
         {"initialNull": "pinnedIssues"},
         {"lateNull": "pinnedIssues"},
+        {
+            "initialNull": "pinnedIssues",
+            "lateNull": "pinnedIssues",
+            "pinned": [42],
+            "events": [{"event": "pinned", "created_at": "2020-01-15T00:00:00Z"}],
+        },
+        {
+            "initialNull": "pins",
+            "lateNull": "pins",
+            "pinned": [42],
+            "events": [{"event": "pinned", "created_at": "2020-01-15T00:00:00Z"}],
+        },
+        {"initialNull": "pinnedIssues", "pinned": [42], "issue": {"labels": []}},
+        {"lateNull": "pinnedIssues", "latePin": True},
     ]
-    assert run_script(step, [{"write": "true", **case} for case in normal_cases]) == [
+    assert run_script(step, [{"write": "true", **case} for case in verified_cases]) == [
         ["comment", "stale"],
         ["closed", "comment"],
         ["closed", "comment"],
+        ["-stale"],
+        ["-stale"],
+        [],
+        ["-stale"],
     ]
     error_cases = [
         {"captureError": True, "initialNull": "repository"},
@@ -262,6 +292,16 @@ def test_nullable_pinned_issues_still_allows_normal_stale_and_close_and_fails_sa
         },
         {"captureError": True, "editNull": "repository"},
         {"captureError": True, "editNull": "issue"},
+        {"captureError": True, "initialNull": "pinnedIssues", "pinCheckNull": "repository"},
+        {"captureError": True, "initialNull": "pinnedIssues", "pinCheckNull": "issue"},
+        {"captureError": True, "initialNull": "pinnedIssues", "pinCheckNull": "value"},
+        {
+            "captureError": True,
+            "initialNull": "pinnedIssues",
+            "pinCheckNull": "issue",
+            "issue": {"labels": []},
+        },
+        {"captureError": True, "lateNull": "pinnedIssues", "pinCheckNull": "issue"},
     ]
     results = run_script(step, [{"write": "true", **case} for case in error_cases])
     assert all(r["writes"] == [] and r["error"] for r in results)
@@ -275,6 +315,11 @@ def test_nullable_pinned_issues_still_allows_normal_stale_and_close_and_fails_sa
     assert "Incomplete closing issue references list" in results[7]["error"]
     assert "Cannot verify Issue body edit time" in results[8]["error"]
     assert "Cannot verify Issue body edit time" in results[9]["error"]
+    assert "Cannot verify Issue pin status" in results[10]["error"]
+    assert "Cannot verify Issue pin status" in results[11]["error"]
+    assert "Cannot verify Issue pin status" in results[12]["error"]
+    assert "Cannot verify Issue pin status" in results[13]["error"]
+    assert "Cannot verify Issue pin status" in results[14]["error"]
 
 
 def test_pr_step_leaves_issue_cleanup_to_the_issue_step():

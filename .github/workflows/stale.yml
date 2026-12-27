@@ -139,6 +139,7 @@ jobs:
               const pinned = new Set(previous?.pinned);
               const linked = new Set(previous?.linked);
               const seenPrCursors = new Set();
+              let scanPinsComplete = false;
               let cursor = null;
               let hasNextPage = true;
               while (hasNextPage) {
@@ -147,6 +148,13 @@ jobs:
                 if (!repository) throw new Error('Unable to load repository protection data');
                 const { pinnedIssues, pullRequests: prs } = repository;
                 if (pinnedIssues?.pageInfo?.hasNextPage) throw new Error('Incomplete pinned issue list');
+                if (
+                  pinnedIssues &&
+                  Array.isArray(pinnedIssues.nodes) &&
+                  pinnedIssues.nodes.every((pin) => Number.isInteger(pin?.issue?.number))
+                ) {
+                  scanPinsComplete = true;
+                }
                 for (const pin of pinnedIssues?.nodes ?? []) {
                   if (Number.isInteger(pin?.issue?.number)) pinned.add(pin.issue.number);
                 }
@@ -201,7 +209,7 @@ jobs:
                   seenPrCursors.add(cursor);
                 }
               }
-              return { pinned, linked };
+              return { pinned, linked, pinsComplete: scanPinsComplete };
             };
             let protection = await collectProtectedIssues();
 
@@ -243,10 +251,40 @@ jobs:
             // Report only actual open issues, without echoing untrusted PR content.
             const open = issues.filter((issue) => !issue.pull_request);
             const numbers = (items) => items.map((i) => i.number).sort((a, b) => a - b).join(', ') || '(none)';
-            core.info(`Pinned open issues: ${numbers(open.filter((i) => protection.pinned.has(i.number)))}`);
+            const pinnedSummary = numbers(open.filter((i) => protection.pinned.has(i.number)));
+            core.info(
+              `Pinned open issues: ${pinnedSummary}${protection.pinsComplete ? '' : ' (incomplete; verifying per candidate)'}`
+            );
             core.info(`Open issues linked to open PRs: ${numbers(open.filter((i) => protection.linked.has(i.number)))}`);
             const eligible = open.filter((i) => !i.locked && !isExemptIssue(i.number, getLabelNames(i)));
             core.info(`Issues subject to inactivity checks: ${numbers(eligible)}`);
+
+            // When Repository.pinnedIssues is null/incomplete, confirm per-issue native pin
+            // status via Issue.isPinned before marking stale or closing any candidate issue.
+            const isIssuePinned = async (number) => {
+              const res = await github.graphql(`
+                query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) {
+                    issue(number: $number) { isPinned }
+                  }
+                }
+              `, { owner, repo, number });
+              const pinned = res?.repository?.issue?.isPinned;
+              if (typeof pinned !== 'boolean') {
+                throw new Error('Cannot verify Issue pin status. Skipping cleanup.');
+              }
+              return pinned;
+            };
+            const ensurePinStatusChecked = async (number) => {
+              if (protection.pinned.has(number) || protection.pinsComplete) {
+                return protection.pinned.has(number);
+              }
+              const pinned = await isIssuePinned(number);
+              if (pinned) {
+                protection.pinned.add(number);
+              }
+              return pinned;
+            };
 
             // updated_at also advances on bot comments and label changes. Body
             // edits have their own timestamp and need not produce timeline events.
@@ -388,7 +426,7 @@ jobs:
                   }
                   const liveLabels = getLabelNames(liveIssue);
                   if (!liveLabels.includes(STALE_LABEL)) continue;
-                  if (isExemptIssue(liveIssue.number, liveLabels)) {
+                  if (isExemptIssue(liveIssue.number, liveLabels) || await ensurePinStatusChecked(liveIssue.number)) {
                     await removeStale(liveIssue.number, 'pinned, exempt label or linked open PR');
                     continue;
                   }
@@ -411,7 +449,7 @@ jobs:
                     // Refresh open PR links BEFORE final live verification so replies/events arriving
                     // during the GraphQL scan are never missed before closing.
                     protection = await collectProtectedIssues(protection);
-                    if (isExemptIssue(liveIssue.number, liveLabels)) {
+                    if (isExemptIssue(liveIssue.number, liveLabels) || await ensurePinStatusChecked(liveIssue.number)) {
                       await removeStale(liveIssue.number, 'pinned, exempt label or linked open PR');
                       continue;
                     }
@@ -426,7 +464,7 @@ jobs:
                     }
                     const confirmLabels = getLabelNames(confirmIssue);
                     if (!confirmLabels.includes(STALE_LABEL)) continue;
-                    if (isExemptIssue(confirmIssue.number, confirmLabels)) {
+                    if (isExemptIssue(confirmIssue.number, confirmLabels) || await ensurePinStatusChecked(confirmIssue.number)) {
                       await removeStale(confirmIssue.number, 'pinned, exempt label or linked open PR');
                       continue;
                     }
@@ -480,7 +518,7 @@ jobs:
                   }
                   const liveLabels = getLabelNames(liveIssue);
                   if (liveLabels.includes(STALE_LABEL)) continue;
-                  if (isExemptIssue(liveIssue.number, liveLabels)) continue;
+                  if (isExemptIssue(liveIssue.number, liveLabels) || await ensurePinStatusChecked(liveIssue.number)) continue;
                   const liveUpdatedAt = new Date(liveIssue.updated_at).getTime();
                   if (now - liveUpdatedAt < DAYS_BEFORE_STALE * DAY_MS) continue;
 

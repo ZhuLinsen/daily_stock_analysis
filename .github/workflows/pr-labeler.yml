@@ -64,12 +64,12 @@ jobs:
           (github.event_name == 'pull_request_target' || needs.validate_dispatch.result == 'success') &&
           (github.event.action != 'edited' || github.event.changes.base != null) }}
     concurrency:
-      # Read-only previews use an isolated group. Validated manual applies share
-      # the per-PR write group with pull_request_target (with cancel-in-progress
-      # disabled for manual applies) so manual and automatic writes never race
-      # while rejected dispatches never enter the PR's group.
+      # Read-only previews and validated manual applies use isolated groups so
+      # manual dispatches can never cancel a running automatic pull_request_target
+      # job or replace a pending one in pr-labeler-<pr>. Manual applies also set
+      # cancel-in-progress: false and reconcile against live PR revisions.
       group: >-
-        pr-labeler-${{ github.event_name == 'workflow_dispatch' && inputs.apply_changes != true && 'preview-' || '' }}${{
+        pr-labeler-${{ github.event_name == 'workflow_dispatch' && needs.validate_dispatch.result == 'success' && (inputs.apply_changes == true && 'manual-' || 'preview-') || '' }}${{
           github.event.pull_request.number || (needs.validate_dispatch.result == 'success' && inputs.pr_number) || 'rejected' }}
       cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' || inputs.apply_changes != true }}
     name: 🏷️ 自动标签
@@ -274,6 +274,14 @@ jobs:
               // Add missing labels before removing obsolete ones so a mid-apply
               // transient API failure never strips a PR down to an empty label set.
               if (plan.missingLabels.length > 0) {
+                if (manual && expectedPr) {
+                  const livePr = (
+                    await withRetry(() => github.rest.pulls.get({ owner, repo, pull_number: pullNumber }))
+                  ).data;
+                  if (prRevisionChanged(expectedPr, livePr)) {
+                    return { abortedForRevisionChange: true, livePr };
+                  }
+                }
                 await withRetry(() =>
                   github.rest.issues.addLabels({
                     owner,
@@ -366,8 +374,10 @@ jobs:
             }
 
             const MAX_RECONCILE_PASSES = 10;
+            const MAX_STABLE_ERROR_RETRIES = 3;
             let converged = false;
             let firstWriteError = null;
+            let stableErrorRetries = 0;
             for (let pass = 0; pass <= MAX_RECONCILE_PASSES; pass += 1) {
               let outcome = { abortedForRevisionChange: false, livePr: null };
               if (plan.labelsToRemove.length > 0 || plan.missingLabels.length > 0) {
@@ -385,10 +395,26 @@ jobs:
                   } catch (_) {
                     break;
                   }
-                  if (!afterErrPr || !prRevisionChanged(currentPr, afterErrPr) || pass === MAX_RECONCILE_PASSES) {
+                  if (!afterErrPr || pass === MAX_RECONCILE_PASSES) {
                     break;
                   }
-                  core.info(`PR #${pullNumber} changed after write error; reconciling against latest PR revision.`);
+                  const revChanged = prRevisionChanged(currentPr, afterErrPr);
+                  if (!revChanged) {
+                    const retryable = isTransientStatus(writeErr?.status) || writeErr?.status == null;
+                    if (!retryable || stableErrorRetries >= MAX_STABLE_ERROR_RETRIES) {
+                      break;
+                    }
+                    stableErrorRetries += 1;
+                    if (retryDelayMs > 0) {
+                      await new Promise((resolve) => setTimeout(resolve, retryDelayMs * stableErrorRetries));
+                    }
+                    core.info(
+                      `PR #${pullNumber} hit transient write error on unchanged revision; reconciling live labels (retry ${stableErrorRetries}/${MAX_STABLE_ERROR_RETRIES}).`
+                    );
+                  } else {
+                    stableErrorRetries = 0;
+                    core.info(`PR #${pullNumber} changed after write error; reconciling against latest PR revision.`);
+                  }
                   currentPr = afterErrPr;
                   try {
                     plan = await computeLabelPlan(currentPr);
@@ -409,6 +435,7 @@ jobs:
               if (pass === MAX_RECONCILE_PASSES) {
                 break;
               }
+              stableErrorRetries = 0;
               core.info(`PR #${pullNumber} changed during manual label write; reconciling against latest PR revision.`);
               currentPr = afterPr;
               plan = await computeLabelPlan(currentPr);

@@ -118,7 +118,7 @@ def test_dispatch_is_opt_in_and_manual_runs_cannot_cancel_or_replace_auto_labele
     job = wf["jobs"]["labeler"]
     group_expr = job["concurrency"]["group"]
     cancel_expr = job["concurrency"]["cancel-in-progress"]
-    assert "github.event_name == 'workflow_dispatch' && inputs.apply_changes != true && 'preview-' || ''" in group_expr
+    assert "github.event_name == 'workflow_dispatch' && needs.validate_dispatch.result == 'success' && (inputs.apply_changes == true && 'manual-' || 'preview-') || ''" in group_expr
     assert "github.event.pull_request.number || (needs.validate_dispatch.result == 'success' && inputs.pr_number)" in group_expr
     assert "github.event_name != 'workflow_dispatch' || inputs.apply_changes != true" in cancel_expr
 
@@ -167,17 +167,122 @@ def test_dispatch_is_opt_in_and_manual_runs_cannot_cancel_or_replace_auto_labele
 
     assert (auto_group, auto_cancel) == ("pr-labeler-42", "true")
     assert (preview_group, preview_cancel) == ("pr-labeler-preview-42", "true")
-    assert (manual_apply_group, manual_apply_cancel) == ("pr-labeler-42", "false")
+    assert (manual_apply_group, manual_apply_cancel) == ("pr-labeler-manual-42", "false")
     assert rejected_group == "pr-labeler-rejected"
-    # Preview and rejected dispatches stay strictly outside the PR's write group,
-    # while validated open-PR manual applies serialize in pr-labeler-42 with
-    # cancel-in-progress=false so manual and automatic writes never race.
-    assert auto_group == manual_apply_group
-    assert auto_group not in {preview_group, rejected_group}
+    # Preview, validated manual apply, and rejected dispatches all stay strictly
+    # outside pr-labeler-<pr> so manual runs can never cancel a running automatic
+    # job or replace a pending one (GitHub replaces pending jobs in the same group
+    # even when cancel-in-progress is false).
+    assert auto_group not in {preview_group, manual_apply_group, rejected_group}
     assert preview_group != manual_apply_group
     assert job["steps"][0]["with"]["retries"] == "3"
     assert [s["uses"] for s in job["steps"]] == ["actions/github-script@v8"]
     assert "${{" not in job["steps"][0]["with"]["script"]
+
+    # Simulate GitHub Actions concurrency queue semantics (at most 1 running + 1
+    # pending job per group; enqueueing into the same group replaces any pending job):
+    # Auto A is running, Auto B is pending, and validated Manual Apply enqueues.
+    # Auto B must NOT be cancelled/replaced, and even if pulls.get returns 503 for
+    # Manual Apply after PR merges, Auto B still runs from its event payload and
+    # listFiles to update labels to ['documentation', 'size/M'].
+    groups = {}
+
+    def enqueue(group, cancel_in_progress, job_id):
+        slot = groups.setdefault(group, {"running": None, "pending": None, "cancelled": []})
+        if slot["pending"] is not None:
+            slot["cancelled"].append(slot["pending"])
+        if slot["running"] is None:
+            slot["running"] = job_id
+        elif cancel_in_progress == "true":
+            slot["cancelled"].append(slot["running"])
+            slot["running"] = job_id
+            slot["pending"] = None
+        else:
+            slot["pending"] = job_id
+
+    enqueue(auto_group, auto_cancel, "auto-A")
+    # Auto B arrives while Auto A is exiting; simulate Auto B queued as pending.
+    groups[auto_group]["pending"] = "auto-B"
+    enqueue(manual_apply_group, manual_apply_cancel, "manual-apply")
+    assert groups[auto_group]["pending"] == "auto-B"
+    assert "auto-B" not in groups[auto_group]["cancelled"]
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("GitHub Script tests require Node.js")
+    step = job["steps"][0]
+    harness = """
+    process.env.PR_LABELER_RETRY_DELAY_MS = '0';
+    process.env.DISPATCH_VALIDATED_OPEN = 'true';
+    const run = async (github, context, core, console) => {
+    """ + step["with"]["script"] + """
+    };
+    (async () => {
+      const labels = new Set(['testing', 'size/S']);
+      const events = [{
+        event: 'labeled',
+        label: { name: 'testing' },
+        created_at: '2026-01-01T00:00:00Z',
+        actor: { type: 'Bot', login: 'github-actions[bot]' },
+      }];
+      const files = [{ filename: 'docs/guide.md', additions: 80, deletions: 0 }];
+      const github = {
+        paginate: (fn, opts) => fn(opts),
+        rest: {
+          pulls: {
+            get: async () => {
+              const err = new Error('Service Unavailable');
+              err.status = 503;
+              throw err;
+            },
+            listFiles: async () => files,
+          },
+          issues: {
+            listLabelsOnIssue: async () => Array.from(labels),
+            listEvents: async () => events,
+            addLabels: async ({ labels: added }) => { for (const l of added) labels.add(l); },
+            removeLabel: async ({ name }) => { labels.delete(name); },
+          },
+        },
+      };
+      const manualErrors = [];
+      const autoErrors = [];
+      const mkCore = (errs) => ({
+        setFailed(msg) { errs.push(msg); },
+        info() {},
+        summary: { addHeading() { return this; }, addCodeBlock() { return this; }, write() {} },
+      });
+      // Manual apply fails on pulls.get 503 without touching labels.
+      let manualThrew = false;
+      try {
+        await run(github, {
+          repo: { owner: 'org', repo: 'project' },
+          eventName: 'workflow_dispatch',
+          ref: 'refs/heads/main',
+          payload: { repository: { default_branch: 'main' }, inputs: { pr_number: '42', apply_changes: 'true' } },
+        }, mkCore(manualErrors), { log() {} });
+      } catch (_) {
+        manualThrew = true;
+      }
+      // Pending Auto B survives because manual apply ran in pr-labeler-manual-42,
+      // and updates labels using its event payload + listFiles without pulls.get.
+      await run(github, {
+        repo: { owner: 'org', repo: 'project' },
+        eventName: 'pull_request_target',
+        payload: {
+          pull_request: { number: 42, changed_files: 1, additions: 80, deletions: 0, head: { sha: 'b' }, base: { ref: 'main' } },
+        },
+      }, mkCore(autoErrors), { log() {} });
+      console.log(JSON.stringify({ manualThrew, autoErrors, labels: Array.from(labels).sort() }));
+    })();
+    """
+    sim = subprocess.run([node, "-e", harness], encoding="utf-8", capture_output=True, timeout=15)
+    assert sim.returncode == 0, sim.stderr
+    assert json.loads(sim.stdout) == {
+        "manualThrew": True,
+        "autoErrors": [],
+        "labels": ["documentation", "size/M"],
+    }
 
 
 def test_manual_validation_precedes_the_cancelable_group_and_skips_automatic_events():
@@ -598,12 +703,94 @@ def test_or_cor_2a9d4f31_add_before_remove_503_multi_revision_and_mid_queue_merg
       return { labels: Array.from(state.labels).sort(), failed: errors.length > 0 };
     }
 
+    async function scenarioStableHeadPartialWriteRemove503Recovers() {
+      process.env.DISPATCH_VALIDATED_OPEN = 'true';
+      const state = {
+        pr: { state: 'closed', merged: true, changed_files: 1, additions: 75, deletions: 0, head: { sha: 'final' }, base: { ref: 'main' } },
+        files: [{ filename: 'docs/release.md', additions: 75, deletions: 0 }],
+        labels: new Set(['testing', 'size/S']),
+        events: [{ event: 'labeled', label: { name: 'testing' }, created_at: '2026-01-01T00:00:00Z',
+                   actor: { type: 'Bot', login: 'github-actions[bot]' } }],
+        failTestingRemovalsLeft: 3,
+      };
+      const errors = [];
+      const github = {
+        paginate: (fn, opts) => fn(opts),
+        rest: {
+          pulls: {
+            get: async () => ({ data: JSON.parse(JSON.stringify(state.pr)) }),
+            listFiles: async () => JSON.parse(JSON.stringify(state.files)),
+          },
+          issues: {
+            listLabelsOnIssue: async () => Array.from(state.labels),
+            listEvents: async () => JSON.parse(JSON.stringify(state.events)),
+            addLabels: async ({ labels }) => { for (const l of labels) state.labels.add(l); },
+            removeLabel: async ({ name }) => {
+              if (name === 'testing' && state.failTestingRemovalsLeft > 0) {
+                state.failTestingRemovalsLeft -= 1;
+                const err = new Error('Service Unavailable');
+                err.status = 503;
+                throw err;
+              }
+              state.labels.delete(name);
+            },
+          },
+        },
+      };
+      await run(github, manualContext, mkCore(errors), { log() {} });
+      return { labels: Array.from(state.labels).sort(), failed: errors.length > 0 };
+    }
+
+    async function scenarioStableHeadPermanentRemove503Bounded() {
+      process.env.DISPATCH_VALIDATED_OPEN = 'true';
+      const state = {
+        pr: { state: 'closed', merged: true, changed_files: 1, additions: 75, deletions: 0, head: { sha: 'final' }, base: { ref: 'main' } },
+        files: [{ filename: 'docs/release.md', additions: 75, deletions: 0 }],
+        labels: new Set(['testing', 'size/S']),
+        events: [{ event: 'labeled', label: { name: 'testing' }, created_at: '2026-01-01T00:00:00Z',
+                   actor: { type: 'Bot', login: 'github-actions[bot]' } }],
+        removeTestingCalls: 0,
+      };
+      const errors = [];
+      const github = {
+        paginate: (fn, opts) => fn(opts),
+        rest: {
+          pulls: {
+            get: async () => ({ data: JSON.parse(JSON.stringify(state.pr)) }),
+            listFiles: async () => JSON.parse(JSON.stringify(state.files)),
+          },
+          issues: {
+            listLabelsOnIssue: async () => Array.from(state.labels),
+            listEvents: async () => JSON.parse(JSON.stringify(state.events)),
+            addLabels: async ({ labels }) => { for (const l of labels) state.labels.add(l); },
+            removeLabel: async ({ name }) => {
+              if (name === 'testing') {
+                state.removeTestingCalls += 1;
+                const err = new Error('Service Unavailable');
+                err.status = 503;
+                throw err;
+              }
+              state.labels.delete(name);
+            },
+          },
+        },
+      };
+      await run(github, manualContext, mkCore(errors), { log() {} });
+      return {
+        labels: Array.from(state.labels).sort(),
+        failed: errors.length > 0,
+        removeTestingCalls: state.removeTestingCalls,
+      };
+    }
+
     (async () => {
       const s503 = await scenarioPermanent503();
       const sRecoveryBC = await scenarioRecoveryAdvancesBToC();
       const sABCD = await scenarioFourRevisionsABCD();
       const sMerged = await scenarioMergedWhileQueuedAfterValidation();
-      console.log(JSON.stringify({ s503, sRecoveryBC, sABCD, sMerged }));
+      const sStableRemove503 = await scenarioStableHeadPartialWriteRemove503Recovers();
+      const sStablePermanent503 = await scenarioStableHeadPermanentRemove503Bounded();
+      console.log(JSON.stringify({ s503, sRecoveryBC, sABCD, sMerged, sStableRemove503, sStablePermanent503 }));
     })();
     """
     result = subprocess.run([node, "-e", harness], encoding="utf-8", capture_output=True, timeout=15)
@@ -613,3 +800,9 @@ def test_or_cor_2a9d4f31_add_before_remove_503_multi_revision_and_mid_queue_merg
     assert out["sRecoveryBC"] == {"labels": ["documentation", "size/M"], "failed": True}
     assert out["sABCD"] == {"labels": ["documentation", "size/M"], "errors": []}
     assert out["sMerged"] == {"labels": ["documentation", "size/M"], "errors": []}
+    assert out["sStableRemove503"] == {"labels": ["documentation", "size/M"], "failed": True}
+    assert out["sStablePermanent503"] == {
+        "labels": ["documentation", "size/M", "testing"],
+        "failed": True,
+        "removeTestingCalls": 12,
+    }
