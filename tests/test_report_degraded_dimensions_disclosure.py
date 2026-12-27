@@ -493,6 +493,60 @@ def test_consistent_single_line_across_all_full_reports_and_rich_cards_while_bri
         assert chunk.count("<font ") == chunk.count("</font>")
 
 
+@pytest.mark.parametrize("lang", SUPPORTED_REPORT_LANGUAGES)
+@pytest.mark.parametrize("status,count", [("timeout", 0), ("no_opinion_in_prompt", 2), (None, 0), (None, None)])
+def test_dashboard_and_summary_cards_keep_the_same_news_warning(lang, status, count):
+    from src.config import Config
+
+    overview = {"blocks": [{"key": "chip", "status": "missing", "missing_reasons": ["chip_distribution_missing"]}]}
+    stock = _make_result(report_language=lang, overview=overview, news_result_count=count, news_evidence_present=False)
+    stock.agent_news_status = status
+    warning = empty_news_disclosure(stock, lang)
+    degraded = non_news_degraded_dimensions_disclosure(stock, lang)
+    assert warning and degraded
+    cfg = Config(report_language=lang, report_renderer_enabled=False)
+    with patch("src.notification.get_config", return_value=cfg):
+        service = NotificationService()
+        dashboard = service.generate_dashboard_report([stock])
+        compact = service.build_report_viewmodel([stock], summary_only=True, history_by_code={})
+    assert dashboard.count(warning) == dashboard.count(degraded) == 1
+    assert dashboard.index(warning) < dashboard.index(stock.dashboard["intelligence"]["sentiment_summary"])
+    assert compact is not None
+    for text in (
+        render_email_card_html(compact),
+        "\n".join(extract_card_v2_fallback_markdown(c) for c in build_feishu_cards_v2(compact)),
+        strip_telegram_html_tags("\n".join(render_telegram_html_chunks(compact))),
+        "\n".join(render_wecom_markdown_chunks(compact)),
+    ):
+        assert text and text.count(warning) == 1
+        assert degraded not in text
+
+
+def test_multi_page_compact_cards_preserve_warning_owner_and_do_not_warn_on_evidence():
+    results = [
+        _make_result(code=f"6090{i:02d}", name=f"公司 🍀 {i}", report_language="en",
+                     news_result_count=0, news_evidence_present=bool(i % 2))
+        for i in range(18)
+    ]
+    vm = build_dashboard_viewmodel(results, report_language="en", summary_only=True, empty_news_fn=empty_news_disclosure)
+    warning = empty_news_disclosure(results[0], "en")
+    assert warning
+    telegram = render_telegram_html_chunks(vm, max_utf16=512)
+    wecom = render_wecom_markdown_chunks(vm, max_bytes=560)
+    cards = build_feishu_cards_v2(vm, max_card_bytes=2600)
+    assert all(utf16_len(chunk) <= 512 for chunk in telegram)
+    assert all(len(chunk.encode("utf-8")) <= 560 for chunk in wecom)
+    assert all(len(json.dumps(card, ensure_ascii=True).encode("utf-8")) <= 2600 for card in cards)
+    for pages in (telegram, wecom, [extract_card_v2_fallback_markdown(c) for c in cards]):
+        assert len(pages) > 1
+        for page in pages:
+            assert page.count(warning) == sum(s.code in page for s in results[::2])
+        assert all(sum(page.count(s.code) for page in pages) == 1 for s in results)
+    for compact in (True, False):
+        html = render_email_card_html(replace(vm, summary_only=compact))
+        assert html and html.count(warning) == len(results[::2])
+
+
 def test_special_characters_escaped_and_tight_chunk_budgets_respected():
     result = _make_result(report_language="en")
     vm = build_dashboard_viewmodel([result], report_language="en", report_date="2026-05-24")

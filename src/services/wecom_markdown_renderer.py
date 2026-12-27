@@ -600,9 +600,11 @@ def render_wecom_markdown_chunks(
         for s in stocks:
             sc = f" · **{s.sentiment_score}**" if s.sentiment_score is not None else ""
             one = f'\n<font color="comment">{_clean_text(s.one_sentence)}</font>' if s.one_sentence else ""
+            news = _esc_disclosure_text(getattr(s, "empty_news_disclosure", ""))
             sections.append(
                 f'{_clean_text(s.signal_emoji)} **{_clean_text(s.name)}** ({_clean_text(s.code)})'
                 f' · <font color="{_color_for_action(s.tone)}">**{_clean_text(s.signal_text)}**</font>{sc}{one}'
+                + (f'\n<font color="warning">{news}</font>' if news else "")
             )
         if footer:
             sections.append(f'<font color="comment">{footer}</font>')

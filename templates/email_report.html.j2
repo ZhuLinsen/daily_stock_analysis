@@ -176,6 +176,9 @@ body{padding:8px 4px!important}
 {% if s.one_sentence %}
 <tr><td colspan="2" class="muted" style="padding-top:3px;font-size:12px;line-height:1.45;word-break:break-word">{{ s.one_sentence }}</td></tr>
 {% endif %}
+{% if summary_only and s.empty_news_disclosure %}
+<tr><td colspan="2" class="amber" style="padding-top:3px;font-size:12px;line-height:1.45;word-break:break-word">{{ s.empty_news_disclosure }}</td></tr>
+{% endif %}
 </table>
 </td></tr>
 {% endfor %}

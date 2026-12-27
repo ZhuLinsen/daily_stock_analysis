@@ -814,6 +814,7 @@ def build_feishu_cards_v2(
         summary_elems: List[Dict[str, Any]] = []
         for s in stocks:
             one = _esc_md(getattr(s, "one_sentence", "")).strip()
+            news = " ".join(_esc_md(getattr(s, "empty_news_disclosure", "")).splitlines()).strip()
             code_span = _inline_code(getattr(s, "code", ""))
             code_part = f" ({code_span})" if code_span else ""
             summary_elems.append({
@@ -824,6 +825,7 @@ def build_feishu_cards_v2(
                     f"· {_esc_md(getattr(s, 'signal_text', ''))}"
                     + (f" · {ui['score']} {s.sentiment_score}" if s.sentiment_score is not None else "")
                     + (f"\n  <font color='grey'>{one}</font>" if one else "")
+                    + (f"\n  <font color='orange'>{news}</font>" if news else "")
                 ),
             })
         if not summary_elems:

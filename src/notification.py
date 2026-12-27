@@ -1644,6 +1644,9 @@ class NotificationService(
                     f"## {signal_emoji} {stock_name} ({result.code})",
                     "",
                 ])
+                news_disclosure = self._empty_news_disclosure(result, report_language)
+                if dashboard and news_disclosure:
+                    report_lines.extend([news_disclosure, ""])
                 degraded_disclosure = non_news_degraded_dimensions_disclosure(result, report_language)
                 if degraded_disclosure:
                     report_lines.extend([degraded_disclosure, ""])
@@ -1885,7 +1888,6 @@ class NotificationService(
                             report_lines.append(f"**{volume_analysis_label}**: {result.volume_analysis}")
                         report_lines.append("")
                     # 消息面
-                    news_disclosure = self._empty_news_disclosure(result, report_language)
                     if result.news_summary or news_disclosure:
                         report_lines.append(f"### 📰 {news_heading}")
                         if news_disclosure:

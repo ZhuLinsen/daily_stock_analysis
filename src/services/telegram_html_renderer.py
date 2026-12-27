@@ -581,9 +581,11 @@ def render_telegram_html_chunks(
             cur_summary_len = 0
             summary_budget = max(1, min(max_utf16, max(120, max_utf16 - 128)))
             for s in stocks:
+                news = _inline_esc(getattr(s, "empty_news_disclosure", ""))
                 line = (
                     f"{_inline_esc(s.signal_emoji)} <b>{_inline_esc(s.name)}</b> ({_inline_esc(s.code)}) · <b>{_inline_esc(s.signal_text)}</b>"
                     + (f" · <b>{s.sentiment_score}</b>" if s.sentiment_score is not None else "")
+                    + (f"\n{news}" if news else "")
                 )
                 ln_len = utf16_len(line)
                 add_len = ln_len + (1 if cur_summary else 0)
