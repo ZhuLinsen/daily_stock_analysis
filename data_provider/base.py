@@ -4984,6 +4984,10 @@ class DataFetcherManager:
         cache_key = self._get_fundamental_cache_key(
             stock_code, stage_timeout, market_date=market_today
         )
+        include_hk_profile = market == "hk" and getattr(config, "cross_asset_context_enabled", False) is True
+        if include_hk_profile:
+            # A live config change must never reuse a cached profile in the disabled path.
+            cache_key += ":hk_company_profile"
         if cache_ttl > 0:
             self._prune_fundamental_cache(cache_ttl, cache_max_entries)
             with self._fundamental_cache_lock:
@@ -5185,17 +5189,14 @@ class DataFetcherManager:
                         logger.warning("[tw-inst] fetch failed/timeout code=%s: %s", stock_code, inst_err)
                 else:
                     tw_record = None
-        # status 'ok' only when the record carries all core net figures (a genuine 0 is
-        # kept — 0 is not None); None / missing core field / fetch failure -> not_supported.
-        # For HK (and any offshore adapter returning a non-empty institution block such as
-        # Futu's static_info / company_profile), preserve the adapter's institution payload
-        # while keeping non-Futu offshore markets (us/jp/kr/yfinance) unchanged.
-        futu_institution = (
-            bundle_payload.get("institution")
-            if isinstance(bundle_payload.get("institution"), dict)
-            and self._has_meaningful_payload(bundle_payload.get("institution"))
-            else {}
-        )
+        # Only the HK Futu company profile can supply business evidence here.
+        # Static stock identifiers alone do not establish business exposure.
+        profile = None
+        if include_hk_profile and bundle_provider == "fundamental_bundle_futu":
+            institution = bundle_payload.get("institution")
+            if isinstance(institution, dict):
+                profile = institution.get("company_profile")
+        # TW needs all core net figures, including genuine zeros.
         _tw_core = ("foreign_net", "trust_net", "dealer_net", "total_net")
         if tw_record is not None and all(tw_record.get(key) is not None for key in _tw_core):
             institution_status = "ok"
@@ -5213,14 +5214,15 @@ class DataFetcherManager:
                 [{"provider": tw_record.get("source", "tw-institutional"), "result": "ok", "duration_ms": 0}],
                 [],
             )
-        elif futu_institution:
+        elif isinstance(profile, dict) and self._has_meaningful_payload(profile):
+            futu_institution = {"company_profile": profile}
             institution_status = self._infer_block_status(
                 futu_institution,
                 str(bundle_payload.get("status", "partial")),
             )
             result_ctx["institution"] = self._build_fundamental_block(
                 institution_status,
-                dict(futu_institution),
+                futu_institution,
                 bundle_chain,
                 [],
             )

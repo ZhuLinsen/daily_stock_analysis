@@ -154,7 +154,7 @@ P3 当时不持久化完整 pack，不新增 API/Web/Bot/Desktop 字段，不改
 
 ### #2824 个股商品与业务联动（`sector_links`）
 
-在复用 `CROSS_ASSET_CONTEXT_ENABLED` 开关与 #2823 商品行情/质量状态的前提下，`src/services/stock_commodity_linkage.py` 在单股阶段将只读市场快照深拷贝衍生为独立个股 `sector_links`（共享缓存对象恒保持 `sector_links=[]` 只读隔离，所有按股票作用域的读取均返回深隔离副本，彻底消除跨股票串用与嵌套字段污染）：
+`CROSS_ASSET_CONTEXT_ENABLED=true` 时，`src/services/stock_commodity_linkage.py` 复用 #2823 的行情和质量状态。市场缓存保留 `sector_links=[]`，个股关联只写入各自的深拷贝。港股基本面按开关状态分别缓存。开启时才从富途返回的有效公司档案填充 `institution.data.company_profile`，不把静态证券信息当作业务披露。
 
 - **角色、时点可见性与依据分层**：覆盖铜（矿企上游 / 冶炼中游 / 线缆与铜加工下游 / 一体化）及金、银、WTI 原油产业链。按「主营分部/业务披露（兼容顶层与 `DataFetcherManager._build_fundamental_block` 的 `institution.data.company_profile` 等生产路径，执行分句否定/软件服务排除、权重顺序无关聚合与可追溯来源/时点校验）-> 带年报来源、会计期末与公开披露日门控的维护映射 -> 受控细分行业标签（`industry_only`，仅提示可能相关，严禁推断受益方向）」三级解析，拦截晚于分析参考日的未来披露；无关股票零命中并隐藏商品期货行与联动段落。
 - **证据拆分、冲突复查与历史冻结**：`SectorLink.to_safe_dict()` 扩展低敏白名单字段（`role`、`exposure`、`evidence_source`、`evidence_date`、`market_fact`、`company_linkage`、`pending_verification`、`counter_evidence`、`conflict_note`、`limitations`），`src/cross_asset_context_prompt.py` 在 `UNTRUSTED` 哨兵内仅渲染该股关联品种并拆分市场事实（含上涨/下跌/真实持平 `0.00%`/换月不可比/缺数）、公司关联、尚待确认与反例；与原技术面趋势冲突时标注双方时点与待复查假设，不机械覆盖评级或买卖动作。生成时证据快照随 `raw_result.commodity_links` 与 `context_snapshot` 持久化，`HistoryService` 回看历史报告时只读当时快照，绝不用最新行情重写旧结论。

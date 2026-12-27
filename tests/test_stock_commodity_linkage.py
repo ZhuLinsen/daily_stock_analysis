@@ -2440,7 +2440,8 @@ class TestCodexRound2Regressions:
         manager = DataFetcherManager(fetchers=[])
         offshore_cfg = SimpleNamespace(
             enable_fundamental_pipeline=True,
-            fundamental_cache_ttl_seconds=0,
+            cross_asset_context_enabled=True,
+            fundamental_cache_ttl_seconds=600,
             fundamental_stage_timeout_seconds=1.5,
             fundamental_fetch_timeout_seconds=0.8,
             fundamental_retry_max=1,
@@ -2451,8 +2452,17 @@ class TestCodexRound2Regressions:
             manager,
             "_fetch_offshore_fundamental_bundle",
             return_value=(real_bundle, None, 12, "fundamental_bundle_futu"),
-        ):
+        ) as fetch:
             hk_fund_ctx = manager.get_fundamental_context("HK02899")
+            # The same manager and market day must not leak the optional profile
+            # to a subsequent request after the feature is switched off.
+            offshore_cfg.cross_asset_context_enabled = False
+            disabled = manager.get_fundamental_context("HK02899")
+            assert disabled["coverage"]["institution"] == "not_supported"
+            assert "company_profile" not in disabled["institution"]["data"]
+            offshore_cfg.cross_asset_context_enabled = True
+            assert manager.get_fundamental_context("HK02899") == hk_fund_ctx
+            assert fetch.call_count == 2
 
         assert hk_fund_ctx["coverage"]["institution"] == "ok"
         assert hk_fund_ctx["institution"]["data"]["company_profile"]["披露日期"] == "2026-08-25"
@@ -2473,6 +2483,29 @@ class TestCodexRound2Regressions:
         assert links[0].evidence_date == "2026-08-25"
         assert links[0].role == "downstream_cable_fabricator"
         assert links[0].directional_inference_allowed is True
+
+    def test_only_hk_futu_with_a_profile_can_enrich_offshore_institution(self):
+        from data_provider.base import DataFetcherManager
+
+        profile = {"company_profile": {"main_business": "copper mining"}}
+        for stock_code, provider, data in [
+            ("HK02899", "fundamental_bundle_futu", {"static_info": {"name": "Test"}}),
+            ("HK02899", "fundamental_bundle_yfinance", profile),
+            ("AAPL", "fundamental_bundle_yfinance", profile),
+        ]:
+            manager = DataFetcherManager(fetchers=[])
+            cfg = SimpleNamespace(
+                enable_fundamental_pipeline=True, cross_asset_context_enabled=True,
+                fundamental_cache_ttl_seconds=0, fundamental_stage_timeout_seconds=1.5,
+                fundamental_fetch_timeout_seconds=0.8,
+            )
+            with patch("src.config.get_config", return_value=cfg), patch.object(
+                manager, "_fetch_offshore_fundamental_bundle",
+                return_value=({"institution": data, "status": "ok"}, None, 1, provider),
+            ):
+                context = manager.get_fundamental_context(stock_code, realtime_quote=None)
+            assert context["coverage"]["institution"] == "not_supported"
+            assert not context["institution"]["data"]
 
     def test_period_end_only_and_earnings_wrapped_profiles_cannot_infer_direction(self):
         """OR-COR-606c2ea3: On 2026-10-05, a Q3 report_date='2026-09-30' without public disclosure date
