@@ -6,6 +6,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from src.agent.agents.base_agent import BaseAgent
 from src.agent.executor import AgentExecutor
 from src.agent.memory import AgentMemory, DecisionSignalReview
@@ -104,7 +106,8 @@ def test_multi_agent_skips_duplicate_legacy_history_but_keeps_review():
     assert "[Memory: decision-signal review]" in context
 
 
-def test_pipeline_agent_path_passes_memory_section_into_initial_context():
+@pytest.mark.parametrize("memory_enabled", [False, True])
+def test_pipeline_agent_path_passes_memory_section_into_initial_context(memory_enabled):
     with patch("src.core.pipeline.get_config") as mock_config, \
          patch("src.core.pipeline.get_db") as mock_get_db, \
          patch("src.core.pipeline.DataFetcherManager"), \
@@ -119,6 +122,7 @@ def test_pipeline_agent_path_passes_memory_section_into_initial_context():
         mock_cfg = MagicMock()
         mock_cfg.max_workers = 2
         mock_cfg.agent_mode = True
+        mock_cfg.agent_memory_enabled = memory_enabled
         mock_cfg.agent_max_steps = 10
         mock_cfg.agent_skills = []
         mock_cfg.bocha_api_keys = []
@@ -183,6 +187,7 @@ def test_pipeline_agent_path_passes_memory_section_into_initial_context():
         assert captured["context"]["analysis_memory_section"] == SECTION
         mock_memory.assert_called_once()
         assert mock_memory.call_args.kwargs["exclude_query_id"] == "q-agent-memory"
+        assert mock_memory.call_args.kwargs["include_backtest_outcomes"] is memory_enabled
         saved_snapshot = pipeline.db.save_analysis_history.call_args.kwargs["context_snapshot"]
         assert "analysis_memory_section" not in str(saved_snapshot)
         assert "历史分析参考" not in str(saved_snapshot)

@@ -9,11 +9,12 @@ from __future__ import annotations
 import json
 import logging
 from datetime import date, datetime, timedelta, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import and_, case, delete, desc, func, or_, select
 
 from src.core.backtest_engine import OVERALL_SENTINEL_CODE
+from src.repositories._write_tx import run_repo_write
 from src.services.stock_code_utils import resolve_daily_stock_identity
 
 from src.storage import BacktestResult, BacktestSummary, DatabaseManager, AnalysisHistory, StockDaily
@@ -101,54 +102,145 @@ class BacktestRepository:
         rerun and query semantics aligned without inserting duplicate rows.
         """
         cutoff_dt = datetime.now() - timedelta(days=min_age_days)
+        base_conditions = [
+            AnalysisHistory.created_at <= cutoff_dt,
+            BacktestResult.eval_window_days == eval_window_days,
+            BacktestResult.engine_version == engine_version,
+            or_(
+                AnalysisHistory.report_type.is_(None),
+                AnalysisHistory.report_type != MARKET_REVIEW_REPORT_TYPE,
+            ),
+        ]
+        if code:
+            base_conditions.extend(self._build_code_conditions(AnalysisHistory.code, code))
 
-        def _align(active_session) -> int:
-            conditions = [
-                AnalysisHistory.created_at <= cutoff_dt,
-                BacktestResult.eval_window_days == eval_window_days,
-                BacktestResult.engine_version == engine_version,
-                or_(
-                    AnalysisHistory.report_type.is_(None),
-                    AnalysisHistory.report_type != MARKET_REVIEW_REPORT_TYPE,
-                ),
-            ]
-            if code:
-                conditions.extend(self._build_code_conditions(AnalysisHistory.code, code))
+        def _resolve_target_analysis_date(
+            context_snapshot: Optional[str],
+            created_at: Optional[datetime],
+        ) -> Optional[date]:
+            analysis_date = self.parse_analysis_date_from_snapshot(context_snapshot)
+            if analysis_date is None and created_at is not None:
+                analysis_date = created_at.date()
+            if analysis_date is None:
+                return None
+            if analysis_date_from is not None and analysis_date < analysis_date_from:
+                return None
+            if analysis_date_to is not None and analysis_date > analysis_date_to:
+                return None
+            return analysis_date
 
-            rows = active_session.execute(
-                select(BacktestResult, AnalysisHistory)
+        def _scan_candidate_ids(scan_session: Any) -> List[int]:
+            preview_rows = scan_session.execute(
+                select(
+                    BacktestResult.id,
+                    BacktestResult.analysis_date,
+                    AnalysisHistory.context_snapshot,
+                    AnalysisHistory.created_at,
+                )
+                .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
+                .where(and_(*base_conditions))
+            ).all()
+            found: List[int] = []
+            for result_id, current_analysis_date, context_snapshot, created_at in preview_rows:
+                target_date = _resolve_target_analysis_date(context_snapshot, created_at)
+                if target_date is not None and current_analysis_date != target_date and result_id is not None:
+                    found.append(int(result_id))
+            return found
+
+        if session is not None:
+            candidate_ids = _scan_candidate_ids(session)
+        else:
+            # Read-only pre-scan so steady-state runs with zero misaligned rows never acquire a write lock.
+            with self.db.get_session() as read_session:
+                candidate_ids = _scan_candidate_ids(read_session)
+
+        if not candidate_ids:
+            return 0
+
+        def _write(target_session: Any) -> Tuple[int, set[str]]:
+            updated = 0
+            attempt_aligned_codes: set[str] = set()
+            for chunk_start in range(0, len(candidate_ids), 500):
+                chunk_ids = candidate_ids[chunk_start:chunk_start + 500]
+                rows = target_session.execute(
+                    select(BacktestResult, AnalysisHistory)
+                    .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
+                    .where(and_(BacktestResult.id.in_(chunk_ids), *base_conditions))
+                ).all()
+                for result, analysis in rows:
+                    target_date = _resolve_target_analysis_date(
+                        analysis.context_snapshot,
+                        analysis.created_at,
+                    )
+                    if target_date is not None and result.analysis_date != target_date:
+                        result.analysis_date = target_date
+                        updated += 1
+                        if result.code:
+                            attempt_aligned_codes.add(result.code)
+
+            return updated, attempt_aligned_codes
+
+        if session is not None:
+            updated, committed_codes = _write(session)
+            if updated:
+                session.flush()
+            if aligned_codes_out is not None and committed_codes:
+                aligned_codes_out.update(committed_codes)
+            return int(updated)
+
+        updated, committed_codes = run_repo_write(self.db, "align_backtest_result_dates", _write)
+        if aligned_codes_out is not None and committed_codes:
+            aligned_codes_out.update(committed_codes)
+        return int(updated)
+
+    def has_misaligned_result_dates(
+        self,
+        *,
+        code: Optional[str],
+        min_age_days: int,
+        eval_window_days: int,
+        engine_version: str,
+        analysis_date_from: Optional[date],
+        analysis_date_to: Optional[date],
+    ) -> bool:
+        """Read-only check for legacy result dates that differ from their snapshot date."""
+        cutoff_dt = datetime.now() - timedelta(days=min_age_days)
+        conditions = [
+            AnalysisHistory.created_at <= cutoff_dt,
+            BacktestResult.eval_window_days == eval_window_days,
+            BacktestResult.engine_version == engine_version,
+            or_(
+                AnalysisHistory.report_type.is_(None),
+                AnalysisHistory.report_type != MARKET_REVIEW_REPORT_TYPE,
+            ),
+        ]
+        if code:
+            conditions.extend(self._build_code_conditions(AnalysisHistory.code, code))
+
+        with self.db.get_session() as session:
+            preview_rows = session.execute(
+                select(
+                    BacktestResult.id,
+                    BacktestResult.analysis_date,
+                    AnalysisHistory.context_snapshot,
+                    AnalysisHistory.created_at,
+                )
                 .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
                 .where(and_(*conditions))
             ).all()
-
-            updated = 0
-            for result, analysis in rows:
-                analysis_date = self.parse_analysis_date_from_snapshot(analysis.context_snapshot)
-                if analysis_date is None and analysis.created_at is not None:
-                    analysis_date = analysis.created_at.date()
-                if analysis_date is None:
+            for result_id, current_analysis_date, context_snapshot, created_at in preview_rows:
+                target_date = self.parse_analysis_date_from_snapshot(context_snapshot)
+                if target_date is None and created_at is not None:
+                    target_date = created_at.date()
+                if target_date is None:
                     continue
-                if analysis_date_from is not None and analysis_date < analysis_date_from:
+                if analysis_date_from is not None and target_date < analysis_date_from:
                     continue
-                if analysis_date_to is not None and analysis_date > analysis_date_to:
+                if analysis_date_to is not None and target_date > analysis_date_to:
                     continue
-                if result.analysis_date != analysis_date:
-                    result.analysis_date = analysis_date
-                    updated += 1
-                    if aligned_codes_out is not None and result.code:
-                        aligned_codes_out.add(result.code)
-            if updated:
-                active_session.flush()
-            return updated
-
-        if session is not None:
-            return _align(session)
-
-        with self.db.get_session() as own_session:
-            updated = _align(own_session)
-            if updated:
-                own_session.commit()
-            return updated
+                if current_analysis_date != target_date and result_id is not None:
+                    return True
+        return False
 
     def save_result(self, result: BacktestResult) -> None:
         with self.db.get_session() as session:
@@ -446,6 +538,9 @@ class BacktestRepository:
 
     @staticmethod
     def _corrupted_completed_condition():
+        # Match BacktestEngine._is_corrupted_completed_row: when stock_return_pct
+        # is finite, a non-finite simulated_return_pct is stripped from simulated
+        # metrics without dropping the row from completed_count.
         return or_(
             BacktestResult.start_price <= 0,
             BacktestResult.start_price > 1e308,
@@ -454,19 +549,22 @@ class BacktestRepository:
             BacktestResult.end_close < -1e308,
             BacktestResult.stock_return_pct > 1e308,
             BacktestResult.stock_return_pct < -1e308,
-            BacktestResult.simulated_return_pct > 1e308,
-            BacktestResult.simulated_return_pct < -1e308,
             BacktestResult.start_price != BacktestResult.start_price,
             BacktestResult.end_close != BacktestResult.end_close,
             BacktestResult.stock_return_pct != BacktestResult.stock_return_pct,
-            BacktestResult.simulated_return_pct != BacktestResult.simulated_return_pct,
             and_(
                 BacktestResult.stock_return_pct.is_(None),
                 or_(
                     BacktestResult.position_recommendation.is_(None),
                     BacktestResult.position_recommendation != "long",
                     BacktestResult.simulated_exit_price.is_(None),
+                    BacktestResult.simulated_exit_price > 1e308,
+                    BacktestResult.simulated_exit_price < -1e308,
+                    BacktestResult.simulated_exit_price != BacktestResult.simulated_exit_price,
                     BacktestResult.simulated_return_pct.is_(None),
+                    BacktestResult.simulated_return_pct > 1e308,
+                    BacktestResult.simulated_return_pct < -1e308,
+                    BacktestResult.simulated_return_pct != BacktestResult.simulated_return_pct,
                 ),
             ),
         )

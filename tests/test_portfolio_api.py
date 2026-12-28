@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -266,6 +266,43 @@ class PortfolioApiTestCase(unittest.TestCase):
                 selected = response.json()
                 self.assertEqual(selected["total_market_value"], 700)
                 self.assertEqual(selected["accounts"][0]["total_market_value_aggregate"], 700)
+
+    def test_historical_exchange_today_uses_end_of_day_before_and_after_close(self) -> None:
+        aid = self._create_position(symbol="AAPL", market="us", currency="USD")
+        self._save_close("AAPL", date(2026, 1, 9), 118)
+        self._save_close("AAPL", date(2026, 1, 13), 130)
+        params = {"account_id": aid, "as_of": "2026-01-12", "include_realtime": False}
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant:
+            clock.today.return_value = date(2026, 1, 13)
+            # Both New York noon and close are already January 13 in Shanghai.
+            for hour in (17, 21):
+                with self.subTest(hour=hour):
+                    instant.now.return_value = datetime(2026, 1, 12, hour, tzinfo=timezone.utc)
+                    response = self.client.get("/api/v1/portfolio/snapshot", params=params)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    pos = response.json()["accounts"][0]["positions"][0]
+                    self.assertEqual(pos["price_date"], "2026-01-09")
+                    self.assertTrue(pos["price_stale"])
+
+    def test_weekend_close_recomputes_staleness_without_looking_ahead(self) -> None:
+        aid = self._create_position()
+        friday, sunday, monday = date(2026, 1, 9), date(2026, 1, 11), date(2026, 1, 12)
+        self._save_close("600519", friday, 118.0)
+        self._save_close("600519", date(2026, 1, 13), 130.0)
+        for day, stale in [(sunday, False), (monday, True), (sunday, False)]:
+            with self.subTest(day=day):
+                response = self.client.get(
+                    "/api/v1/portfolio/snapshot",
+                    params={"account_id": aid, "as_of": day.isoformat(), "include_realtime": False},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                position = response.json()["accounts"][0]["positions"][0]
+                self.assertEqual(position["price_date"], friday.isoformat())
+                self.assertTrue(position["price_available"])
+                self.assertEqual(position["market_value_base"], 1180.0)
+                self.assertEqual(position["price_stale"], stale)
 
     def test_snapshot_include_realtime_false_skips_realtime_quote(self) -> None:
         today = date.today()

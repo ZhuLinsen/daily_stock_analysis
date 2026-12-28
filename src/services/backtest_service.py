@@ -297,10 +297,25 @@ class BacktestService:
         has_matching_analysis = False
         aligned_existing_result_dates = 0
         aligned_codes: set[str] = set()
+        needs_date_alignment = False
+        if not force and has_analysis_date_filter:
+            if getattr(self, "db", None) is None:
+                needs_date_alignment = True
+            else:
+                needs_date_alignment = bool(
+                    self.repo.has_misaligned_result_dates(
+                        code=query_code,
+                        min_age_days=int(min_age_days),
+                        eval_window_days=int(eval_window_days),
+                        engine_version=str(engine_version),
+                        analysis_date_from=analysis_date_from,
+                        analysis_date_to=analysis_date_to,
+                    )
+                )
         needs_write_tx = bool(
             results_to_save
             or refreshed_results
-            or (not force and has_analysis_date_filter)
+            or needs_date_alignment
             or stale_overall
             or stale_codes
         )
@@ -318,7 +333,7 @@ class BacktestService:
                         **session_kwargs,
                     )
                 local_aligned = 0
-                if not force and has_analysis_date_filter:
+                if needs_date_alignment:
                     local_aligned = self.repo.align_existing_result_dates(
                         code=query_code,
                         min_age_days=int(min_age_days),
