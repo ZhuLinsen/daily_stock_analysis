@@ -197,6 +197,21 @@ def test_agent_exposes_the_same_window_metadata_only_for_estimates():
         reset_frozen_target_date(token)
 
 
+@pytest.mark.parametrize("scale", [.5, 1, 2])
+def test_recent_profit_preserves_flat_day_weight_across_price_scales(scale):
+    rows = bars()
+    flat = str(40 * scale)
+    for row in rows:
+        row.update(open=flat, high=flat, low=flat, close=flat, preclose=flat, amount=str(40000 * scale))
+    rows[0]["turn"] = "100"
+    low, high = str(40.02 * scale), str(42.98 * scale)
+    rows[-1].update(open=high, high=high, low=low, close=low, amount=str(41500 * scale), turn="50")
+
+    # Half the weight is at the flat price below the close. The other half is a
+    # symmetric triangle starting at the close, with its peak on the price grid.
+    assert estimate(rows).recent_profit_ratio == pytest.approx(.5, abs=1e-6)
+
+
 def test_daily_peak_and_weighted_mean_use_traded_price():
     rows = bars()
     rows[-1].update(high="12", low="8", close="9", amount="9000", turn="100")
