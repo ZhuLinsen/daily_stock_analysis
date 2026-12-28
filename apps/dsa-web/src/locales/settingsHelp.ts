@@ -439,6 +439,14 @@ const settingsHelpZhCN: SettingsHelpMap = {
     impact: ['影响无商业搜索 Key 时的新闻和网页搜索兜底能力。'],
     notes: ['公共实例稳定性不可控，生产环境建议使用自建或可信实例。'],
   },
+  'settings.data_source.ENABLE_CHIP_ESTIMATE': {
+    title: '允许本地估算筹码',
+    summary: '当直接筹码来源全部不可用时，按 BaoStock 日线和换手率估算成本分布。',
+    usage: '需开启筹码分布分析，适用于沪深 A 股。',
+    valueNotes: ['默认关闭。启用后仅在需要估算时补查历史日线。'],
+    impact: ['报告标注本地估算、来源及交易日，数据不足时保留缺失。'],
+    notes: ['估算无法还原真实持仓。'],
+  },
   'settings.data_source.ENABLE_CHIP_DISTRIBUTION': {
     title: '筹码分布分析',
     summary: '控制是否启用筹码分布相关分析。',
@@ -1816,6 +1824,14 @@ const settingsHelpEnUS: SettingsHelpMap = {
     valueNotes: ['When public discovery is disabled, only these instances are used.'],
     impact: ['Affects fallback web search when commercial search keys are absent.'],
     notes: ['For production, prefer self-hosted or trusted instances over public ones.'],
+  },
+  'settings.data_source.ENABLE_CHIP_ESTIMATE': {
+    title: 'Estimate chip distribution locally',
+    summary: 'Estimate costs from BaoStock daily bars and turnover when direct sources fail.',
+    usage: 'Requires chip distribution. Applies to Shanghai and Shenzhen A shares.',
+    valueNotes: ['Off by default. Requests additional price history only for the fallback.'],
+    impact: ['Reports include the estimate label, source and trading date. Inadequate data stays missing.'],
+    notes: ['Actual holdings cannot be inferred.'],
   },
   'settings.data_source.ENABLE_CHIP_DISTRIBUTION': {
     title: 'Chip Distribution',

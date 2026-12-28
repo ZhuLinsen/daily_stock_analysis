@@ -215,7 +215,13 @@ class DashboardReportViewModel:
 FundamentalsFn = Callable[[Any, Mapping[str, str]], Tuple[Sequence[MetricVM], Sequence[MetricVM], Sequence[str]]]
 
 _EMPTY = {"", "-", "—", "N/A", "n/a", "None", "null"}
-_NOTE_RE = re.compile(r"^(?P<price>[^（(]+?)\s*[（(](?P<note>.+)[)）]\s*$")
+# Only split trailing conditions after an explicit price. MA20 and 20日均线
+# are indicators, so keep their full instructions in the primary text.
+_LEVEL_PRICE_RE = re.compile(
+    r"(?:第[一二三四五\d]+目标|目标价?|止损价?|买入价?)?\s*"
+    r"[¥￥$]?\d+(?:\.\d+)?(?:\s*[-~～至–—]\s*[¥￥$]?\d+(?:\.\d+)?)?"
+    r"\s*(?:元|美元|港元)?(?:以上|以下|附近)?"
+)
 _SNIPER_KEYS = (
     ("ideal_buy", "ideal_buy_label", "buy"),
     ("secondary_buy", "secondary_buy_label", "secondary"),
@@ -281,11 +287,30 @@ def _format_pct(value: Any, signed: bool = True) -> Tuple[str, str]:
 
 
 def split_level_note(value: str) -> Tuple[str, str]:
-    """Split "23.30元（回踩MA5获得有效支撑）" into ("23.30元", "回踩MA5获得有效支撑")."""
-    match = _NOTE_RE.match(value or "")
-    if not match:
-        return value, ""
-    return match.group("price").strip(), match.group("note").strip()
+    """Strip one enclosing pair only when it surrounds the entire explanation."""
+    text = (value or "").strip()
+    start = None
+    depth = 0
+    for i, char in enumerate(text):
+        if char in "（(":
+            if start is None:
+                start = i
+            depth += 1
+        elif char in "）)" and start is not None:
+            depth -= 1
+            if depth:
+                continue
+            price = text[:start].strip()
+            inner = text[start + 1:i].strip()
+            if not price or not inner:
+                break
+            if i == len(text) - 1:
+                return price, inner
+            # Keep punctuation and all later conditions, including additional targets.
+            if _LEVEL_PRICE_RE.fullmatch(price):
+                return price, text[start:]
+            break
+    return value, ""
 
 
 def _metric(label: str, value: Any, tone: str = "neutral") -> Optional[MetricVM]:

@@ -321,12 +321,14 @@ P6 将可展示目标与可持久化目标分离：
 
 | `alert_type` | 参数 | 观察值 | 触发语义 |
 | --- | --- | --- | --- |
-| `portfolio_stop_loss` | `mode=near|breach`，默认 `near` | 受影响标的最大 `loss_pct` | `near` 使用 `stop_loss.near_alert`，`breach` 只统计 `is_triggered=true` 的 items；每账户每轮最多一条 trigger |
+| `portfolio_stop_loss` | `mode=near` 或 `mode=breach`，默认 `near` | 受影响标的最大 `loss_pct` | `near` 和 `breach` 分别按全部持仓的 `near_count` 和 `triggered_count` 计数。按未舍入跌幅降序展示最多 20 条明细，每账户每轮最多触发一次 |
 | `portfolio_concentration` | - | `concentration.top_weight_pct` | `top_weight_pct >= portfolio_risk_concentration_alert_pct` |
 | `portfolio_drawdown` | - | `drawdown.max_drawdown_pct` | 复用 `PortfolioRiskService` 的 `drawdown.alert`；`current_drawdown_pct` 写 diagnostics |
 | `portfolio_price_stale` | - | stale/missing 价格持仓数量 | 任一 position `price_stale=true` 或 `price_available=false` |
 
 portfolio diagnostics 必含 `account_id`（或 `all`）、`currency`、`as_of`、`price_stale`、`fx_stale`、`data_available`、`top_affected_symbols`。`portfolio_stop_loss`、`portfolio_concentration`、`portfolio_drawdown` 复用 `PortfolioRiskService.get_risk_report()`；`portfolio_price_stale` 复用 `PortfolioService.get_portfolio_snapshot()` 的 position price metadata。
+
+持仓价格告警按各持仓市场判断。周末、节假日和下次收盘前，最近已完成交易日的收盘价和更新的盘中报价不会仅因服务器跨日触发告警。收盘后仍缺新收盘价且没有可用实时价时，旧价会触发告警。完全缺价仍触发告警。每次评估重新计算，已有触发记录和冷却规则不变。即使服务器仍在前一天，告警也按交易所当地的收盘时点判断，并读取该次已入库的收盘价。
 
 ### Web 与 cooldown 摘要
 

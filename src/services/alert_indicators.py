@@ -406,6 +406,8 @@ def _int_in_range(value: Any, field_name: str, *, default: int, minimum: int = 2
 
 
 def _finite_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"invalid {field_name}: {value}")
     try:
         number = float(value)
     except (TypeError, ValueError) as exc:

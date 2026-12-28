@@ -45,7 +45,8 @@ from src.data.stock_mapping import (
     canonicalize_foreign_stock_code,
     foreign_stock_english_aliases,
 )
-from src.services.run_diagnostics import record_provider_run, record_provider_run_started
+from src.agent.news_evidence import get_current_news_evidence
+from src.services.run_diagnostics import provider_failure_reason, record_provider_run, record_provider_run_started
 
 logger = logging.getLogger(__name__)
 
@@ -503,10 +504,6 @@ class TavilySearchProvider(BaseSearchProvider):
             
         except Exception as e:
             error_msg = str(e)
-            # 检查是否是配额问题
-            if 'rate limit' in error_msg.lower() or 'quota' in error_msg.lower():
-                error_msg = f"API 配额已用尽: {error_msg}"
-            
             return SearchResponse(
                 query=query,
                 results=[],
@@ -1105,8 +1102,8 @@ class BochaSearchProvider(BaseSearchProvider):
                 
                 # 根据错误码处理
                 if response.status_code == 403:
-                    error_msg = f"余额不足: {error_message}"
-                    log_error = f"Insufficient balance/quota: {error_message}"
+                    error_msg = f"HTTP 403: {error_message}"
+                    log_error = "HTTP 403"
                 elif response.status_code == 401:
                     error_msg = f"API KEY无效: {error_message}"
                     log_error = f"Invalid API key: {error_message}"
@@ -1295,8 +1292,8 @@ class AnspireSearchProvider(BaseSearchProvider):
                 
                 # 根据错误码处理
                 if response.status_code == 403:
-                    error_msg = f"余额不足或权限不足：{error_message}"
-                    log_error = f"Insufficient balance or permission: {error_message}"
+                    error_msg = f"HTTP 403: {error_message}"
+                    log_error = "HTTP 403"
                 elif response.status_code == 401:
                     error_msg = f"API KEY 无效：{error_message}"
                     log_error = f"Invalid API key: {error_message}"
@@ -4376,6 +4373,8 @@ class SearchService:
             return cached
 
         try:
+            # Only searches within the Agent scope can explain analysis input.
+            operation = "agent_search_stock_news" if get_current_news_evidence() is not None else "search_stock_news"
             # 依次尝试各个搜索引擎（若过滤后为空，继续尝试下一引擎）
             had_provider_success = False
             best_ranked_response: Optional[SearchResponse] = None
@@ -4401,13 +4400,13 @@ class SearchService:
                     record_provider_run_started(
                         data_type="news_search",
                         provider=provider.name,
-                        operation="search_stock_news",
+                        operation=operation,
                     )
                     response = provider.search(query, provider_max_results, days=search_days, **search_kwargs)
                 except Exception as exc:
                     self._record_news_search_run(
                         provider=provider.name,
-                        operation="search_stock_news",
+                        operation=operation,
                         success=False,
                         latency_ms=self._elapsed_ms(started_at),
                         error_type=type(exc).__name__,
@@ -4452,7 +4451,7 @@ class SearchService:
                     admitted_count = len(limited_response.results or [])
                     self._record_news_search_run(
                         provider=provider.name,
-                        operation="search_stock_news",
+                        operation=operation,
                         success=bool(limited_response.success and limited_response.results),
                         latency_ms=self._elapsed_ms(started_at),
                         record_count=admitted_count,
@@ -4527,7 +4526,7 @@ class SearchService:
                     filtered_count = len(filtered_response.results or []) if filtered_response.success else 0
                     self._record_news_search_run(
                         provider=provider.name,
-                        operation="search_stock_news",
+                        operation=operation,
                         success=bool(filtered_response.success and filtered_response.results),
                         latency_ms=self._elapsed_ms(started_at),
                         record_count=filtered_count,
@@ -4780,20 +4779,19 @@ class SearchService:
             ]
         
         search_days = self._effective_news_window_days()
-        target_per_dimension = 3
-        provider_max_results = self._provider_request_size(target_per_dimension)
+        # Keep the existing six-candidate request and retain every admitted result.
+        provider_max_results = 6
 
         logger.info(
             (
                 "Starting multi-dimensional intel search: %s(%s), window: last %s day(s) "
-                "(profile=%s, NEWS_MAX_AGE_DAYS=%s), target=%s, provider_request=%s"
+                "(profile=%s, NEWS_MAX_AGE_DAYS=%s), provider_request=%s"
             ),
             stock_name,
             stock_code,
             search_days,
             self.news_strategy_profile,
             self.news_max_age_days,
-            target_per_dimension,
             provider_max_results,
         )
         
@@ -4879,9 +4877,16 @@ class SearchService:
                 filtered_response,
                 max_results=provider_max_results,
             )
-            filtered_response = self._limit_search_response(
-                filtered_response,
-                max_results=target_per_dimension,
+            # Persist a safe outcome per dimension, including failures with no results.
+            count = len(filtered_response.results or [])
+            failure = None if response.success else provider_failure_reason(response.error_message)
+            self._record_news_search_run(
+                provider=provider.name,
+                operation="search_comprehensive_intel",
+                success=response.success,
+                record_count=count,
+                error_type=None if response.success else "SearchFailed",
+                error_message=failure,
             )
             results[dim['name']] = filtered_response
             search_count += 1
@@ -4894,7 +4899,7 @@ class SearchService:
                     len(filtered_response.results),
                 )
             else:
-                logger.warning(f"[IntelSearch] {dim['desc']}: search failed - {response.error_message}")
+                logger.warning("[IntelSearch] %s: search failed with %s", dim['desc'], provider.name)
             
             # 短暂延迟避免请求过快
             time.sleep(0.5)
@@ -4912,7 +4917,10 @@ class SearchService:
         Returns:
             格式化的情报报告文本
         """
-        lines = [f"【{stock_name} 情报搜索结果】"]
+        # Reserve a share for every admitted headline before allocating longer excerpts.
+        lines = [f"【{str(stock_name or '')[:64]} 情报搜索结果】"]
+        excerpts = {}
+        budget = 6000
         
         # 维度展示顺序
         display_order = ['latest_news', 'announcements', 'market_analysis', 'risk_check', 'earnings', 'industry']
@@ -4926,6 +4934,7 @@ class SearchService:
             'industry': '🏭 行业分析',
         }
 
+        seen_titles = set()
         for dim_name in display_order:
             if dim_name not in intel_results:
                 continue
@@ -4935,10 +4944,17 @@ class SearchService:
             # 获取维度描述
             dim_desc = dim_labels.get(dim_name, dim_name)
             
-            lines.append(f"\n{dim_desc} (来源: {resp.provider}):")
+            lines.append(f"\n{dim_desc} (来源: {str(resp.provider)[:40]}):")
             if resp.success and resp.results:
-                # 增加显示条数
-                for i, r in enumerate(resp.results[:4], 1):
+                i = 0
+                for r in resp.results[:6]:
+                    title = SearchService._dedup_title_key(r.title)
+                    key = (title, str(r.published_date)) if title else None
+                    if key and key in seen_titles:
+                        continue
+                    if key:
+                        seen_titles.add(key)
+                    i += 1
                     if r.published_date:
                         pub_date = SearchService._normalize_news_publish_date(r.published_date)
                         if pub_date is not None:
@@ -4951,29 +4967,42 @@ class SearchService:
                                 age_label = "今日"
                             else:
                                 age_label = f"{age_days}天前"
-                            date_str = f" [{r.published_date} · {age_label}]"
+                            date_str = f" [{pub_date.isoformat()} · {age_label}]"
                         else:
-                            date_str = f" [{r.published_date} · 日期未知·勿作短期催化]"
+                            date_str = f" [{str(r.published_date)[:24]} · 日期未知·勿作短期催化]"
                     else:
                         date_str = " [日期未知·勿作短期催化]"
-                    lines.append(f"  {i}. {r.title}{date_str}")
-                    # 如果摘要太短，可能信息量不足
-                    snippet = r.snippet[:150] if len(r.snippet) > 20 else r.snippet
-                    lines.append(f"     {snippet}...")
-                    if r.relevance_category or r.relevance_reasons:
-                        relevance_parts = []
-                        if r.relevance_category:
-                            relevance_parts.append(r.relevance_category)
-                        if r.relevance_score is not None:
-                            relevance_parts.append(f"score={r.relevance_score}")
-                        if r.relevance_reasons:
-                            relevance_parts.append(f"依据: {'；'.join(r.relevance_reasons[:3])}")
-                        lines.append(f"     关联度: {'; '.join(relevance_parts)}")
+                    headline = " ".join((r.title or "").split())
+                    if len(headline) > 64:
+                        headline = headline[:63] + "…"
+                    source = " ".join((r.source or "").split())[:20]
+                    category = str(r.relevance_category or "")[:12]
+                    suffix = f" · {category}" if category else ""
+                    lines.append(f"{i}. {headline}{date_str} {source}{suffix}".rstrip())
+                    snippet = " ".join((r.snippet or "").split())
+                    if snippet:
+                        weight = 2 if dim_name in {"announcements", "risk_check"} else 1
+                        excerpts[len(lines) - 1] = (snippet, weight)
+                if not i:
+                    lines.append("  与前述新闻重复，已合并")
             elif resp.success:
                 lines.append("  未找到相关信息")
             else:
                 lines.append("  检索失败，无法判断是否有相关信息")
         
+        # Short items release their unused allowance to the rest. Keep complete
+        # rows even for the last dimension, so a long first article cannot starve it.
+        available = budget - len("\n".join(lines))
+        weights = sum(w for _, w in excerpts.values())
+        for index in sorted(excerpts, key=lambda k: len(excerpts[k][0]) / excerpts[k][1]):
+            snippet, weight = excerpts[index]
+            size = min(320, available * weight // weights - 1)
+            weights -= weight
+            if size < 2:
+                continue
+            text = snippet if len(snippet) <= size else snippet[:size - 1] + "…"
+            lines[index] += "\n" + text
+            available -= len(text) + 1
         return "\n".join(lines)
     
     def batch_search(

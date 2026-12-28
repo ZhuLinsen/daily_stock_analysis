@@ -7,13 +7,14 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
 from fastapi.testclient import TestClient
+from sqlalchemy import event, select
 
 
 import src.auth as auth
@@ -23,7 +24,7 @@ from src.services.decision_signal_service import DecisionSignalService
 from src.services.portfolio_import_service import PortfolioImportService
 from src.services.portfolio_risk_service import PortfolioRiskService
 from src.services.portfolio_service import PortfolioBusyError, PortfolioService
-from src.storage import DatabaseManager
+from src.storage import DatabaseManager, PortfolioDailySnapshot
 
 
 def _reset_auth_globals() -> None:
@@ -32,6 +33,45 @@ def _reset_auth_globals() -> None:
     auth._password_hash_salt = None
     auth._password_hash_stored = None
     auth._rate_limit = {}
+
+
+class PortfolioStopLossTestCase(unittest.TestCase):
+    def test_stop_loss_precision_at_both_thresholds(self) -> None:
+        thresholds = {"stop_loss_alert_pct": 10.0, "stop_loss_near_ratio": 0.8}
+        for price, near, triggered in [
+            (9.29201, 0, 0),
+            (9.292, 1, 0),
+            (9.09001, 1, 0),
+            (9.0900000001, 1, 0),  # Displays as 10%, but still below the threshold.
+            (9.09, 1, 1),
+            (9.08, 1, 1),
+        ]:
+            with self.subTest(price=price):
+                position = {"avg_cost": 10.10, "last_price": price}
+                snapshot = {"accounts": [{"positions": [position]}]}
+                result = PortfolioRiskService._build_stop_loss(snapshot, thresholds)
+                self.assertEqual(result["near_alert"], bool(near))
+                self.assertEqual(result["near_count"], near)
+                self.assertEqual(result["triggered_count"], triggered)
+
+    def test_stop_loss_precision_counts_all_accounts_before_truncation(self) -> None:
+        snapshot = {"accounts": [
+            {"account_id": 1, "positions": []},
+            {"account_id": 2, "positions": [
+                {"symbol": "ZERO", "avg_cost": 0, "last_price": 0},
+                {"symbol": "FIRST", "avg_cost": 10.10, "last_price": 9.09},
+            ]},
+            {"account_id": 3, "positions": [
+                {"symbol": f"S{i}", "avg_cost": 10.10, "last_price": 9.09} for i in range(20)
+            ]},
+        ]}
+        result = PortfolioRiskService._build_stop_loss(
+            snapshot, {"stop_loss_alert_pct": 10.0, "stop_loss_near_ratio": 0.8}
+        )
+        self.assertEqual(result["near_count"], 21)
+        self.assertEqual(result["triggered_count"], 21)
+        self.assertEqual(len(result["items"]), 20)
+        self.assertEqual({item["account_id"] for item in result["items"]}, {2, 3})
 
 
 class PortfolioPr2TestCase(unittest.TestCase):
@@ -744,6 +784,69 @@ class PortfolioPr2TestCase(unittest.TestCase):
         self.assertIn("decision_signal_risk", payload)
         self.assertEqual(payload["decision_signal_risk"]["total"], 1)
         self.assertEqual(payload["decision_signal_risk"]["items"][0]["signal"]["action"], "sell")
+
+    def test_overlapping_drawdown_backfills_share_one_historical_snapshot(self) -> None:
+        aid = self.service.create_account(name="Concurrent", broker="Demo", market="cn", base_currency="CNY")["id"]
+        day, following = date(2026, 1, 13), date(2026, 1, 14)
+        self.service.record_cash_ledger(account_id=aid, event_date=day, direction="in", amount=1000, currency="CNY")
+        with self.db.get_session() as session:
+            engine = session.get_bind()
+        overlapping = []
+
+        def before_insert(conn, cursor, statement, parameters, context, executemany):
+            # Pause the first request just before SQLite writes the missing day.
+            # The second risk calculation acquires its own connection and commits first.
+            if (not overlapping and statement.startswith("INSERT INTO portfolio_daily_snapshots")
+                    and day.isoformat() in parameters):
+                overlapping.append(None)
+                overlapping[0] = self.risk_service.get_risk_report(as_of=following, include_realtime=False)
+
+        event.listen(engine, "before_cursor_execute", before_insert)
+        try:
+            response = self.client.get(
+                "/api/v1/portfolio/risk",
+                params={"account_id": aid, "as_of": following.isoformat(), "include_realtime": False},
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", before_insert)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(overlapping), 1)
+        self.assertEqual(response.json()["drawdown"]["max_drawdown_pct"], 0)
+        self.assertEqual(overlapping[0]["drawdown"]["max_drawdown_pct"], 0)
+        with self.db.get_session() as session:
+            row = session.execute(select(PortfolioDailySnapshot).where(
+                PortfolioDailySnapshot.account_id == aid, PortfolioDailySnapshot.snapshot_date == day,
+                PortfolioDailySnapshot.cost_method == "fifo",
+            )).scalar_one()
+            self.assertEqual(row.total_equity, 1000)
+
+    def test_exchange_ahead_close_does_not_replace_previous_day_drawdown_peak(self) -> None:
+        aid = self.service.create_account(name="Shanghai", broker="Demo", market="cn", base_currency="CNY")["id"]
+        day, following = date(2026, 1, 13), date(2026, 1, 14)
+        self.service.record_cash_ledger(account_id=aid, event_date=day, direction="in", amount=1000, currency="CNY")
+        self.service.record_trade(
+            account_id=aid, symbol="600519", trade_date=day, side="buy", quantity=10, price=100,
+            market="cn", currency="CNY",
+        )
+        self.service.record_trade(
+            account_id=aid, symbol="000001", trade_date=following, side="buy", quantity=1, price=100,
+            market="cn", currency="CNY",
+        )
+        self._save_close("000001", following, 100)
+        self._save_close("600519", day, 100)
+        self._save_close("600519", following, 80)
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant:
+            clock.today.return_value = day
+            instant.now.return_value = datetime(2026, 1, 14, 7, 30, tzinfo=timezone.utc)
+            live = self.service.get_portfolio_snapshot(account_id=aid, include_realtime=False)
+            self.assertEqual(live["total_equity"], 800)
+            clock.today.return_value = following
+            instant.now.return_value = datetime(2026, 1, 14, 8, 30, tzinfo=timezone.utc)
+            report = self.risk_service.get_risk_report(account_id=aid, as_of=following, include_realtime=False)
+            self.assertEqual(report["drawdown"]["max_drawdown_pct"], 20)
+            self.assertIn(("cn", "000001"), self.service.repo.list_cached_position_identities(account_id=aid))
 
     def test_snapshot_does_not_trigger_online_fx_refresh(self) -> None:
         account = self.service.create_account(name="US", broker="Demo", market="us", base_currency="CNY")
