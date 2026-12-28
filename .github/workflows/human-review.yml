@@ -145,6 +145,30 @@ jobs:
             const issues = github.rest.issues;
             const hasLabel = pr => pr.labels.some(item => item.name === label);
             let refresh = false;
+            const ensureDraft = async pr => {
+              if (pr.draft) return;
+              try {
+                // Adding the label can change updated_at. Recheck the actual eligibility instead.
+                const { data: current } = await github.rest.pulls.get({ ...repo, pull_number: pr.number });
+                if (current.state !== 'open' || current.base.ref !== 'main' || current.head.sha !== sha ||
+                    !hasLabel(current) || eligible(current)) {
+                  refresh = true;
+                  return;
+                }
+                if (current.draft) return;
+                // Never auto-ready a draft: the author may still be working on it.
+                const result = await github.graphql(
+                  `mutation($id: ID!) {
+                    convertPullRequestToDraft(input: {pullRequestId: $id}) {
+                      pullRequest { isDraft }
+                    }
+                  }`, { id: current.node_id });
+                if (!result.convertPullRequestToDraft?.pullRequest?.isDraft) throw Error('Draft not confirmed');
+              } catch (error) {
+                // The failed status and label stand. Still process other PRs sharing this SHA.
+                core.setFailed(`Cannot draft PR #${pr.number}: ${error.message}`);
+              }
+            };
             try {
               for (const pr of sameHead) {
                 const params = { ...repo, issue_number: pr.number };
@@ -152,11 +176,11 @@ jobs:
                   if (hasLabel(pr)) await issues.removeLabel({ ...params, name: label });
                   continue;
                 }
-                if (!hasLabel(pr)) {
-                  await issues.addLabels({ ...params, labels: [label] });
+                if (!hasLabel(pr) || context.eventName !== 'schedule') {
+                  if (!hasLabel(pr)) await issues.addLabels({ ...params, labels: [label] });
+                  await ensureDraft(pr);
                   continue;
                 }
-                if (context.eventName !== 'schedule') continue;
                 const history = await github.paginate(issues.listEvents, { ...params, per_page: 100 });
                 let since = 0;
                 for (const item of history) {
@@ -171,9 +195,12 @@ jobs:
                   // A manually added label or a reopen cannot inherit an old deadline.
                   await issues.removeLabel({ ...params, name: label });
                   await issues.addLabels({ ...params, labels: [label] });
+                }
+                // Once due, go straight to the close check without changing updated_at.
+                if (!since || Date.now() - since < grace) {
+                  await ensureDraft(pr);
                   continue;
                 }
-                if (Date.now() - since < grace) continue;
                 const key = { ...repo, pull_number: pr.number };
                 refresh = true;
                 const { data: current } = await github.rest.pulls.get(key);
