@@ -10,6 +10,7 @@ Tools:
 """
 
 import logging
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
@@ -18,6 +19,7 @@ from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.agent.tools.execution import check_tool_execution, get_tool_stock_identity, get_tool_analysis_target
+from src.core.valuation_metrics import compute_valuation_metrics
 from src.agent.tools.registry import ToolParameter, ToolDefinition, ToolPolicy
 
 logger = logging.getLogger(__name__)
@@ -277,6 +279,20 @@ def _compact_portfolio_risk(risk: dict, top_n: int = 10) -> dict:
 
 def _handle_get_realtime_quote(stock_code: str) -> dict:
     """Get real-time stock quote."""
+    manager = _get_fetcher_manager()
+    target = get_tool_analysis_target(stock_code)
+    quote = manager.get_realtime_quote(stock_code, **({"analysis_target": target} if target is not None else {}))
+    if quote is None:
+        return {
+            "error": f"No realtime quote available for {stock_code}",
+            "retriable": False,
+            "note": "All data sources unavailable (network or circuit-breaker). Skip this tool and proceed with historical data only.",
+        }
+    return _evaluate_realtime_quote(stock_code, quote, target)
+
+
+def _evaluate_realtime_quote(stock_code: str, quote: Any, target: Any) -> dict:
+    """Return the session-validated realtime quote payload shared by tools."""
     from zoneinfo import ZoneInfo
     from src.core.intraday_volume import (
         _US_TZ,
@@ -292,16 +308,6 @@ def _handle_get_realtime_quote(stock_code: str) -> dict:
         is_session_daily_bar_unclosed,
     )
     from src.services.history_loader import agent_intraday_volume_context
-
-    manager = _get_fetcher_manager()
-    target = get_tool_analysis_target(stock_code)
-    quote = manager.get_realtime_quote(stock_code, **({"analysis_target": target} if target is not None else {}))
-    if quote is None:
-        return {
-            "error": f"No realtime quote available for {stock_code}",
-            "retriable": False,
-            "note": "All data sources unavailable (network or circuit-breaker). Skip this tool and proceed with historical data only.",
-        }
 
     scoped_ctx = agent_intraday_volume_context(stock_code)
     scoped_has_intraday_basis = bool(
@@ -477,15 +483,30 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
             )
 
     # A float column cannot hold None: convert missing bar fields at export.
+    from data_provider.base import (
+        extract_volume_missing_dates,
+        normalize_iso_date_set,
+        normalize_iso_date_str,
+    )
+    attrs = getattr(df, "attrs", None) or {}
+    missing_vol_dates = extract_volume_missing_dates(df)
+    amount_unavailable = bool(attrs.get("amount_unavailable"))
+    missing_amt_dates = normalize_iso_date_set(attrs.get("amount_missing_dates"))
+
     history = df.tail(effective_days)
     # Both providers and old cached bars may contain infinite returns after a zero close.
     valid = history.notna() & ~history.isin([float("inf"), float("-inf")])
     records = history.astype(object).where(valid, None).to_dict(orient="records")
-    # Ensure date is string. Missing volume ratios are null, matching
-    # get_analysis_context(); do not fill them back to 1.0.
+    # Ensure date is string. Missing volume / volume ratios are null, matching
+    # get_analysis_context() and DB cache behavior; do not fill them back to 0 or 1.0.
     for r in records:
+        row_date_iso = normalize_iso_date_str(r.get("date"))
         if "date" in r:
             r["date"] = str(r["date"])
+        if "volume" in r and row_date_iso and row_date_iso in missing_vol_dates:
+            r["volume"] = None
+        if "amount" in r and (amount_unavailable or (row_date_iso and row_date_iso in missing_amt_dates)):
+            r["amount"] = None
         if "volume_ratio" in r:
             r["volume_ratio"] = finite_volume_ratio(r["volume_ratio"])
 
@@ -534,13 +555,13 @@ get_daily_history_tool = ToolDefinition(
 # get_chip_distribution
 # ============================================================
 
-_prefetched_chip = ContextVar("prefetched_chip", default=None)
+_prefetched_chip = ContextVar("prefetched_chip", default=(None, None))
 
 
 @contextmanager
-def agent_chip_scope(chip):
-    """Make only this analysis's successful prefetch available to its Agent tools."""
-    token = _prefetched_chip.set(chip)
+def agent_chip_scope(chip, *, miss: Optional[Tuple[str, date, float]] = None):
+    """Scope both the prefetch and a short backoff after all providers returned no data."""
+    token = _prefetched_chip.set((chip, miss))
     try:
         yield
     finally:
@@ -552,8 +573,13 @@ def _handle_get_chip_distribution(stock_code: str) -> dict:
     from data_provider.base import normalize_stock_code
     from src.services.history_loader import get_frozen_target_date
 
-    chip = _prefetched_chip.get()
+    chip, miss = _prefetched_chip.get()
     target = get_frozen_target_date() or date.today()
+    if chip is None and miss is not None:
+        code, session, attempted_at = miss
+        if (session == target and normalize_stock_code(code) == normalize_stock_code(stock_code)
+                and 0 <= time.monotonic() - attempted_at < 60):
+            return {"error": f"No chip distribution data available for {stock_code}"}
     if (
         chip is None
         or normalize_stock_code(chip.code) != normalize_stock_code(stock_code)
@@ -568,6 +594,7 @@ def _handle_get_chip_distribution(stock_code: str) -> dict:
         "code": chip.code,
         "date": chip.date,
         "source": chip.source,
+        **(chip.estimate_metadata() if chip.source == "local_estimate_baostock" else {}),
         "profit_ratio": chip.profit_ratio,
         "avg_cost": chip.avg_cost,
         "cost_90_low": chip.cost_90_low,
@@ -583,7 +610,8 @@ get_chip_distribution_tool = ToolDefinition(
     name="get_chip_distribution",
     description="Get chip distribution analysis for a stock. Returns profit ratio, "
                 "average cost, chip concentration at 90% and 70% levels. "
-                "Useful for judging support/resistance and holding structure.",
+                "For local estimates, the primary metrics cover the full history. "
+                "Use recent_profit_ratio only for comparison and disclose the estimate.",
     parameters=[
         ToolParameter(
             name="stock_code",
@@ -725,6 +753,31 @@ def _handle_get_stock_info(stock_code: str) -> dict:
     sector_rankings = compact_context.get("boards", {}).get("data", {})
     belong_boards = manager.get_belong_boards(stock_code)
 
+    quote = None
+    quote_getter = getattr(manager, "get_realtime_quote", None)
+    if callable(quote_getter):
+        try:
+            quote = quote_getter(stock_code, **({"analysis_target": target} if target is not None else {}))
+        except Exception as exc:
+            logger.warning("get_stock_info realtime quote failed for %s: %s", stock_code, exc)
+    quote_payload: Dict[str, Any] = {}
+    if quote is not None:
+        try:
+            quote_payload = _evaluate_realtime_quote(stock_code, quote, target)
+        except Exception as exc:
+            logger.warning("get_stock_info quote session check failed for %s: %s", stock_code, exc)
+    quote_ineligible = bool(
+        quote_payload.get("is_stale_for_session")
+        or quote_payload.get("is_unverified_for_session")
+    )
+    valuation_metrics = compute_valuation_metrics(
+        compact_context,
+        price=quote_payload.get("price"),
+        pe_ratio=quote_payload.get("pe_ratio"),
+        pb_ratio=quote_payload.get("pb_ratio"),
+        quote_ineligible=quote_ineligible,
+    )
+
     stock_name = stock_code.upper()
     try:
         stock_name = manager.get_stock_name(stock_code, **({"analysis_target": target} if target is not None else {})) or stock_name
@@ -738,6 +791,7 @@ def _handle_get_stock_info(stock_code: str) -> dict:
         "pb_ratio": valuation.get("pb_ratio"),
         "total_mv": valuation.get("total_mv"),
         "circ_mv": valuation.get("circ_mv"),
+        "valuation_metrics": valuation_metrics,
         "fundamental_context": compact_context,
         "belong_boards": belong_boards,
         # Compatibility alias for existing callers; prefer belong_boards.
@@ -750,6 +804,7 @@ def _handle_get_stock_info(stock_code: str) -> dict:
 get_stock_info_tool = ToolDefinition(
     name="get_stock_info",
     description="Get stock fundamental information: valuation, growth, earnings, institution flow, "
+                "code-calculated valuation metrics (PEG, Graham number, DDM reference value, PE band), "
                 "stock sector membership (belong_boards; boards is compatibility alias) and "
                 "sector rankings. Returns a compact fundamental_context to reduce token usage.",
     parameters=[

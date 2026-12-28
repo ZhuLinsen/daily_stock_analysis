@@ -176,7 +176,15 @@ class AlertWorker:
             if record_status == "triggered":
                 stats["triggered"] += 1
                 if runtime_rule.source == "db":
-                    cooldown_decision = self._check_db_cooldown(runtime_rule, trigger_id)
+                    try:
+                        cooldown_decision = self._check_db_cooldown(runtime_rule, trigger_id)
+                    except OverflowError as exc:
+                        logger.warning(
+                            "[AlertWorker] Failed to apply alert cooldown for %s: %s",
+                            self._display_target(runtime_rule),
+                            self.service._sanitize_text(str(exc) or "cooldown policy failed"),
+                        )
+                        continue
                     if cooldown_decision.suppressed:
                         stats["cooldown_suppressed"] += 1
                         stats["notification_attempts"] += 1
@@ -879,6 +887,7 @@ class AlertWorker:
                 severity=runtime_rule.severity,
                 last_triggered_at=now_dt,
                 cooldown_until=now_dt + timedelta(seconds=cooldown_seconds),
+                preserve_newer=True,
                 reason=self.service._sanitize_text(result.get("reason") or result.get("message")),
             )
         except Exception as exc:

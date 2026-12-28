@@ -117,6 +117,7 @@ class TickPlusFetcher(BaseFetcher):
         result["volume"] *= 100  # Provider lots -> project shares (A-shares and ETFs).
         result["pct_chg"] = (result["close"] / result["pc"].where(result["pc"] > 0) - 1) * 100
         result["code"] = code
+        self._remember_close_gaps(result)
         result = result.dropna(subset=["date", "open", "close", "high", "low", "volume"])
         result = result[(result["close"] > 0) & (result["volume"] >= 0)]
         result = result[["code", *STANDARD_COLUMNS]].sort_values("date").drop_duplicates("date").reset_index(drop=True)

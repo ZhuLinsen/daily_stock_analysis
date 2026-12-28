@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 """Render compact prior-analysis memory for the stock analysis prompt.
 
-Only structured fields (date, score, whitelisted action enums, numeric price
-levels) are injected so a previous LLM narrative cannot anchor or leak into the
-new analysis.
+The prompt uses only dates, scores, whitelisted actions, numeric price levels
+and optional backtest outcomes. Previous model narratives stay out of it.
 """
 
 from __future__ import annotations
@@ -12,6 +11,8 @@ import json
 import logging
 import re
 from typing import Any, List, Optional
+
+from src.agent.memory import AgentMemory, HistoryBacktest, backtest_prompt_fields
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +55,7 @@ def _structured_advice(record: Any) -> Optional[str]:
     return None
 
 
-def _record_line(record: Any, language: str) -> str:
+def _record_line(record: Any, language: str, outcome: Optional[HistoryBacktest] = None) -> str:
     created_at = getattr(record, "created_at", None)
     date_text = created_at.strftime("%Y-%m-%d") if hasattr(created_at, "strftime") else "unknown"
     parts: List[str] = [date_text]
@@ -68,6 +69,8 @@ def _record_line(record: Any, language: str) -> str:
         price = _fmt_price(getattr(record, attr, None))
         if price is not None:
             parts.append(f"{label}={price}")
+    if outcome:
+        parts.extend(backtest_prompt_fields(**outcome.for_signal(advice)))
     return "- " + " | ".join(parts)
 
 
@@ -132,6 +135,7 @@ def build_analysis_memory_section(
     limit: int = DEFAULT_LIMIT,
     report_language: str = "zh",
     exclude_query_id: Optional[str] = None,
+    include_backtest_outcomes: bool = False,
 ) -> str:
     """Return a prompt section with recent structured analyses, or "" when unavailable."""
     if not code:
@@ -155,7 +159,11 @@ def build_analysis_memory_section(
         )
         if not records:
             return ""
-        lines = [_record_line(record, language) for record in records]
+        outcomes = AgentMemory.load_backtest_outcomes(db, records) if include_backtest_outcomes else {}
+        lines = [
+            _record_line(record, language, outcomes.get(getattr(record, "id", None)))
+            for record in records
+        ]
         return _section_text(lines, len(lines), days, language)
     except Exception as exc:
         logger.debug("[AnalysisMemory] skipped due to history lookup error: %s", exc)

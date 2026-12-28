@@ -1252,6 +1252,136 @@ class AlertApiTestCase(unittest.TestCase):
         self.assertEqual(rows[0].reason, "updated trigger")
         self.assertEqual(rows[0].cooldown_until, datetime(2026, 5, 18, 11, 30, 0))
 
+    def test_rule_create_rejects_non_finite_and_boolean_numeric_thresholds(self) -> None:
+        cases = [
+            ("single_symbol", "600519", "price_cross", {"direction": "above", "price": "NaN"}),
+            ("single_symbol", "600519", "price_cross", {"direction": "above", "price": "Infinity"}),
+            ("single_symbol", "600519", "price_cross", {"direction": "above", "price": True}),
+            ("watchlist", "default", "price_change_percent", {"direction": "up", "change_pct": "Infinity"}),
+            ("single_symbol", "600519", "volume_spike", {"multiplier": "NaN"}),
+            ("single_symbol", "600519", "rsi_threshold", {"direction": "above", "period": 12, "threshold": True}),
+            ("market", "cn", "market_light_score_drop", {"min_drop": "Infinity"}),
+        ]
+        for target_scope, target, alert_type, parameters in cases:
+            with self.subTest(alert_type=alert_type, parameters=parameters):
+                resp = self.client.post(
+                    "/api/v1/alerts/rules",
+                    json={
+                        "target_scope": target_scope,
+                        "target": target,
+                        "alert_type": alert_type,
+                        "parameters": parameters,
+                    },
+                )
+                self.assertEqual(resp.status_code, 400, resp.text)
+                self.assertEqual(resp.json()["error"], "validation_error")
+
+        _, total = AlertRepository(self.db).list_rules(page=1, page_size=100)
+        self.assertEqual(total, 0)
+
+    def test_patch_legacy_invalid_rule_disable_repair_and_validation_guards(self) -> None:
+        repo = AlertRepository(self.db)
+
+        def _old_invalid_rule() -> int:
+            created = self._create_rule({"parameters": {"direction": "above", "price": 10}})
+            repo.update_rule(
+                created["id"],
+                {"parameters": json.dumps({"direction": "below", "price": float("inf")})},
+            )
+            return created["id"]
+
+        # A legacy invalid enabled rule can be disabled through PATCH.
+        rule_id = _old_invalid_rule()
+        resp = self.client.patch(f"/api/v1/alerts/rules/{rule_id}", json={"enabled": False})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertFalse(resp.json()["enabled"])
+        row = repo.get_rule(rule_id)
+        self.assertFalse(row.enabled)
+        self.assertIn("Infinity", row.parameters)
+
+        # Disabling does not grant permission to re-enable without repairing.
+        resp = self.client.patch(f"/api/v1/alerts/rules/{rule_id}", json={"enabled": True})
+        self.assertEqual(resp.status_code, 400, resp.text)
+        self.assertEqual(resp.json()["error"], "validation_error")
+        self.assertFalse(repo.get_rule(rule_id).enabled)
+
+        # A PATCH without explicit parameters still validates non-disable changes.
+        before_name = repo.get_rule(rule_id).name
+        resp = self.client.patch(f"/api/v1/alerts/rules/{rule_id}", json={"name": "Renamed legacy"})
+        self.assertEqual(resp.status_code, 400, resp.text)
+        self.assertEqual(repo.get_rule(rule_id).name, before_name)
+
+        # Repairing parameters is allowed while disabled and keeps the disabled state.
+        resp = self.client.patch(
+            f"/api/v1/alerts/rules/{rule_id}",
+            json={"parameters": {"direction": "below", "price": 1600}},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertFalse(resp.json()["enabled"])
+        row = repo.get_rule(rule_id)
+        self.assertEqual(json.loads(row.parameters), {"direction": "below", "price": 1600.0})
+
+        # After repair, re-enable works again.
+        resp = self.client.patch(f"/api/v1/alerts/rules/{rule_id}", json={"enabled": True})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertTrue(repo.get_rule(rule_id).enabled)
+
+        # Disabling and repairing in one PATCH is allowed when the new parameters are valid.
+        combo_rule_id = _old_invalid_rule()
+        resp = self.client.patch(
+            f"/api/v1/alerts/rules/{combo_rule_id}",
+            json={"enabled": False, "parameters": {"direction": "below", "price": 1400}},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertFalse(resp.json()["enabled"])
+        row = repo.get_rule(combo_rule_id)
+        self.assertFalse(row.enabled)
+        self.assertEqual(json.loads(row.parameters), {"direction": "below", "price": 1400.0})
+
+        # Existing disable endpoint also remains usable for legacy invalid rules.
+        endpoint_rule_id = _old_invalid_rule()
+        resp = self.client.post(f"/api/v1/alerts/rules/{endpoint_rule_id}/disable")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertFalse(repo.get_rule(endpoint_rule_id).enabled)
+
+        # Repair + re-enable in one PATCH is allowed once the resulting rule is valid.
+        resp = self.client.patch(
+            f"/api/v1/alerts/rules/{endpoint_rule_id}",
+            json={"enabled": True, "parameters": {"direction": "above", "price": 1300}},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertTrue(resp.json()["enabled"])
+        self.assertEqual(json.loads(repo.get_rule(endpoint_rule_id).parameters), {"direction": "above", "price": 1300.0})
+
+        # Disabling plus invalid parameters is still rejected atomically.
+        atomic_rule_id = _old_invalid_rule()
+        before = repo.get_rule(atomic_rule_id)
+        resp = self.client.patch(
+            f"/api/v1/alerts/rules/{atomic_rule_id}",
+            json={"enabled": False, "parameters": {"direction": "above", "price": "NaN"}},
+        )
+        self.assertEqual(resp.status_code, 400, resp.text)
+        after = repo.get_rule(atomic_rule_id)
+        self.assertTrue(after.enabled)
+        self.assertEqual(after.parameters, before.parameters)
+
+        # Changing a valid rule to invalid parameters is rejected without partial writes.
+        valid = self._create_rule({"name": "Valid original", "parameters": {"direction": "above", "price": 10}})
+        resp = self.client.patch(
+            f"/api/v1/alerts/rules/{valid['id']}",
+            json={"name": "Should not stick", "parameters": {"direction": "above", "price": "NaN"}},
+        )
+        self.assertEqual(resp.status_code, 400, resp.text)
+        after_valid = repo.get_rule(valid["id"])
+        self.assertEqual(after_valid.name, "Valid original")
+        self.assertEqual(json.loads(after_valid.parameters), {"direction": "above", "price": 10.0})
+
+        # Deleting a legacy invalid rule remains possible.
+        delete_rule_id = _old_invalid_rule()
+        resp = self.client.delete(f"/api/v1/alerts/rules/{delete_rule_id}")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(self.client.get(f"/api/v1/alerts/rules/{delete_rule_id}").status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import and_, desc, func, select
 
+from src.repositories._write_tx import finalize_detached_row, run_repo_write
 from src.repositories.backtest_repo import BacktestRepository
 from src.storage import (
     AnalysisHistory,
@@ -141,8 +142,8 @@ class DecisionSignalOutcomeRepository:
             ).scalar_one_or_none()
 
     def upsert_outcome(self, fields: Dict[str, Any]) -> Tuple[DecisionSignalOutcomeRecord, bool]:
-        now = utc_naive_now()
-        with self.db.get_session() as session:
+        def _write(session: Any) -> Tuple[DecisionSignalOutcomeRecord, bool]:
+            now = utc_naive_now()
             existing = session.execute(
                 select(DecisionSignalOutcomeRecord)
                 .where(
@@ -155,18 +156,16 @@ class DecisionSignalOutcomeRepository:
             if existing is None:
                 row = DecisionSignalOutcomeRecord(**fields)
                 session.add(row)
-                session.commit()
-                session.refresh(row)
-                return row, True
+                return finalize_detached_row(session, row), True
 
             for key, value in fields.items():
                 if key in {"id", "created_at"}:
                     continue
                 setattr(existing, key, value)
             existing.updated_at = now
-            session.commit()
-            session.refresh(existing)
-            return existing, False
+            return finalize_detached_row(session, existing), False
+
+        return run_repo_write(self.db, "upsert_decision_signal_outcome", _write)
 
     def list_outcomes(
         self,
@@ -275,8 +274,8 @@ class DecisionSignalOutcomeRepository:
             return [str(code) for code in rows if code]
 
     def upsert_feedback(self, fields: Dict[str, Any]) -> DecisionSignalFeedbackRecord:
-        now = utc_naive_now()
-        with self.db.get_session() as session:
+        def _write(session: Any) -> DecisionSignalFeedbackRecord:
+            now = utc_naive_now()
             existing = session.execute(
                 select(DecisionSignalFeedbackRecord)
                 .where(DecisionSignalFeedbackRecord.signal_id == fields["signal_id"])
@@ -285,15 +284,13 @@ class DecisionSignalOutcomeRepository:
             if existing is None:
                 row = DecisionSignalFeedbackRecord(**fields)
                 session.add(row)
-                session.commit()
-                session.refresh(row)
-                return row
+                return finalize_detached_row(session, row)
 
             for key, value in fields.items():
                 if key in {"id", "created_at"}:
                     continue
                 setattr(existing, key, value)
             existing.updated_at = now
-            session.commit()
-            session.refresh(existing)
-            return existing
+            return finalize_detached_row(session, existing)
+
+        return run_repo_write(self.db, "upsert_decision_signal_feedback", _write)

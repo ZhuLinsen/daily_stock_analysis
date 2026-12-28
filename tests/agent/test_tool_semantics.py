@@ -987,3 +987,39 @@ def test_advisory_clamps_hard_bounds_unkeyed_stays_active_and_typed_json_preserv
     parsed_nan = json.loads(inj_nan[-1]["content"])
     assert parsed_nan["val"] is None
     assert "NaN" not in inj_nan[-1]["content"]
+
+
+def test_key_error_from_known_handler_is_provider_failure_not_unknown_tool():
+    _, known_error, _, _ = classify_tool_outcome(
+        tool_name="get_realtime_quote",
+        raw_result={"error": "missing"},
+        ok=False,
+        exception_type_name="KeyError",
+        is_known_tool=True,
+    )
+    assert known_error == ToolErrorType.PROVIDER_FAILURE
+
+    _, unknown_error, _, _ = classify_tool_outcome(
+        tool_name="get_realtime_quote",
+        raw_result={"error": "missing"},
+        ok=False,
+        exception_type_name="KeyError",
+        is_known_tool=False,
+    )
+    assert unknown_error == ToolErrorType.UNKNOWN_TOOL
+
+    ledger = ToolFailureLedger(hmac_secret=b"k" * 32)
+    _, model_result, failure = ledger.record_outcome(
+        tool_name="get_realtime_quote",
+        arguments={"stock_code": "600519"},
+        raw_result={"error": "missing"},
+        raw_result_str='{"error":"missing"}',
+        ok=False,
+        exception_type_name="KeyError",
+        cache_key="quote:600519",
+        is_known_tool=True,
+    )
+    assert failure is not None
+    assert failure.error_type == ToolErrorType.PROVIDER_FAILURE
+    assert failure.retry_budget == 1
+    assert json.loads(model_result)["error"] == "Provider request failed"

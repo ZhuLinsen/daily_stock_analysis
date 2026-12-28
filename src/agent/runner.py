@@ -1149,6 +1149,36 @@ def _resolve_per_tool_timeout(
     return base
 
 
+def _compact_news_for_model(tool_name: str, model_result: str) -> str:
+    """Compact the sanitized model copy only. Preserve raw results for other callers."""
+    if tool_name not in {"search_comprehensive_intel", "search_stock_news"}:
+        return model_result
+    try:
+        payload = json.loads(model_result)
+    except (TypeError, ValueError):
+        return model_result
+    if not isinstance(payload, dict):
+        return model_result
+    if tool_name == "search_comprehensive_intel":
+        report = payload.get("report")
+        if not isinstance(report, str) or not report.strip() or not isinstance(payload.get("dimensions"), dict):
+            return model_result
+        payload.pop("dimensions")
+    else:
+        articles = payload.get("results")
+        if not isinstance(articles, list):
+            return model_result
+        changed = False
+        for item in articles:
+            snippet = item.get("snippet") if isinstance(item, dict) else None
+            if isinstance(snippet, str) and len(snippet) > 320:
+                item["snippet"] = snippet[:319] + "…"
+                changed = True
+        if not changed:
+            return model_result
+    return json.dumps(payload, ensure_ascii=False)
+
+
 def _execute_tools(
     tool_calls,
     tool_registry: ToolRegistry,
@@ -1222,6 +1252,8 @@ def _execute_tools(
                 "allowed_stock_codes": guard_result.get("allowed_stock_codes", []),
             })
         tool_calls_log.append(log_entry)
+        if success:
+            model_result_str = _compact_news_for_model(tc_item.name, model_result_str)
         results.append({
             "tc": tc_item,
             "result_str": result_str,
