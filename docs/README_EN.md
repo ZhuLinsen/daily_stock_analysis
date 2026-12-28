@@ -225,7 +225,15 @@ Local checkout: `codex plugin marketplace add /path/to/daily_stock_analysis`. Be
 
 ## 📱 Sample Output
 
-> Illustrative format sample mirroring the static demo data in [`apps/dsa-site/src/data/daily_signals.us.json`](../apps/dsa-site/src/data/daily_signals.us.json) (browse interactively at [dsa.zhulinsen.tech](https://dsa.zhulinsen.tech)). Not live market data or investment advice.
+> Rendered directly with the repository's built-in `share_image.py` and `email_card_renderer.py` using sanitized demo data from [`apps/dsa-site/src/data/daily_signals.us.json`](../apps/dsa-site/src/data/daily_signals.us.json) (browse interactively at [dsa.zhulinsen.tech](https://dsa.zhulinsen.tech)). Not live market data or investment advice.
+
+<p align="center">
+  <img src="assets/preview_share_poster_en.png" alt="English Stock Decision Card Poster (NVDA demo)" width="420">&nbsp;&nbsp;
+  <img src="assets/preview_email_card_us.png" alt="Institutional HTML Email Report Card (US demo)" width="320">
+</p>
+
+<details>
+<summary>View compact text output format (expand)</summary>
 
 ### Decision Dashboard
 
@@ -258,6 +266,8 @@ Analyzed 4 stocks | 🟢 Buy:1 🟡 Hold/Watch:2 🔴 Reduce:1
 🔥 Sector Performance — Leading vs. lagging themes and sector rotation
 🧭 Tomorrow's Plan    — Signal breakdown, catalysts, and risk boundaries
 ```
+
+</details>
 
 ## ⚙️ Configuration
 
