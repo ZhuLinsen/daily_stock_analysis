@@ -49,6 +49,9 @@ _STOP_REASON_MAP = {
     "end_turn": "stop",
     "stop_sequence": "stop",
     "max_tokens": "length",
+    # The output was cut because the context window filled (Claude 4.5+); same
+    # truncation contract as max_tokens, and the Bedrock Messages path (_finish).
+    "model_context_window_exceeded": "length",
     "tool_use": "tool_calls",
     "refusal": "content_filter",
     "pause_turn": "stop",

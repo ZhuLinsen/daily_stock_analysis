@@ -956,3 +956,68 @@ class TestAgentFinishReasonTruncationGuard:
         assert agent_res.dashboard is None
         assert agent_res.error is not None
         assert "truncated" in agent_res.error.lower()
+
+    def test_anthropic_end_to_end_context_window_stop_reason_fails_agent_executor(self):
+        def _handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "msg_window_full",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [{"type": "text", "text": '{"sentiment_score": 70, "dashboard": {'}],
+                    "stop_reason": "model_context_window_exceeded",
+                    "usage": {"input_tokens": 199000, "output_tokens": 1000},
+                },
+            )
+
+        cfg = _make_config(
+            litellm_model="anthropic/claude-sonnet-4-6",
+            anthropic_api_keys=["sk-ant-test-key-123456"],
+        )
+        transport = NativeUnifiedTransport(http_transport=httpx.MockTransport(_handler))
+
+        with use_transport(transport), patch("src.agent.runner._persist_usage"):
+            adapter = LLMToolAdapter(cfg)
+            executor = AgentExecutor(tool_registry=ToolRegistry(), llm_adapter=adapter, max_steps=2)
+            agent_res = executor.run(task="analyze 600519", context={"stock_code": "600519"})
+
+        assert agent_res.success is False
+        assert agent_res.dashboard is None
+        assert agent_res.error is not None
+        assert "truncated" in agent_res.error.lower()
+
+    def test_anthropic_stream_context_window_stop_does_not_release_partial_tool_call(self):
+        from src.llm.anthropic_transport import iter_anthropic_stream_chunks
+
+        events = [
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_w",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [],
+                    "usage": {"input_tokens": 199000, "output_tokens": 1},
+                },
+            },
+            {"type": "content_block_start", "index": 0,
+             "content_block": {"type": "tool_use", "id": "toolu_cut", "name": "get_realtime_quote", "input": {}}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "input_json_delta", "partial_json": '{"stock_code": "6005'}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "model_context_window_exceeded"},
+             "usage": {"output_tokens": 1000}},
+            {"type": "message_stop"},
+        ]
+        sse = b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events)
+
+        finish_reasons = [
+            chunk.choices[0].finish_reason
+            for chunk in iter_anthropic_stream_chunks([sse])
+            if chunk.choices and chunk.choices[0].finish_reason
+        ]
+
+        assert finish_reasons == ["length"]
