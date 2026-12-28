@@ -95,13 +95,14 @@
 | Secret 名称 | 说明 | 必填 |
 |------------|------|:----:|
 | `MODELFLARE_KEY` | [Modelflare](https://modelflare.dev/sign-up?utm_source=github&utm_campaign=daily_stock_analysis) API Key，单密钥直连全球热门大模型 | **推荐** |
+| `LLM_X6AI_API_KEY` | [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns) API Key，低成本接入 Claude、GPT 等 100+ 模型（渠道模式，需在 Variables 配套配置，见 [配置示例](docs/llm-providers.md#x6ai-聚合平台)） | **推荐** |
 | `GEMINI_API_KEY` | Google Gemini API Key | 可选 |
 | `DEEPSEEK_API_KEY` | DeepSeek 官方 API Key | 可选 |
 | `ANTHROPIC_API_KEY` | Anthropic Claude API Key | 可选 |
 | `OPENAI_API_KEY` | OpenAI 兼容中转站 / 官方 API Key | 可选 |
 | `OPENAI_BASE_URL` / `OPENAI_MODEL` | 使用 OpenAI 兼容中转站时填写（支持原始模型 ID；若上游 ID 本身以 `openai/` 开头如 `openai/gpt-4o`，需写为 `openai/openai/gpt-4o`） | 可选 |
 
-> **使用 [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns)（推荐，低成本接入 Claude、GPT 等 100+ 模型）**：x6.ai 采用渠道模式，除在 **Secrets** 添加 `LLM_X6AI_API_KEY` 外，须同步在 **Variables** 配置 `LLM_CHANNELS=x6ai`、`LLM_X6AI_PROTOCOL=openai`、`LLM_X6AI_BASE_URL=https://api.x6.ai/v1` 与 `LLM_X6AI_MODELS=<控制台模型ID>`（仅填 `LLM_X6AI_API_KEY` 不会生效；若控制台模型 ID 本身以 `openai/` 开头如 `openai/gpt-4o`，需写为 `openai/openai/gpt-4o` 以保留上游前缀，可用模型以 [x6.ai 模型 API 文档](https://x6.ai/zh/docs/api/models) 与账号连接测试为准）。Ollama 更适合本地 / Docker 部署，GitHub Actions 推荐使用云端 API。
+> Ollama 更适合本地 / Docker 部署，GitHub Actions 推荐使用云端 API。
 
 **通知渠道配置（至少配置一个）**
 
