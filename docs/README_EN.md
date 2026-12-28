@@ -95,13 +95,14 @@ Start with one provider and one API key. For multi-model routing, image recognit
 | Secret Name | Description | Required |
 |-------------|-------------|:--------:|
 | `MODELFLARE_KEY` | [Modelflare](https://modelflare.dev/sign-up?utm_source=github&utm_campaign=daily_stock_analysis) single-key API key for leading global models at lower cost | **Recommended** |
+| `LLM_X6AI_API_KEY` | [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns) API key for affordable access to 100+ models including Claude & GPT (channel mode; also configure Variables, see [setup example](./llm-providers.md#x6ai-聚合平台)) | **Recommended** |
 | `GEMINI_API_KEY` | Google Gemini API key | Optional |
 | `DEEPSEEK_API_KEY` | Official DeepSeek API key | Optional |
 | `ANTHROPIC_API_KEY` | Anthropic Claude API key | Optional |
 | `OPENAI_API_KEY` | OpenAI-compatible relay or official OpenAI API key | Optional |
 | `OPENAI_BASE_URL` / `OPENAI_MODEL` | Fill these when using an OpenAI-compatible relay (accepts raw model IDs directly; if an upstream ID starts with `openai/` such as `openai/gpt-4o`, write `openai/openai/gpt-4o`) | Optional |
 
-> **Using [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns) (Recommended multi-model aggregator for Claude, GPT & 100+ models)**: x6.ai uses channel mode—besides adding `LLM_X6AI_API_KEY` in **Secrets**, also set `LLM_CHANNELS=x6ai`, `LLM_X6AI_PROTOCOL=openai`, `LLM_X6AI_BASE_URL=https://api.x6.ai/v1`, and `LLM_X6AI_MODELS=<model-id>` in **Variables** (`LLM_X6AI_API_KEY` alone does not activate a route; if a console model ID starts with `openai/` such as `openai/gpt-4o`, write `openai/openai/gpt-4o` so the upstream prefix is preserved—verify available models via the [x6.ai Models API docs](https://x6.ai/zh/docs/api/models) and your account connection test). Ollama is better suited for local or Docker deployment.
+> Ollama is better suited for local or Docker deployment.
 
 **Notification channels (configure at least one)**
 
