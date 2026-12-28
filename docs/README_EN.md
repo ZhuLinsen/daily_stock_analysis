@@ -76,7 +76,7 @@ English | [简体中文](../README.md) | [繁體中文](README_CHT.md)
 
 ## 🚀 Quick Start
 
-### Option 1: GitHub Actions (Recommended)
+### Option 1: GitHub Actions (Recommended) · [Demo video](https://youtu.be/OgaePUN4hMY)
 
 > Deploy in about 5 minutes, with no server and no infrastructure cost.
 
@@ -161,7 +161,7 @@ Open the `Actions` tab and click `I understand my workflows, go ahead and enable
 
 By default, the workflow runs every weekday at 18:00 Beijing time and skips non-trading days. Forced runs, trading-day checks, and resume rules are covered in the [Full Guide](./full-guide_EN.md#scheduled-task-configuration).
 
-### Option 2: Local / Docker Deployment
+### Option 2: Local / Docker Deployment · [Desktop demo](https://youtu.be/rHbl5H8JagU)
 
 For a Windows source install, use a short project path such as `C:\dsa`. See [installation troubleshooting](./FAQ_EN.md#windows-dependency-installation-fails-on-long-paths) if pip reports a path-length error.
 
