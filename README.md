@@ -75,7 +75,7 @@
 
 ## 🚀 快速开始
 
-### 方式一：[GitHub Actions（推荐）](https://www.bilibili.com/video/BV11FEb66EXG/)
+### 方式一：GitHub Actions（推荐） · [演示视频](https://www.bilibili.com/video/BV1SfSjz6Ejt/)
 
 > 5 分钟完成部署，零成本，无需服务器。
 
@@ -161,7 +161,7 @@
 
 默认每个**工作日 18:00（北京时间）**自动执行，也可手动触发。默认非交易日（含 A/H/US 节假日）不执行；强制运行、交易日检查、断点续传等规则见 [完整指南](docs/full-guide.md#定时任务配置)。
 
-### 方式二：[客户端配置教程](https://www.bilibili.com/video/BV11FEb66Eyr/) / 本地运行 / Docker 部署
+### 方式二：客户端配置教程 / 本地运行 / Docker 部署 · [演示视频](https://www.bilibili.com/video/BV1SZSjz3EXW/)
 
 Windows 源码安装建议使用较短的项目路径（例如 `C:\dsa`）。遇到依赖路径过长的报错时，参见 [安装排障](docs/FAQ.md#windows-依赖安装路径过长)。
 

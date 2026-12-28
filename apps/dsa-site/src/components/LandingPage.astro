@@ -76,6 +76,7 @@ const quickstartChannels = isEn
         label: 'Desktop App (0-Code)',
         desc: 'Electron installer for Windows / macOS with full WebUI built in.',
         docHref: localizeDoc('/docs/getting-started/beginner-client/'),
+        videoHref: 'https://youtu.be/rHbl5H8JagU',
         codeTitle: 'Desktop App · Windows / macOS',
         code: `# 1. Download installer from GitHub Releases (no Python setup needed)
 https://github.com/ZhuLinsen/daily_stock_analysis/releases
@@ -91,6 +92,7 @@ GEMINI_API_KEY=...   # or OPENAI_API_KEY / ANTHROPIC_API_KEY
         label: 'GitHub Actions',
         desc: 'Zero infrastructure cost, scheduled daily delivery on trading days.',
         docHref: localizeDoc('/docs/getting-started/quick-start/'),
+        videoHref: 'https://youtu.be/OgaePUN4hMY',
         codeTitle: 'GitHub Actions · Serverless Workflow',
         code: `# 1. Fork https://github.com/ZhuLinsen/daily_stock_analysis
 # 2. Repo Settings -> Secrets and variables -> Actions -> New secret:
@@ -136,6 +138,7 @@ python main.py --stocks AAPL,NVDA --serve  # analyze + start WebUI`,
         label: '桌面客户端 (0 代码)',
         desc: 'Windows / macOS 安装包开箱即用，内置完整工作台与配置向导。',
         docHref: localizeDoc('/docs/getting-started/beginner-client/'),
+        videoHref: 'https://www.bilibili.com/video/BV1SZSjz3EXW/',
         codeTitle: 'Electron 桌面端 · Windows / macOS 一键安装',
         code: `# 1. 前往 GitHub Releases 下载安装包（无需配置 Python 环境）
 https://github.com/ZhuLinsen/daily_stock_analysis/releases
@@ -151,6 +154,7 @@ GEMINI_API_KEY=...   # 或 DeepSeek / OpenAI 兼容 / Claude Key
         label: 'GitHub Actions',
         desc: '零服务器成本，每个交易日 18:00 自动研判并推送到微信/飞书/TG/邮箱。',
         docHref: localizeDoc('/docs/deployment/github-actions/'),
+        videoHref: 'https://www.bilibili.com/video/BV1SfSjz6Ejt/',
         codeTitle: 'GitHub Actions · 零服务器定时推送',
         code: `# 1. Fork 仓库：https://github.com/ZhuLinsen/daily_stock_analysis
 # 2. 进入 Settings -> Secrets and variables -> Actions -> New repository secret
@@ -815,9 +819,17 @@ const initialSample = stageSamples[0];
 
         <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
           <p id="qsDesc" class="m-0" style="color: var(--ob-muted);">{quickstartChannels[0].desc}</p>
-          <a id="qsDocLink" href={quickstartChannels[0].docHref} class="no-underline font-medium" style="color: var(--ob-accent);">
-            {isEn ? 'Open full guide →' : '查看对应文档 →'}
-          </a>
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-2 font-medium" style="color: var(--ob-accent);">
+            {quickstartChannels.map((ch, idx) => ch.videoHref && (
+              <a data-qs-video={ch.id} hidden={idx !== 0} href={ch.videoHref} target="_blank" rel="noopener noreferrer"
+                class="no-underline hover:underline" aria-label={isEn ? `Watch ${ch.label} setup on YouTube` : `在 B 站观看${ch.label}配置教程`}>
+                <span aria-hidden="true">▶ </span>{isEn ? 'Watch on YouTube' : 'B 站配置视频'}
+              </a>
+            ))}
+            <a id="qsDocLink" href={quickstartChannels[0].docHref} class="no-underline hover:underline">
+              {isEn ? 'Open full guide →' : '查看对应文档 →'}
+            </a>
+          </div>
         </div>
 
         <div class="ob-terminal overflow-hidden">
@@ -1058,6 +1070,7 @@ const initialSample = stageSamples[0];
 
         // Quickstart Channel Switching + Copy
         const qsBtns = Array.from(document.querySelectorAll('.qs-tab-btn'));
+        const qsVideos = document.querySelectorAll('[data-qs-video]');
         let activeQsIdx = 0;
 
         function styleQsButtons(activeIdx) {
@@ -1082,6 +1095,7 @@ const initialSample = stageSamples[0];
             const body = document.getElementById('qsCodeBody');
             if (desc) desc.textContent = ch.desc;
             if (link) link.setAttribute('href', ch.docHref);
+            qsVideos.forEach((video) => { video.hidden = video.dataset.qsVideo !== ch.id; });
             if (title) title.textContent = ch.codeTitle;
             if (body) body.textContent = ch.code;
           });

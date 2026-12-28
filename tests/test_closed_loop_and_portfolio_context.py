@@ -9,7 +9,7 @@ import json
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -506,6 +506,70 @@ def test_pipeline_auto_hydrates_open_local_portfolio_position_without_network_ca
         currency="CNY",
     )
     assert pipeline._resolve_local_portfolio_context("600519") is None
+
+
+def test_us_intraday_hydration_after_server_midnight(isolated_db: DatabaseManager) -> None:
+    service = PortfolioService(repo=PortfolioRepository(db_manager=isolated_db))
+    account = service.create_account(name="US", broker="manual", market="us", base_currency="USD")
+    service.record_trade(
+        account_id=account["id"], symbol="AAPL", trade_date=date(2026, 1, 2),
+        side="buy", quantity=1, price=180, market="us", currency="USD",
+    )
+    with isolated_db.get_session() as session:
+        session.add(StockDaily(code="AAPL", date=date(2026, 1, 12), close=205))
+        session.commit()
+    pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+    pipeline.db = isolated_db
+    reference = datetime(2026, 1, 13, 2, tzinfo=timezone(timedelta(hours=8)))
+    context = pipeline._resolve_local_portfolio_context("AAPL", current_time=reference)
+    assert context["price_date"] == "2026-01-12"
+    assert context["price_available"]
+    assert not context["price_stale"]
+
+
+def _tokyo_portfolio_pipeline(db: DatabaseManager, quote_key: str) -> StockAnalysisPipeline:
+    service = PortfolioService(repo=PortfolioRepository(db_manager=db))
+    account = service.create_account(name="Tokyo", broker="manual", market="jp", base_currency="JPY")
+    service.record_trade(
+        account_id=account["id"], symbol="8035", trade_date=date(2026, 5, 18),
+        side="buy", quantity=50, price=25000, market="jp", currency="JPY",
+    )
+    with db.get_session() as session:
+        session.add(StockDaily(code=quote_key, date=date(2026, 5, 22), close=26000))
+        session.commit()
+    pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+    pipeline.db = db
+    return pipeline
+
+
+@pytest.mark.parametrize("quote_key", ["8035", "8035.T"])
+def test_hydration_quote_key_preserves_weekend_freshness(isolated_db: DatabaseManager, quote_key: str) -> None:
+    pipeline = _tokyo_portfolio_pipeline(isolated_db, quote_key)
+    sunday = datetime(2026, 5, 24, 6, tzinfo=timezone.utc)
+    context = pipeline._resolve_local_portfolio_context("8035.T", current_time=sunday)
+    assert context["price_date"] == "2026-05-22"
+    assert context["price_available"]
+    assert not context["price_stale"]
+    with patch("src.core.trading_calendar._XCALS_AVAILABLE", False):
+        fallback = pipeline._resolve_local_portfolio_context("8035.T", current_time=sunday)
+    assert fallback["price_stale"]
+
+
+@pytest.mark.parametrize("quote_key", ["8035", "8035.T"])
+def test_hydration_batch_uses_frozen_tokyo_close(isolated_db: DatabaseManager, quote_key: str) -> None:
+    pipeline = _tokyo_portfolio_pipeline(isolated_db, quote_key)
+    before = datetime(2026, 5, 25, 6, 29, tzinfo=timezone.utc)
+    close = before.replace(minute=30)
+    with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+        "src.services.portfolio_service.datetime",
+    ) as instant:
+        clock.today.return_value = before.date()
+        flags = []
+        for execution, reference in [(before, before), (close, before), (close, close)]:
+            instant.now.return_value = execution
+            context = pipeline._resolve_local_portfolio_context("8035.T", current_time=reference)
+            flags.append(context["price_stale"])
+        assert flags == [False, False, True]
 
 
 def test_local_portfolio_hydration_isolates_cross_market_same_number_symbols(

@@ -23,7 +23,7 @@ def _recent_profit(lows, highs, peaks, weights, close):
     start = lows.min()
     step = max(.01, (highs.max() - start) / 149)
     grid = start + np.arange(150) * step
-    # Evaluate the triangular density at each tick. A flat day occupies one bin.
+    # Evaluate the triangular density at each tick. A flat day puts unit mass in one bin (density * step = 1).
     x = grid[:, None]
     width = highs - lows
     left = (x - lows) / np.where(peaks > lows, peaks - lows, 1)
@@ -31,7 +31,7 @@ def _recent_profit(lows, highs, peaks, weights, close):
     density = 2 * np.maximum(0, np.minimum(left, right)) / np.where(width > 0, width, 1)
     flat = width == 0
     density[:, flat] = 0
-    density[np.floor((lows[flat] - start) / step).astype(int).clip(0, 149), flat] = 149 / 2
+    density[np.floor((lows[flat] - start) / step).astype(int).clip(0, 149), flat] = 1.0 / step
     profile = density @ weights
     total = profile.sum()
     if total <= 0:

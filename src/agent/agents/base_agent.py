@@ -18,7 +18,7 @@ from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional
 
 from src.agent.llm_adapter import LLMToolAdapter
-from src.agent.memory import AgentMemory
+from src.agent.memory import AgentMemory, backtest_prompt_fields
 from src.agent.protocols import (
     AgentContext,
     AgentOpinion,
@@ -487,12 +487,11 @@ class BaseAgent(ABC):
                 ]
                 if entry.price_at_analysis:
                     parts.append(f"price={entry.price_at_analysis}")
-                if entry.outcome_5d is not None:
-                    parts.append(f"outcome_5d={entry.outcome_5d}")
-                if entry.outcome_20d is not None:
-                    parts.append(f"outcome_20d={entry.outcome_20d}")
-                if entry.was_correct is not None:
-                    parts.append(f"was_correct={entry.was_correct}")
+                parts.extend(backtest_prompt_fields(
+                    outcome_5d=entry.outcome_5d, outcome_20d=entry.outcome_20d,
+                    engine_version=getattr(entry, "engine_version", None),
+                    was_correct=entry.was_correct, evaluation_days=getattr(entry, "evaluation_days", None),
+                ))
                 lines.append("- " + ", ".join(parts))
             lines.append("Use this memory as context only; do not copy it verbatim into the final answer.")
             sections.append("\n".join(lines))
