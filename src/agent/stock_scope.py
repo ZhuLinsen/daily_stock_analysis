@@ -376,7 +376,7 @@ def extract_stock_code_spans(text: str) -> List[tuple[int, int, str]]:
     numeric = re.compile(
         r"(?<![a-zA-Z0-9_.])(?:"
         r"(?:sh|sz|bj|csi)\d{6}|hk\d{4,5}|"
-        r"\d{1,6}\.(?:SH|SZ|SS|BJ|HK|KS|KQ|TW|T|CSI)|\d{5,6}"
+        r"\d{1,6}\.(?:SH|SZ|SS|BJ|HK|KS|KQ|TWO|TW|T|CSI)|\d{5,6}"
         r")(?![a-zA-Z0-9_])(?!\.[a-zA-Z0-9_])", re.IGNORECASE,
     )
     ticker = re.compile(
