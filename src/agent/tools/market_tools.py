@@ -110,7 +110,10 @@ get_sector_rankings_tool = ToolDefinition(
 )
 
 
+from src.agent.tools.tradingmcp_tools import TRADINGMCP_MARKET_TOOLS
+
 ALL_MARKET_TOOLS = [
     get_market_indices_tool,
     get_sector_rankings_tool,
-]
+] + TRADINGMCP_MARKET_TOOLS
+

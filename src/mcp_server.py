@@ -34,6 +34,7 @@ from src.config import Config, get_config
 # Portfolio and write/config tools stay closed on the read-only MCP surface.
 _EXCLUDED_MCP_TOOL_NAMES = frozenset({"get_portfolio_snapshot"})
 _EXCLUDED_MCP_PREFIXES = ("fxmacrodata_",)
+_EXCLUDED_TRADINGMCP_PREFIXES = ("tradingmcp_",)
 _ALLOWED_REPORT_TYPES = frozenset({"simple", "detailed", "full", "brief"})
 _MAX_RESOLVE_BATCH_SIZE = 20
 _STRATEGY_URI_PREFIX = "dsa://strategies/"
@@ -334,9 +335,11 @@ class McpReadOnlySurface:
         config: Optional[Config] = None,
         *,
         include_macro: bool = False,
+        include_tradingmcp: bool = False,
     ) -> None:
         self._config = config or get_config()
         self._include_macro = include_macro
+        self._include_tradingmcp = include_tradingmcp
         self._registry = get_tool_registry(self._config)
         self._surface = ToolSurface(self._registry)
         self._strategy_resources: Mapping[str, Skill] = _load_builtin_strategy_whitelist()
@@ -425,6 +428,8 @@ class McpReadOnlySurface:
         if not name or name in _EXCLUDED_MCP_TOOL_NAMES:
             return False
         if not self._include_macro and name.startswith(_EXCLUDED_MCP_PREFIXES):
+            return False
+        if not self._include_tradingmcp and name.startswith(_EXCLUDED_TRADINGMCP_PREFIXES):
             return False
         tool_def = self._registry.resolve(name)
         if tool_def is None or not getattr(tool_def.policy, "read_only", False):
@@ -1018,7 +1023,11 @@ async def _serve_stdio_async(surface: McpReadOnlySurface) -> None:
             sys.stdout = prev_stdout
 
 
-def run_mcp_stdio_server(*, include_macro: bool = False) -> int:
+def run_mcp_stdio_server(
+    *,
+    include_macro: bool = False,
+    include_tradingmcp: bool = False,
+) -> int:
     """Start the blocking read-only MCP stdio server."""
     os.environ.setdefault("TQDM_DISABLE", "1")
     _configure_stderr_logging()
@@ -1030,7 +1039,10 @@ def run_mcp_stdio_server(*, include_macro: bool = False) -> int:
         return 2
 
     with redirect_stdout(sys.stderr):
-        surface = McpReadOnlySurface(include_macro=include_macro)
+        surface = McpReadOnlySurface(
+            include_macro=include_macro,
+            include_tradingmcp=include_tradingmcp,
+        )
     asyncio.run(_serve_stdio_async(surface))
     return 0
 
@@ -1045,12 +1057,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also expose optional fxmacrodata_* tools when available.",
     )
+    parser.add_argument(
+        "--include-tradingmcp",
+        action="store_true",
+        help="Also expose optional tradingmcp_* quantitative & backtest tools when available.",
+    )
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    return run_mcp_stdio_server(include_macro=bool(args.include_macro))
+    return run_mcp_stdio_server(
+        include_macro=bool(args.include_macro),
+        include_tradingmcp=bool(args.include_tradingmcp),
+    )
 
 
 if __name__ == "__main__":

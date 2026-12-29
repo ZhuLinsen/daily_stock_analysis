@@ -22,6 +22,7 @@ from typing import Optional
 from src.agent.agents.base_agent import BaseAgent, coerce_confidence, coerce_finite_float, coerce_text
 from src.report_language import normalize_report_language
 from src.agent.tools.fxmacrodata_tools import fxmacrodata_tool_names
+from src.agent.tools.tradingmcp_tools import tradingmcp_tool_names
 from src.agent.protocols import AgentContext, AgentOpinion
 from src.agent.runner import try_parse_json
 
@@ -205,4 +206,13 @@ def _risk_to_signal(risk_level: object) -> str:
     if not isinstance(risk_level, str):
         return "hold"
     return _RISK_SIGNALS.get(risk_level.strip().lower(), "hold")
+
+
+RiskAgent.tool_names = list(RiskAgent.tool_names) + tradingmcp_tool_names(
+    "walk_forward_backtest",
+    "unusual_options_activity",
+    "stock_extended_hours",
+    "bitcoin_market_pulse",
+)
+
 

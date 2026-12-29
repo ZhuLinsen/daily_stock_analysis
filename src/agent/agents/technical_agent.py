@@ -21,6 +21,7 @@ from src.agent.agents.base_agent import (
 )
 from src.agent.protocols import AgentContext, AgentOpinion
 from src.agent.runner import try_parse_json
+from src.agent.tools.tradingmcp_tools import tradingmcp_tool_names
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +39,12 @@ class TechnicalAgent(BaseAgent):
         "calculate_quant_factors",
         "get_chip_distribution",
         "get_analysis_context",
-    ]
+    ] + tradingmcp_tool_names(
+        "smart_money_analysis",
+        "compare_strategies",
+        "backtest_strategy",
+        "walk_forward_backtest",
+    )
 
     def system_prompt(self, ctx: AgentContext) -> str:
         skills = ""

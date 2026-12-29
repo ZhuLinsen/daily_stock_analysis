@@ -21,6 +21,7 @@ from src.agent.agents.base_agent import (
     coerce_text,
 )
 from src.agent.tools.fxmacrodata_tools import fxmacrodata_tool_names
+from src.agent.tools.tradingmcp_tools import tradingmcp_tool_names
 from src.agent.protocols import AgentContext, AgentOpinion
 from src.agent.runner import try_parse_json
 from src.report_language import normalize_report_language
@@ -185,5 +186,14 @@ Return **only** a JSON object:
         if not conf_valid:
             opinion._confidence_input_valid = False
         return opinion
+
+
+IntelAgent.tool_names = list(IntelAgent.tool_names) + tradingmcp_tool_names(
+    "smart_money_analysis",
+    "unusual_options_activity",
+    "market_sentiment",
+    "financial_news",
+)
+
 
 

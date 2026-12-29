@@ -877,10 +877,13 @@ calculate_quant_factors_tool = ToolDefinition(
 )
 
 
+from src.agent.tools.tradingmcp_tools import TRADINGMCP_ANALYSIS_TOOLS
+
 ALL_ANALYSIS_TOOLS = [
     analyze_trend_tool,
     calculate_ma_tool,
     get_volume_analysis_tool,
     analyze_pattern_tool,
     calculate_quant_factors_tool,
-]
+] + TRADINGMCP_ANALYSIS_TOOLS
+

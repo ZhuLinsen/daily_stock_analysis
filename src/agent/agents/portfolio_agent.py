@@ -27,6 +27,7 @@ from typing import Optional
 
 from src.agent.agents.base_agent import BaseAgent, coerce_finite_float, coerce_text
 from src.agent.tools.fxmacrodata_tools import fxmacrodata_tool_names
+from src.agent.tools.tradingmcp_tools import tradingmcp_tool_names
 from src.agent.protocols import AgentContext, AgentOpinion
 from src.agent.runner import try_parse_json
 
@@ -177,3 +178,11 @@ class PortfolioAgent(BaseAgent):
             reasoning=coerce_text(data.get("summary"), default=raw_text[:300], fallback_on_empty=True),
             raw_data=data,
         )
+
+
+PortfolioAgent.tool_names = list(PortfolioAgent.tool_names) + tradingmcp_tool_names(
+    "market_snapshot",
+    "bitcoin_market_pulse",
+    "compare_strategies",
+)
+

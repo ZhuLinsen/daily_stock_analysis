@@ -27,6 +27,7 @@ from api.v1.endpoints import (
     portfolio,
     stocks,
     system_config,
+    tradingmcp,
     usage,
 )
 
@@ -122,6 +123,12 @@ router.include_router(
     intelligence.router,
     prefix="/intelligence",
     tags=["Intelligence"]
+)
+
+router.include_router(
+    tradingmcp.router,
+    prefix="/tradingmcp",
+    tags=["TradingMCP"]
 )
 
 router.include_router(
