@@ -2650,6 +2650,14 @@ def bundled_chat_stock_index(tmp_path, monkeypatch, _bundled_stock_index_snapsho
 @pytest.mark.parametrize("message,kind,code", [
     ("请深入分析 长电科技(600584.SH)", "confirm", "600584"),
     ("长电科技", "confirm", "600584"),
+    ("SK Hynix", "confirm", "000660.KS"),
+    ("分析 samsung sdi", "confirm", "006400.KS"),
+    ("分析 에코프로비엠", "confirm", "247540.KQ"),
+    ("分析 KB Financial", "confirm", "105560.KS"),
+    ("分析 KB", "confirm", "KB"),
+    ("分析 Samsung", "confirm", "005930.KS"),
+    ("分析 SK Hynix(034730.KS)", "clarify", None),
+    ("不要分析 SK Hynix", "maintain", None),
     ("分析长电", "confirm", "600900"),
     ("分析长电科技(600900.SH)", "clarify", None),
     ("分析贵州茅台(600584.SH)", "clarify", None),
@@ -2678,6 +2686,16 @@ def test_full_registered_name_owns_embedded_mentions(bundled_chat_stock_index, m
         assert {identity.stock_code for identity in decision.participants} == {"600584", "600900"}
 
 
+def test_unique_alias_keeps_a_separate_short_name_in_comparisons(bundled_chat_stock_index):
+    from src.agent.chat_object_decision import decide_chat_object
+    from src.services.agent_chat_session_service import _stock_lookup
+
+    registry, lookup = _stock_lookup()
+    result = decide_chat_object("比较 Samsung SDI 和 Samsung", None, registry, lookup)
+    assert result.kind == "compare"
+    assert {identity.stock_code for identity in result.participants} == {"006400.KS", "005930.KS"}
+
+
 @pytest.fixture
 def actual_bundled_chat_api(actual_chat_api, bundled_chat_stock_index):
     # Keep the real HTTP/session/executor chain; only the model boundary is
@@ -2692,6 +2710,8 @@ def actual_bundled_chat_api(actual_chat_api, bundled_chat_stock_index):
     ("请深入分析 平安银行(000001.SZ)", "000001"),
     ("请深入分析 中信银行(601998.SH)", "601998"),
     ("请深入分析 京东方A(000725.SZ)", "000725"),
+    ("分析 SK Hynix", "000660.KS"),
+    ("分析 Samsung SDI", "006400.KS"),
     ("分析长电科技(600900.SH)", None),
 ])
 def test_actual_chat_api_full_name_overlap(actual_bundled_chat_api, stream, message, code):
@@ -2715,6 +2735,8 @@ def test_actual_chat_api_full_name_overlap(actual_bundled_chat_api, stream, mess
         assert accepted["active_stock_context"]["stock_code"] == code
         assert final["content"] == "controlled API answer"
         assert len(requests) == 1
+        assert requests[0].stock_scope.allowed_stock_codes == {code}
+        assert [identity.stock_code for identity in requests[0].stock_scope.identities] == [code]
 
 
 @pytest.mark.parametrize("stream", [False, True])
