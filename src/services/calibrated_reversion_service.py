@@ -15,7 +15,16 @@ import statistics
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from src.agent.tools.tradingmcp_tools import normalize_dsa_to_tradingmcp_symbol
+try:
+    from src.agent.tools.tradingmcp_tools import normalize_dsa_to_tradingmcp_symbol
+except Exception:
+    def normalize_dsa_to_tradingmcp_symbol(symbol: str, exchange: str = "") -> str:  # type: ignore[misc]
+        raw = (symbol or "").strip().upper()
+        if raw.startswith("HK") and raw[2:].isdigit():
+            return f"{(raw[2:].lstrip('0') or '0').zfill(4)}.HK"
+        if raw.isdigit() and len(raw) == 6:
+            return f"{raw}.SS" if raw.startswith(("51", "52", "56", "58", "600", "601", "603", "605", "688", "689")) else f"{raw}.SZ"
+        return raw
 
 logger = logging.getLogger(__name__)
 

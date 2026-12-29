@@ -1,0 +1,68 @@
+name: Auto Trading Watcher (TW / US / Gold / Crypto)
+
+on:
+  schedule:
+    # 08:30 Asia/Taipei (00:30 UTC) Mon-Fri: US Close + Taiwan Pre-Open & Industry Briefing
+    - cron: "30 0 * * 1-5"
+    # 14:00 Asia/Taipei (06:00 UTC) Mon-Fri: Taiwan Close Industry Review + Gold/Crypto Scan
+    - cron: "0 6 * * 1-5"
+    # 21:00 Asia/Taipei (13:00 UTC) Mon-Fri: US Pre-Open + MUU/MVLL/SOXL Reversion & Gold/Crypto Alerts
+    - cron: "0 13 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      session:
+        description: "Market session scope (all / us / tw)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - us
+          - tw
+
+permissions:
+  contents: read
+
+jobs:
+  run-watcher:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lightweight watcher dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "git+https://github.com/atilaahmettaner/tradingmcp" httpx python-dotenv requests markdown2
+
+      - name: Run zero-API-key trading watcher & briefing
+        env:
+          # Optional DSA notification channels (configure any in GitHub Actions Secrets to enable push)
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
+          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
+          EMAIL_RECEIVERS: ${{ secrets.EMAIL_RECEIVERS }}
+          WECHAT_WEBHOOK_URL: ${{ secrets.WECHAT_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+        run: |
+          SESSION="${{ github.event.inputs.session || 'all' }}"
+          if [ "${{ github.event.schedule }}" = "0 6 * * 1-5" ]; then
+            SESSION="tw"
+          fi
+          mkdir -p reports
+          python scripts/auto_trading_watcher.py --session "$SESSION" --output "reports/auto_watcher_latest.md" --notify
+
+      - name: Upload briefing artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trading-watcher-briefing
+          path: reports/auto_watcher_latest.md
+          retention-days: 14
