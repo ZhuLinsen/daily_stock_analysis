@@ -211,3 +211,71 @@ def get_dsa_tradingmcp_fusion(
             "unusual_options": unusual_options,
         },
     }
+
+
+@router.get("/reversion-signal", summary="Calibrated mean-reversion (Model A-VT) live signal & action levels")
+def get_reversion_signals(
+    symbols: str = Query("MUU,MVLL,SOXL", description="Comma-separated symbols (default: MUU,MVLL,SOXL)"),
+    z_entry: float = Query(-2.0, le=-0.5, ge=-4.0, description="Z-Score(20) oversold entry threshold"),
+    z_exit: float = Query(0.5, ge=-0.5, le=3.0, description="Z-Score(20) mean-reversion exit threshold"),
+    atr_stop_mult: float = Query(2.0, ge=0.5, le=5.0, description="ATR(14) hard stop multiplier"),
+    max_hold: int = Query(18, ge=3, le=60, description="Maximum holding trading days (time stop)"),
+    target_vol: float = Query(0.45, gt=0.05, le=1.5, description="Target annualized sleeve volatility for sizing"),
+) -> Dict[str, Any]:
+    from src.services.calibrated_reversion_service import (
+        DEFAULT_REVERSION_WATCHLIST,
+        evaluate_reversion_signal,
+    )
+
+    sym_list = [s.strip() for s in (symbols or "").split(",") if s.strip()] or list(DEFAULT_REVERSION_WATCHLIST)
+    items = [
+        evaluate_reversion_signal(
+            sym,
+            z_entry=z_entry,
+            z_exit=z_exit,
+            atr_stop_mult=atr_stop_mult,
+            max_hold=max_hold,
+            target_vol=target_vol,
+        )
+        for sym in sym_list[:12]
+    ]
+    return {
+        "ok": True,
+        "strategy": "calibrated_leveraged_reversion_model_a_vt",
+        "params": {
+            "z_entry": z_entry,
+            "z_exit": z_exit,
+            "atr_stop_mult": atr_stop_mult,
+            "max_hold": max_hold,
+            "target_vol": target_vol,
+        },
+        "count": len(items),
+        "signals": items,
+    }
+
+
+@router.get("/gold-crypto-signals", summary="High-winrate gold, metals, and crypto backtest & live entry scanner")
+def get_gold_crypto_signals(
+    symbols: str = Query(
+        "GC=F,GLD,SI=F,BTC-USD,ETH-USD,SOL-USD",
+        description="Comma-separated gold/metal/crypto symbols",
+    ),
+    period: Literal["1y", "2y"] = Query("2y", description="Backtest lookback window"),
+) -> Dict[str, Any]:
+    from src.services.calibrated_reversion_service import (
+        DEFAULT_GOLD_CRYPTO_WATCHLIST,
+        scan_high_winrate_assets,
+    )
+
+    sym_list = [s.strip() for s in (symbols or "").split(",") if s.strip()] or list(DEFAULT_GOLD_CRYPTO_WATCHLIST)
+    return scan_high_winrate_assets(sym_list[:10], period=period)
+
+
+@router.get("/market-briefing", summary="Daily TW/US market open-close overview & industry rotation briefing")
+def get_market_briefing(
+    session: Literal["all", "us", "tw"] = Query("all", description="Market session scope: all, us, or tw"),
+) -> Dict[str, Any]:
+    from src.services.calibrated_reversion_service import generate_market_session_briefing
+
+    return generate_market_session_briefing(session=session)
+

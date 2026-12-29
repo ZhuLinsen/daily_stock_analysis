@@ -1,0 +1,37 @@
+# Calibrated Leveraged Mean-Reversion Strategy / 槓桿ETF校正回歸策略
+
+name: calibrated_leveraged_reversion
+display_name: 槓桿校正回歸 (Model A-VT)
+description: 專為 2x/3x 槓桿半導體 ETF（MUU、MVLL、SOXL）與高波動資產校準的 Z-Score 均值回歸策略，結合 2.0x ATR 硬止損、18 日時間止損與波動率目標動態倉位。
+category: quant
+core_rules: [1, 4]
+required_tools:
+  - tradingmcp_smart_money_analysis
+  - tradingmcp_compare_strategies
+  - tradingmcp_walk_forward_backtest
+aliases: [校正回歸, 槓桿均值回歸, Model A-VT, MUU, MVLL, SOXL]
+default_priority: 58
+market_regimes: [volatile, sideways, trending_down]
+
+instructions: |
+  **槓桿校正回歸策略（Calibrated Mean-Reversion Model A-VT）**
+
+  針對年化波動率 100%–180% 之槓桿 ETF（如 MUU、MVLL、SOXL）與加密貨幣，傳統無止損布林策略在單邊空頭易因槓桿波動衰減重傷本金。本策略透過深度極端超賣進場、中軸上方落袋、寬止損配小倉位三道防線實現樣本外高勝率防禦。
+
+  ## 執行紀律與工具調用
+
+  1. **進場條件（深度恐慌乖離）**
+     - 20 日標準化乖離率 `Z-Score(20) <= -2.0`（收盤跌破 20 日布林下軌），且非停損後 2 日冷卻期。
+     - 優先搭配 `tradingmcp_smart_money_analysis` 檢核銀行家振盪器（BFO）是否進入低檔 `ACCUMULATION` 吸籌區。
+
+  2. **波動率目標倉位校準（嚴禁滿倉）**
+     - 單筆資金配置比例：`w = min(100%, 目標年化波動 45% / 近 20 日實現年化波動率)`。
+     - 對年化波動 ~150% 的 2x/3x ETF，單一訊號投入上限約 `30%` 資金；若具單一財報跳空風險（如單股 2x ETF），建議上限再降至 `10%`。
+
+  3. **三軌出場機制**
+     - **均值回歸止盈**：`Z-Score(20) >= +0.5`（反彈越過 SMA20 中軸後即分批或全數獲利了結，不貪戀上軌 `+2σ`）。
+     - **寬幅硬止損（不被日內雜訊洗出）**：盤中觸及 `進場價 - 2.0 × ATR(14)` 無條件止損並冷卻 2 個交易日。
+     - **時間止損（切斷槓桿耗損）**：持倉滿 `18` 個交易日仍未回歸目標即強制平倉。
+
+  4. **樣本外健檢**
+     - 評估新標的時，務必呼叫 `tradingmcp_compare_strategies` 與 `tradingmcp_walk_forward_backtest` 驗證是否具跨期延續性。

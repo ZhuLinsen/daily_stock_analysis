@@ -100,3 +100,38 @@ def test_specialist_agents_expose_tradingmcp_tools() -> None:
     assert "tradingmcp_smart_money_analysis" in IntelAgent.tool_names
     assert "tradingmcp_unusual_options_activity" in RiskAgent.tool_names
     assert "tradingmcp_market_snapshot" in PortfolioAgent.tool_names
+
+
+def test_calibrated_reversion_simulation_and_entry_levels() -> None:
+    from src.services.calibrated_reversion_service import (
+        _compute_indicators,
+        _compute_strategy_entry_level,
+        simulate_calibrated_reversion_trades,
+    )
+
+    # Realistic oscillating baseline (~100 +/- 2) followed by a panic dip and mean reversion
+    base = [100.0 + (2.0 if i % 2 == 0 else -2.0) for i in range(26)]
+    prices = base + [92.0, 95.0, 98.0, 102.0, 103.0, 101.0, 100.0]
+    candles = [
+        {
+            "date": f"2026-01-{idx + 1:02d}" if idx < 31 else f"2026-02-{idx - 30:02d}",
+            "open": px,
+            "high": px * 1.015,
+            "low": px * 0.985,
+            "close": px,
+            "volume": 1000000,
+        }
+        for idx, px in enumerate(prices)
+    ]
+    ind = _compute_indicators(candles)
+    res = simulate_calibrated_reversion_trades(candles, ind, target_vol=0.45)
+    assert "error" not in res
+    assert res["total_trades"] >= 1
+    assert res["total_return_pct"] > 0.0
+    assert res["recent_trades"][0]["exit_reason"] == "mean_reverted"
+
+    levels = _compute_strategy_entry_level("calibrated_reversion", candles, ind)
+    assert levels["entry_trigger_price"] > 0
+    assert levels["take_profit_target"] > levels["entry_trigger_price"]
+    assert levels["hard_stop_price"] < levels["entry_trigger_price"]
+
