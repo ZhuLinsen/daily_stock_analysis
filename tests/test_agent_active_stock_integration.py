@@ -45,6 +45,9 @@ def chat_stock_index(tmp_path, monkeypatch):
         row("00981.HK", "00981", "中芯国际", market="HK"),
         row("005930.KS", "005930.KS", "三星电子", market="KR"),
         row("AAPL", "AAPL", "苹果", market="US"),
+        row("USBPRH", "USBPRH", "US DEPOSITORY SHARES", market="US"),
+        row("SHOPRH", "SHOPRH", "SUNSTONE HTL.INVRS. 6 125 CUM.RED.PREF. SR.H", market="US"),
+        row("AAMPRA", "AAMPRA", "Example Preferred", market="US"),
     ]
     path = tmp_path / "stocks.index.json"
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -1316,6 +1319,42 @@ def test_actual_chat_api_explicit_empty_skills_uses_builtin_not_config_default(a
     assert configured.skill_instructions not in requests[0].system_prompt
     assert db.get_conversation_session_selected_skill_ids("api-empty-skill") == []
     assert len([row for row in db.get_conversation_messages("api-empty-skill") if row["role"] == "user"]) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("name", ["US DEPOSITORY SHARES", "SUNSTONE HTL.INVRS. 6 125 CUM.RED.PREF. SR.H"])
+def test_catalog_name_with_reinterpreted_ticker_requests_clarification(actual_chat_api, db, stream, name):
+    client, requests, _config = actual_chat_api
+    for prior in (False, True):
+        sid = f"catalog-{prior}"
+        expected = None
+        if prior:
+            response = client.post("/api/v1/agent/chat", json={"session_id": sid, "message": "分析AAPL"})
+            assert response.status_code == 200
+            expected = response.json()["active_stock_context"]
+            assert expected["stock_code"] == "AAPL"
+        before = db.read_chat_session_snapshot(sid)["active_stock_context"]
+        count = len(requests)
+        response = client.post("/api/v1/agent/chat" + ("/stream" if stream else ""), json={
+            "session_id": sid, "message": name, "skills": [],
+        })
+        assert response.status_code == 200
+        payload = response.json() if not stream else next(
+            json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")
+        )
+        assert payload["active_stock_context"] == expected
+        assert db.read_chat_session_snapshot(sid)["active_stock_context"] == before
+        assert len(requests) == count
+
+
+def test_chat_preserves_unambiguous_catalog_tickers_and_explicit_us_prefix(chat_stock_index):
+    from src.agent.chat_object_decision import decide_chat_object, validate_chat_identity
+    from src.services.agent_chat_session_service import _stock_lookup
+
+    registry, lookup = _stock_lookup()
+    result = decide_chat_object("Example Preferred", None, registry, lookup)
+    assert result.kind == "confirm" and result.target.identity.canonical_id == "AAMPRA"
+    assert validate_chat_identity("USAAPL", registry, lookup).canonical_id == "AAPL"
 
 
 @pytest.mark.parametrize("stream", [False, True])

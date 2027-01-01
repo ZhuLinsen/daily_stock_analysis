@@ -122,6 +122,10 @@ def object_mentions(text: str, registry: IndexRegistry, lookup: dict) -> tuple[O
                     identity = validate_chat_identity(code, registry, lookup)
                 except ValueError:
                     continue
+                # A catalog ticker is already a symbol, not a user-supplied exchange prefix.
+                # Keep the mention unresolved if parsing would rewrite it (e.g. USBPRH -> BPRH).
+                if kind == "stock" and re.fullmatch(r"[A-Z]+", code) and identity.canonical_id != code:
+                    continue
                 if identity.asset_type == kind and identity not in candidates:
                     candidates.append(identity)
             adjacent = []
