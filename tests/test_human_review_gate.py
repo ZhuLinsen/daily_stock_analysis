@@ -23,7 +23,7 @@ BOX = next(
 CHECKED = BOX.replace("[ ]", "[x]")
 
 
-def run(pulls, event=None, *, before=None, schedule=False, history=(), fresh=None,
+def run(pulls, event=None, *, before=None, schedule=False, fresh=None,
         initial=None, operations=False, signal=None):
     node = shutil.which("node")
     if not node:
@@ -31,22 +31,21 @@ def run(pulls, event=None, *, before=None, schedule=False, history=(), fresh=Non
     targets = WORKFLOW["jobs"]["targets"]["steps"][0]["with"]["script"]
     script = WORKFLOW["jobs"]["declaration"]["steps"][0]["with"]["script"]
     js = """
-    const {pulls, event, before, schedule, history, fresh, initial, operations, signal} =
+    const {pulls, event, before, schedule, fresh, initial, operations, signal} =
       JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
     const writes = [];
     const changes = [];
-    const core = {setFailed: message => changes.push(['error', message])};
+    const core = {setFailed: message => changes.push(['error', message]),
+                  warning: message => changes.push(['warning', message])};
     const find = n => pulls.find(pr => pr.number === n);
     const source = signal || (event && {event:'pull_request', head_sha:event.head.sha,
       display_title:'Review ' + event.head.sha + ' from ' + (before || 'none'), pull_requests:[]});
     const context = {repo:{owner:'owner', repo:'repo'},
       eventName: schedule ? 'schedule' : source ? 'workflow_run' : 'workflow_dispatch',
       payload:{workflow_run:source}};
-    const now = Date.parse('2026-12-25T00:00:00Z');
-    Date.now = () => now;
     const issues = {
-      listEvents() {},
       addLabels: async p => {
+        if (find(p.issue_number).labelDenied) throw Error('Label denied');
         changes.push(['add',p.issue_number,p.labels[0]]);
         find(p.issue_number).labels.push({name:p.labels[0]});
       },
@@ -58,29 +57,22 @@ def run(pulls, event=None, *, before=None, schedule=False, history=(), fresh=Non
     };
     let planning = true;
     const github = {
-      graphql: async (query, {id}) => {
-        if (!query.includes('convertPullRequestToDraft(input: {pullRequestId: $id})')) {
-          throw Error('Unexpected mutation');
-        }
-        const pr = pulls.find(row => row.node_id === id);
-        if (!pr || pr.draft || pr.state !== 'open') throw Error('Invalid draft target');
-        if (pr.denied) throw Error('Forbidden');
-        changes.push(['draft',pr.number]);
-        pr.draft = true;
-        return {convertPullRequestToDraft:{pullRequest:{isDraft:true}}};
-      },
       rest:{issues, pulls:{
         list() {},
-        get:async p => ({data:fresh || pulls.find(pr => pr.number === p.pull_number)}),
+        get:async p => {
+          const pr = find(p.pull_number);
+          if (fresh) Object.assign(pr, fresh);
+          return {data:pr};
+        },
         update:async p => {
+          if (find(p.pull_number).denied) throw Error('Forbidden');
           changes.push([p.state, p.pull_number]);
           pulls.find(pr => pr.number === p.pull_number).state = p.state;
         },
       }, repos:{createCommitStatus: async s => writes.push(s)}},
       paginate: async (fn, opts) => {
-        if (fn === issues.listEvents) return history;
         if (opts.state !== 'open' || opts.base !== 'main') throw Error('Wrong pull request scope');
-        return ((planning && initial) || pulls).filter(pr => pr.state === "open");
+        return ((planning && initial) || pulls).filter(pr => pr.state === "open" && pr.base.ref === opts.base);
       }
     };
     const plan = async () => {
@@ -101,7 +93,7 @@ def run(pulls, event=None, *, before=None, schedule=False, history=(), fresh=Non
     """
     result = subprocess.run(
         [node, "-e", js], input=json.dumps(dict(pulls=pulls, event=event, before=before, schedule=schedule,
-                                                history=history, fresh=fresh, initial=initial, operations=operations,
+                                                fresh=fresh, initial=initial, operations=operations,
                                                 signal=signal)),
         capture_output=True, encoding="utf-8", check=True, timeout=20,
     )
@@ -112,7 +104,7 @@ def run(pulls, event=None, *, before=None, schedule=False, history=(), fresh=Non
 
 def pr(sha, body, number=42, labeled=False):
     return {"head": {"sha": sha}, "body": body, "number": number, "base": {"ref": "main"},
-            "node_id": f"PR_{number}", "draft": False,
+            "user": {"id": 123}, "draft": False,
             "labels": [{"name": "needs-human-review"}] if labeled else [], "state": "open"}
 
 
@@ -195,7 +187,7 @@ def test_latest_body_wins_and_same_sha_cannot_overwrite_failure():
     failed = ("head", "human-review", "failure")
     assert run([unchecked, pr("other", CHECKED)], old) == [pending, failed]
     assert run([old], unchecked) == [pending, ("head", "human-review", "success")]
-    assert run([unchecked, old], old) == [pending, failed]
+    assert run([unchecked, old], old) == [pending, failed, ("head", "human-review", "success")]
     assert run([pr("new-head", CHECKED)], old) == []
     assert run([pr("new-head", CHECKED)], old, initial=[old]) == []
     assert run([unchecked], initial=[old]) == [failed]
@@ -211,7 +203,7 @@ def test_fork_signal_and_previous_shared_commit_only_recheck_live_prs():
         (current, "human-review", "pending"), (current, "human-review", "failure"),
         (previous, "human-review", "success"),
     ]
-    assert run(rows, moved, before=previous, operations=True) == [["add", 52, "needs-human-review"], ["draft", 52]]
+    assert run(rows, moved, before=previous, operations=True) == [["add", 52, "needs-human-review"], ["closed", 52]]
     assert run([old], moved, before=previous) == [(previous, "human-review", "success")]
     assert run([], moved, before=previous) == []
 
@@ -228,62 +220,46 @@ def test_signal_cannot_supply_a_verdict_or_publish_to_an_unrelated_commit():
                                   display_title=f"Review {head} from none")) == [(head, "human-review", "failure")]
 
 
-def test_draft_is_one_way_and_per_pr_even_on_a_shared_head():
-    missing = pr("head", BOX, labeled=True)
-    valid = dict(pr("head", CHECKED, number=43, labeled=True), draft=True)
-    owner = dict(pr("head", None, number=44), user={"id": 42829555})
-    rows = [missing, valid, owner, pr("head", CHECKED, number=45)]
-    assert run(rows, missing, operations=True) == [["draft", 42], ["remove", 43, "needs-human-review"]]
-    assert run([missing], operations=True) == [["draft", 42]]
-    assert run([dict(missing, draft=True)], operations=True) == []
-    assert run([dict(missing, draft=True, labels=[])], operations=True) == [["add", 42, "needs-human-review"]]
-    assert "markPullRequestReadyForReview" not in WORKFLOW["jobs"]["declaration"]["steps"][0]["with"]["script"]
+@pytest.mark.parametrize("trigger", ["event", "manual", "schedule"])
+@pytest.mark.parametrize("draft", [False, True])
+def test_close_on_first_check_including_existing_and_draft_prs(trigger, draft):
+    missing = dict(pr("head", BOX), draft=draft)
+    opts = dict(event=missing if trigger == "event" else None, schedule=trigger == "schedule", operations=True)
+    assert run([missing], **opts) == [["add", 42, "needs-human-review"], ["closed", 42]]
+    assert run([dict(missing, labels=[{"name": "needs-human-review"}])], **opts) == [["closed", 42]]
+    assert run([dict(missing, base={"ref": "dev"})], **opts) == []
+    assert run([dict(missing, state="closed")], **opts) == []
+    assert run([dict(missing, body=CHECKED)], **opts) == []
 
 
-def test_recheck_before_converting_a_live_pr():
+def test_recheck_before_close_and_reopen_with_valid_declaration():
     row = pr("head", BOX, labeled=True)
-    assert run([row], row, fresh=dict(row, updated_at="new"), operations=True) == [["draft", 42]]
-    for changed in ({"body": CHECKED}, {"head": {"sha": "moved"}}, {"base": {"ref": "dev"}},
-                    {"labels": []}, {"state": "closed"}, {"draft": True}, {"user": {"id": 42829555}}):
-        assert run([row], row, fresh={**row, **changed}, operations=True) == []
+    for changed in ({"head": {"sha": "moved"}}, {"base": {"ref": "dev"}}, {"state": "closed"}):
+        assert run([row], row, fresh=changed, operations=True) == []
+    for changed in ({"body": CHECKED}, {"user": {"id": 42829555}}):
+        assert run([row], row, fresh=changed, operations=True) == [["remove", 42, "needs-human-review"]]
+        assert run([row], row, fresh=changed)[-1] == ("head", "human-review", "success")
+    ready = dict(row, body=CHECKED, draft=True)
+    assert run([ready], ready, operations=True) == [["remove", 42, "needs-human-review"]]
+    assert run([row], row, fresh={"user": None}, operations=True)[0][0] == "error"
+    assert run([row], row, fresh={"updated_at": "new"}, operations=True) == [["closed", 42]]
 
 
-def test_draft_error_is_visible_without_skipping_other_prs_or_weakening_the_gate():
-    denied = dict(pr("head", BOX), denied=True)
-    rows = [denied, pr("head", None, number=43, labeled=True)]
-    add, error, draft = run(rows, operations=True)
-    assert add == ["add", 42, "needs-human-review"]
+def test_label_failure_does_not_prevent_live_check_or_closure():
+    missing = dict(pr("head", None), labelDenied=True)
+    warning, close = run([missing], operations=True)
+    assert warning[0] == "warning" and "Label denied" in warning[1]
+    assert close == ["closed", 42]
+    assert len(run([missing], fresh={"body": CHECKED}, operations=True)) == 1
+
+
+def test_close_error_keeps_shared_status_failed_and_continues():
+    denied = dict(pr("head", BOX, labeled=True), denied=True)
+    rows = [denied, pr("head", None, number=43, labeled=True), pr("head", CHECKED, number=44)]
+    error, close = run(rows, operations=True)
     assert error[0] == "error" and "#42" in error[1] and "Forbidden" in error[1]
-    assert draft == ["draft", 43]
+    assert close == ["closed", 43]
     assert run(rows)[-1] == ("head", "human-review", "failure")
-
-
-def test_seven_day_grace_and_final_live_check():
-    label = "needs-human-review"
-    waiting = pr("head", BOX, labeled=True)
-    ready = pr("head", CHECKED, number=43, labeled=True)
-    stamp = {"event": "labeled", "label": {"name": label}, "actor": {"login": "github-actions[bot]"},
-             "created_at": "2026-12-18T00:00:00Z"}
-
-    def sweep(*, history=(stamp,), fresh=None, schedule=True):
-        return run([waiting], schedule=schedule, history=history, fresh=fresh, operations=True)
-
-    assert run([pr("head", BOX)], schedule=True, operations=True) == [["add", 42, label], ["draft", 42]]
-    assert run([ready], operations=True) == [["remove", 43, label]]
-    assert sweep(schedule=False) == [["draft", 42]]
-    assert sweep(history=[dict(stamp, created_at="2026-12-18T00:00:01Z")]) == [["draft", 42]]
-    assert sweep() == [["closed", 42]]
-    assert run([dict(waiting, draft=True)], schedule=True, history=[stamp], operations=True) == [["closed", 42]]
-    reset = [["remove", 42, label], ["add", 42, label], ["draft", 42]]
-    assert sweep(history=[stamp, {"event": "reopened"}]) == reset
-    assert sweep(history=[stamp, {"event": "base_ref_changed"}]) == reset
-    assert sweep(history=[dict(stamp, actor={"login": "other"})]) == reset
-    assert run([waiting, ready], schedule=True, history=[stamp], operations=True) == [
-        ["closed", 42], ["remove", 43, label],
-    ]
-    for changed in ({"body": CHECKED}, {"head": {"sha": "moved"}}, {"base": {"ref": "dev"}},
-                    {"labels": []}, {"state": "closed"}, {"updated_at": "new"}):
-        assert sweep(fresh={**waiting, **changed}) == []
 
 
 def test_inline_ticks_are_not_open_fences():
@@ -300,31 +276,27 @@ def test_inline_ticks_are_not_open_fences():
     ]
 
 
-def test_sweep_rechecks_surviving_pr_status_on_shared_commit():
-    stamp = {"event": "labeled", "label": {"name": "needs-human-review"},
-             "actor": {"login": "github-actions[bot]"}, "created_at": "2026-12-18T00:00:00Z"}
-    waiting = pr("head", BOX, labeled=True)
-    ready = pr("head", CHECKED, number=43, labeled=True)
+def test_recheck_surviving_pr_status_on_shared_commit():
+    missing = pr("head", BOX, labeled=True)
+    valid = dict(pr("head", CHECKED, number=43, labeled=True), draft=True)
+    rows = [missing, valid, pr("head", CHECKED, number=45)]
+    assert run(rows, operations=True) == [["closed", 42], ["remove", 43, "needs-human-review"]]
     failed = ("head", "human-review", "failure")
     success = ("head", "human-review", "success")
-    assert run([waiting, ready], schedule=True, history=[stamp]) == [failed, success]
-    pending = pr("head", BOX, number=44)
-    assert run([waiting, ready, pending], schedule=True, history=[stamp])[-1] == failed
-    assert run([waiting], schedule=True, history=[stamp]) == [failed]
+    assert run(rows, schedule=True) == [failed, success]
+    assert run([missing], schedule=True) == [failed]
 
 
 def test_only_owner_authored_pr_is_exempt():
     label = "needs-human-review"
-    stamp = {"event": "labeled", "label": {"name": label},
-             "actor": {"login": "github-actions[bot]"}, "created_at": "2026-12-01T00:00:00Z"}
     owner = dict(pr("head", None, labeled=True), user={"id": 42829555, "login": "ZhuLinsen"})
     other = dict(pr("head", BOX, number=43), user={"id": 1, "login": "ZhuLinsen"},
                  author_association="OWNER")
-    assert run([owner], schedule=True, history=[stamp], operations=True) == [["remove", 42, label]]
+    assert run([owner], schedule=True, operations=True) == [["remove", 42, label]]
     assert run([owner], schedule=True) == [("head", "human-review", "success")]
     assert run([dict(owner, body=BOX, labels=[], draft=True)], operations=True) == []
-    assert run([owner, other], owner)[-1] == ("head", "human-review", "failure")
-    assert run([other], owner, operations=True) == [["add", 43, label], ["draft", 43]]
+    assert run([owner, other], owner, operations=True) == [
+        ["remove", 42, label], ["add", 43, label], ["closed", 43],
+    ]
+    assert run([owner, other], owner)[-1] == ("head", "human-review", "success")
     assert run([other], schedule=True)[-1] == ("head", "human-review", "failure")
-    assert run([owner, dict(other, labels=owner["labels"])],
-               schedule=True, history=[stamp])[-1] == ("head", "human-review", "success")
