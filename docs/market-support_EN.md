@@ -99,6 +99,8 @@ Supported formats:
 - TPEx (OTC): `6488.TWO`, `5483.TWO`
 - Base tickers use 4–6 digits (4 digits for equities, up to 6 digits for ETFs/others such as `00878.TW`, `006208.TW`), wider than `.T` (4–5 chars).
 
+In Agent Chat, enter the full ticker to select or switch stocks, for example `分析6488.TWO` or `改看2330.TW`. Keep both market suffixes in a comparison, as in `比较6488.TWO和2330.TW`.
+
 Constraints & boundaries:
 
 - **Strictly suffix-only**: bare codes such as `2330` or `00878` do not trigger Taiwan routing (`detect_market` / `get_market_for_stock` require explicit `.TW` or `.TWO` suffixes). Full seed autocomplete is not bundled; enter explicit suffix codes directly.

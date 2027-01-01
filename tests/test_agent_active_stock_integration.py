@@ -359,6 +359,10 @@ def test_convergence_real_news_handler_ignores_model_subject_name(db, chat_stock
     ("分析５１０３００", ["sh510300"]),
     ("分析159915", ["sz159915"]),
     ("分析005930.KS", ["005930.KS"]),
+    ("分析6488.TWO.", ["6488.TWO"]),
+    ("改看5483.two", ["5483.TWO"]),
+    ("分析6488.TWOX", []),
+    ("分析6488.TWO.FOO", []),
     ("从000001改看000001.SH", ["sz000001", "sh000001"]),
     ("从600519改看600519", ["sh600519", "sh600519"]),
 ])
@@ -392,6 +396,8 @@ def test_convergence_casefold_name_expansion_maps_back_to_nfkc_coordinates(chat_
 @pytest.mark.parametrize("message,expected", [
     ("茅台现在适合买入吗？", "600519"),
     ("波浪理论看宁德时代", "300750"),
+    ("分析6488.TWO", "6488.TWO"),
+    ("分析2330.TW", "2330.TW"),
 ])
 def test_convergence_existing_web_stock_prompts_still_confirm_via_real_api(actual_chat_api, db, message, expected):
     client, requests, _config = actual_chat_api
@@ -1209,6 +1215,9 @@ def test_existing_code_tokens_are_not_lost_before_parser(token):
     (None, "比较600519和300750", "", {"600519", "300750"}),
     (None, "什么是止损策略", "", set()),
     ("分析600519", "和300750比较", "600519", {"600519", "300750"}),
+    ("分析600519", "改看6488.two", "6488.TWO", {"6488.TWO"}),
+    ("分析600519", "分析6488.TWO", "6488.TWO", {"6488.TWO"}),
+    (None, "比较6488.TWO和2330.TW", "", {"6488.TWO", "2330.TW"}),
 ])
 def test_real_multi_factory_prepare_consumes_resolved_null_and_scope(
     db, chat_stock_index, monkeypatch, prior, message, main, allowed,
