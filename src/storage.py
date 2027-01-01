@@ -2114,7 +2114,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     except OperationalError as exc:
                         if self._is_sqlite_duplicate_column_error(exc, name):
                             break
-                        if self._is_sqlite_locked_error(exc) and attempt < self._sqlite_write_retry_max:
+                        if self._is_sqlite_transient_error(exc) and attempt < self._sqlite_write_retry_max:
                             time.sleep(self._sqlite_write_retry_base_delay * (2 ** attempt))
                             continue
                         raise
@@ -2157,7 +2157,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 break
             except OperationalError as exc:
                 session.rollback()
-                if self._is_sqlite_engine and self._is_sqlite_locked_error(exc) and attempt < self._sqlite_write_retry_max:
+                if self._is_sqlite_engine and self._is_sqlite_transient_error(exc) and attempt < self._sqlite_write_retry_max:
                     time.sleep(self._sqlite_write_retry_base_delay * (2 ** attempt))
                     continue
                 raise
@@ -2947,10 +2947,10 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     if self._is_sqlite_duplicate_column_error(exc, column):
                         existing.add(column)
                         break
-                    if self._is_sqlite_locked_error(exc) and attempt < max_retries:
+                    if self._is_sqlite_transient_error(exc) and attempt < max_retries:
                         delay = self._sqlite_write_retry_base_delay * (2 ** attempt)
                         logger.warning(
-                            "[LLM usage] SQLite telemetry column backfill locked, "
+                            "[LLM usage] SQLite telemetry column backfill transient error, "
                             "retrying: %s (%s/%s, %.2fs)",
                             column,
                             attempt + 1,
@@ -3032,6 +3032,15 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             cursor = dbapi_connection.cursor()
             try:
                 cursor.execute(f"PRAGMA busy_timeout={int(self._sqlite_busy_timeout_ms)}")
+                # Large batched upserts (e.g. stock_daily) use a statement
+                # journal, which with the default FILE temp store is created
+                # under the system temp directory. External file scanners or
+                # restricted temp dirs can block that file creation and
+                # surface as SQLITE_CANTOPEN ("unable to open database file")
+                # even though the database itself opens fine. Keep the temp
+                # store in memory; this workload's temp usage (statement
+                # journals, temp b-trees) is bounded and small.
+                cursor.execute("PRAGMA temp_store=MEMORY")
                 if self._sqlite_file_db and self._sqlite_wal_enabled:
                     cursor.execute("PRAGMA journal_mode=WAL")
             except Exception as exc:
@@ -3080,12 +3089,12 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 check_cancelled()
                 if (
                     self._is_sqlite_engine
-                    and self._is_sqlite_locked_error(exc)
+                    and self._is_sqlite_transient_error(exc)
                     and attempt < max_retries
                 ):
                     delay = self._sqlite_write_retry_base_delay * (2 ** attempt)
                     logger.warning(
-                        "SQLite write lock conflict, retrying: %s (%s/%s, %.2fs)",
+                        "SQLite transient write error, retrying: %s (%s/%s, %.2fs)",
                         operation_name,
                         attempt + 1,
                         max_retries,
@@ -3102,7 +3111,16 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 session.close()
 
     @staticmethod
-    def _is_sqlite_locked_error(exc: OperationalError) -> bool:
+    def _is_sqlite_transient_error(exc: OperationalError) -> bool:
+        """Match SQLite errors that a short backoff can plausibly clear.
+
+        Besides lock conflicts, this covers SQLITE_CANTOPEN ("unable to open
+        database file"): on Windows, external file scanners (e.g. antivirus
+        real-time scan) can momentarily hold the database or its WAL files,
+        making a fresh connection fail to open them. The condition is
+        transient, so the existing write-retry path should treat it the same
+        as a lock conflict instead of failing the write immediately.
+        """
         err_text = str(getattr(exc, "orig", exc)).lower()
         return any(
             token in err_text
@@ -3110,6 +3128,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 "database is locked",
                 "database schema is locked",
                 "database table is locked",
+                "unable to open database file",
             )
         )
 
