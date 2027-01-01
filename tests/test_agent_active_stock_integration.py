@@ -1331,8 +1331,12 @@ def test_actual_chat_api_explicit_empty_skills_uses_builtin_not_config_default(a
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("name", ["US DEPOSITORY SHARES", "SUNSTONE HTL.INVRS. 6 125 CUM.RED.PREF. SR.H"])
-def test_catalog_name_with_reinterpreted_ticker_requests_clarification(actual_chat_api, db, stream, name):
+@pytest.mark.parametrize("message", [
+    "US DEPOSITORY SHARES",
+    "SUNSTONE HTL.INVRS. 6 125 CUM.RED.PREF. SR.H",
+    "Analyze US DEPOSITORY SHARES(BPRH)",
+])
+def test_catalog_name_with_reinterpreted_ticker_requests_clarification(actual_chat_api, db, stream, message):
     client, requests, _config = actual_chat_api
     for prior in (False, True):
         sid = f"catalog-{prior}"
@@ -1345,7 +1349,7 @@ def test_catalog_name_with_reinterpreted_ticker_requests_clarification(actual_ch
         before = db.read_chat_session_snapshot(sid)["active_stock_context"]
         count = len(requests)
         response = client.post("/api/v1/agent/chat" + ("/stream" if stream else ""), json={
-            "session_id": sid, "message": name, "skills": [],
+            "session_id": sid, "message": message, "skills": [],
         })
         assert response.status_code == 200
         payload = response.json() if not stream else next(
@@ -2705,6 +2709,11 @@ def bundled_chat_stock_index(tmp_path, monkeypatch, _bundled_stock_index_snapsho
     ("分析 KB", "confirm", "KB"),
     ("分析 Samsung", "confirm", "005930.KS"),
     ("分析 SK Hynix(034730.KS)", "clarify", None),
+    ("Analyze US DEPOSITORY SHARES(BPRH)", "clarify", None),
+    ("Please analyze US DEPOSITORY SHARES, Inc.(BPRH) in depth", "clarify", None),
+    ("Analyze US DS(BPRP)", "clarify", None),
+    ("Analyze BPRH", "confirm", "BPRH"),
+    ("Analyze Samsung SDI(006400.KS)", "confirm", "006400.KS"),
     ("不要分析 SK Hynix", "maintain", None),
     ("分析长电", "confirm", "600900"),
     ("分析长电科技(600900.SH)", "clarify", None),

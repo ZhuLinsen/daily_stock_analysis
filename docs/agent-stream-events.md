@@ -110,6 +110,10 @@ This applies to both streaming and non-streaming chat through their shared
 object-decision code. Separate mentions and codes outside the name retain their
 normal checks: `长电科技(600900.SH)` still requires clarification, and a shared
 name such as `中芯国际` still needs an unambiguous code.
+For English requests such as `Analyze US DEPOSITORY SHARES(BPRH)`, the
+catalogue ticker `USBPRH` cannot validate `BPRH` by dropping its first two
+letters. Chat asks for clarification and preserves the active stock.
+An explicit `Analyze BPRH` still selects `BPRH`.
 The change does not add response fields, SSE event types or report formatting.
 
 ## Acceptance And Session State
