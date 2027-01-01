@@ -52,6 +52,7 @@ def _markdown_to_image_playwright(
     markdown_text: str,
     structured_payload: Optional[Mapping[str, Any]] = None,
     branding: Optional[ShareImageBranding] = None,
+    report_language: Optional[str] = None,
 ) -> Optional[bytes]:
     """Convert a share-poster HTML document to PNG with Playwright Chromium."""
     playwright_command = _resolve_playwright_command()
@@ -71,6 +72,7 @@ def _markdown_to_image_playwright(
                 markdown_text,
                 structured_payload=structured_payload,
                 branding=branding,
+                report_language=report_language,
             ),
             encoding="utf-8",
         )
@@ -110,6 +112,7 @@ def _markdown_to_image_m2f(
     markdown_text: str,
     structured_payload: Optional[Mapping[str, Any]] = None,
     branding: Optional[ShareImageBranding] = None,
+    report_language: Optional[str] = None,
 ) -> Optional[bytes]:
     """Convert Markdown to PNG via markdown-to-file (m2f) CLI. Better emoji support (Issue #455)."""
     m2f_command = shutil.which("m2f")
@@ -132,6 +135,7 @@ def _markdown_to_image_m2f(
                     markdown_text,
                     structured_payload=structured_payload,
                     branding=branding,
+                    report_language=report_language,
                 )
             )
 
@@ -170,6 +174,7 @@ def _markdown_to_image_wkhtml(
     markdown_text: str,
     structured_payload: Optional[Mapping[str, Any]] = None,
     branding: Optional[ShareImageBranding] = None,
+    report_language: Optional[str] = None,
 ) -> Optional[bytes]:
     """Convert Markdown to PNG via imgkit/wkhtmltoimage."""
     try:
@@ -183,6 +188,7 @@ def _markdown_to_image_wkhtml(
             markdown_text,
             structured_payload=structured_payload,
             branding=branding,
+            report_language=report_language,
         )
         options = {
             "format": "png",
@@ -212,6 +218,7 @@ def markdown_to_image(
     markdown_text: str,
     max_chars: int = 15000,
     structured_payload: Optional[Mapping[str, Any]] = None,
+    report_language: Optional[str] = None,
 ) -> Optional[bytes]:
     """
     Convert Markdown to PNG image bytes.
@@ -228,6 +235,8 @@ def markdown_to_image(
             (avoids huge images). Default 15000.
         structured_payload: Optional stock-analysis or market-review JSON. Exact
             structured fields take precedence over Markdown extraction.
+        report_language: Optional explicit report language (zh/en/ko) overriding
+            payload and Markdown inference when provided.
 
     Returns:
         PNG bytes, or None if conversion fails or dependencies unavailable.
@@ -251,7 +260,22 @@ def markdown_to_image(
         branding = share_image_branding_from_config(object())
 
     if engine == "markdown-to-file":
-        return _markdown_to_image_m2f(markdown_text, structured_payload, branding)
+        return _markdown_to_image_m2f(
+            markdown_text,
+            structured_payload,
+            branding,
+            report_language=report_language,
+        )
     if engine == "playwright":
-        return _markdown_to_image_playwright(markdown_text, structured_payload, branding)
-    return _markdown_to_image_wkhtml(markdown_text, structured_payload, branding)
+        return _markdown_to_image_playwright(
+            markdown_text,
+            structured_payload,
+            branding,
+            report_language=report_language,
+        )
+    return _markdown_to_image_wkhtml(
+        markdown_text,
+        structured_payload,
+        branding,
+        report_language=report_language,
+    )

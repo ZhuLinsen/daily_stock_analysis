@@ -122,7 +122,7 @@ Default Actions workflows intentionally do not auto-map `MARKDOWN_TO_IMAGE_CHANN
 When `MARKDOWN_TO_IMAGE_CHANNELS` is configured, stock reports, combined digests, and market reviews render a 1,080px-wide mobile poster card using the same routing subset:
 
 - Single-stock reports render Conclusion -> Levels -> Technicals -> Risks -> Position cards; market reviews render Signals -> Indices -> Breadth -> Sectors -> Capital Flows -> Watchlist Focus -> Strategy -> Risks; multi-stock reports use a combined layout.
-- Custom Xiaohongshu badge settings use `SHARE_IMAGE_XIAOHONGSHU_*` (when empty, defaults to bundled QR and `@霸天土小豆` without exposing numeric IDs or requiring external image hosts).
+- Custom Xiaohongshu badge settings use `SHARE_IMAGE_XIAOHONGSHU_*` (when all are empty, the bundled QR and `@霸天土小豆` render on Chinese `zh` posters only and are omitted on `en`/`ko`; explicit custom settings apply to all report languages, without exposing numeric IDs or requiring external image hosts).
 - Only report-native 0–100 scores, 8-state actions, and `battle_plan.sniper_points` appear on level cards; `wkhtmltoimage`, `markdown-to-file`, and `playwright` share the identical poster HTML (`MD2IMG_ENGINE`, `MARKDOWN_TO_IMAGE_MAX_CHARS`; Playwright requires `npx playwright install chromium`). See `docs/share-images.md` for field mapping details.
 
 ## CLI Diagnostics

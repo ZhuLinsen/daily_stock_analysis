@@ -616,16 +616,21 @@ class NotificationService(
         )
 
     @staticmethod
-    def _supports_viewmodel_kwarg(fn: Any) -> bool:
-        """Return True only when callable explicitly accepts a ``viewmodel`` parameter."""
+    def _supports_explicit_kwarg(fn: Any, kwarg_name: str) -> bool:
+        """Return True only when callable explicitly accepts ``kwarg_name``."""
         try:
-            param = inspect.signature(fn).parameters.get("viewmodel")
+            param = inspect.signature(fn).parameters.get(kwarg_name)
         except (TypeError, ValueError):
             return False
         return param is not None and param.kind in (
             inspect.Parameter.POSITIONAL_OR_KEYWORD,
             inspect.Parameter.KEYWORD_ONLY,
         )
+
+    @classmethod
+    def _supports_viewmodel_kwarg(cls, fn: Any) -> bool:
+        """Return True only when callable explicitly accepts a ``viewmodel`` parameter."""
+        return cls._supports_explicit_kwarg(fn, "viewmodel")
 
     @staticmethod
     def detect_configured_channels(config: Config) -> List[NotificationChannel]:
@@ -3000,6 +3005,7 @@ class NotificationService(
         cooldown_key: Optional[str] = None,
         structured_payload: Optional[Dict[str, Any]] = None,
         viewmodel: Optional[Any] = None,
+        report_language: Optional[str] = None,
     ) -> NotificationDispatchResult:
         """
         Send a notification and return per-channel diagnostics.
@@ -3121,10 +3127,13 @@ class NotificationService(
         }
         if channels_needing_image:
             from src.md2img import markdown_to_image
+            # Routing selects recipients, not the language of caller-supplied Markdown.
+            # The renderer resolves explicit language, payload, then document text.
             image_bytes = markdown_to_image(
                 content,
                 max_chars=self._markdown_to_image_max_chars,
                 structured_payload=structured_payload,
+                report_language=report_language,
             )
             if image_bytes:
                 logger.info("Markdown converted to image, sending image to %s",
@@ -3231,6 +3240,7 @@ class NotificationService(
         cooldown_key: Optional[str] = None,
         structured_payload: Optional[Dict[str, Any]] = None,
         viewmodel: Optional[Any] = None,
+        report_language: Optional[str] = None,
     ) -> bool:
         """
         统一发送接口 - 向所有已配置的渠道发送。
@@ -3249,6 +3259,10 @@ class NotificationService(
         }
         if viewmodel is not None and self._supports_viewmodel_kwarg(self.send_with_results):
             dispatch_kwargs["viewmodel"] = viewmodel
+        if report_language is not None and self._supports_explicit_kwarg(
+            self.send_with_results, "report_language"
+        ):
+            dispatch_kwargs["report_language"] = report_language
         result = self.send_with_results(content, **dispatch_kwargs)
         return bool(result.success)
 
@@ -3409,7 +3423,7 @@ def send_daily_report(results: List[AnalysisResult]) -> bool:
     service.save_report_to_file(report)
 
     # 推送到配置的渠道（自动识别）
-    return service.send(report)
+    return service.send(report, report_language=service._get_report_language(results))
 
 
 if __name__ == "__main__":
@@ -3472,7 +3486,7 @@ if __name__ == "__main__":
     # 推送测试
     if service.is_available():
         print(f"\n=== 推送测试（{service.get_channel_names()}）===")
-        success = service.send(report)
+        success = service.send(report, report_language=service._get_report_language(test_results))
         print(f"推送结果: {'成功' if success else '失败'}")
     else:
         print("\n通知渠道未配置，跳过推送测试")
