@@ -68,6 +68,7 @@ def run_backtest(
             analysis_date_from=request.analysis_date_from,
             analysis_date_to=request.analysis_date_to,
             limit=request.limit,
+            include_benchmark=request.include_benchmark,
         )
         return BacktestRunResponse(**stats)
     except ValueError as exc:

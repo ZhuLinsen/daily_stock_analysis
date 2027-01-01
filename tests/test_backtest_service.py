@@ -4085,6 +4085,332 @@ class BacktestServiceTestCase(unittest.TestCase):
                 self.assertEqual(saved_after_replace, 0)
             finally:
                 file_db._engine.dispose()
+    def test_benchmark_metrics_in_stored_and_dynamic_summary(self) -> None:
+        from api.v1.schemas.backtest import PerformanceMetrics
+
+        with self.db.get_session() as session:
+            session.add_all([
+                StockDaily(code="sh000300", date=date(2024, 1, 1), open=200.0, high=201.0, low=199.0, close=200.0),
+                StockDaily(code="sh000300", date=date(2024, 1, 2), open=200.0, high=203.0, low=199.0, close=202.0),
+                StockDaily(code="sh000300", date=date(2024, 1, 3), open=202.0, high=205.0, low=201.0, close=204.0),
+                StockDaily(code="sh000300", date=date(2024, 1, 4), open=204.0, high=207.0, low=203.0, close=206.0),
+            ])
+            session.commit()
+
+        service = BacktestService(self.db)
+        with patch.object(service, "_fill_benchmark_data") as fill:
+            stats = service.run_backtest(
+                code="600519",
+                force=True,
+                eval_window_days=3,
+                min_age_days=0,
+                limit=10,
+                include_benchmark=True,
+            )
+        self.assertEqual(stats["completed"], 1)
+        fill.assert_called_once()
+
+        summary = service.get_summary(scope="overall", code=None, eval_window_days=3)
+        assert summary is not None
+        benchmark = summary["benchmark"]
+        self.assertEqual(benchmark["status"], "ok")
+        self.assertEqual(benchmark["symbols"], ["sh000300"])
+        self.assertAlmostEqual(benchmark["avg_benchmark_return_pct"], 3.0)
+        self.assertAlmostEqual(benchmark["avg_excess_return_pct"], 7.0)
+        validated = PerformanceMetrics(**summary)
+        self.assertEqual(validated.benchmark["status"], "ok")
+
+        dated = service.get_summary(
+            scope="overall",
+            code=None,
+            eval_window_days=3,
+            analysis_date_from=date(2024, 1, 1),
+            analysis_date_to=date(2024, 1, 1),
+        )
+        assert dated is not None
+        self.assertEqual(dated["benchmark"]["status"], "ok")
+        self.assertAlmostEqual(dated["benchmark"]["avg_excess_return_pct"], 7.0)
+
+        with patch.object(service, "_fill_benchmark_data") as fill_default:
+            service.run_backtest(
+                code="600519",
+                force=True,
+                eval_window_days=3,
+                min_age_days=0,
+                limit=10,
+            )
+        fill_default.assert_not_called()
+
+    def test_include_benchmark_real_fill_path_avoids_detached_orm_access(self) -> None:
+        with self.db.get_session() as session:
+            session.add_all([
+                StockDaily(code="sh000300", date=date(2024, 1, 1), open=200.0, high=201.0, low=199.0, close=200.0),
+                StockDaily(code="sh000300", date=date(2024, 1, 2), open=200.0, high=203.0, low=199.0, close=202.0),
+                StockDaily(code="sh000300", date=date(2024, 1, 3), open=202.0, high=205.0, low=201.0, close=204.0),
+                StockDaily(code="sh000300", date=date(2024, 1, 4), open=204.0, high=207.0, low=203.0, close=206.0),
+            ])
+            session.commit()
+
+        service = BacktestService(self.db)
+        stats = service.run_backtest(
+            code="600519",
+            force=True,
+            eval_window_days=3,
+            min_age_days=0,
+            limit=10,
+            include_benchmark=True,
+        )
+
+        self.assertEqual(stats["completed"], 1)
+        summary = service.get_summary(scope="overall", code=None, eval_window_days=3)
+        assert summary is not None
+        self.assertEqual(summary["benchmark"]["status"], "ok")
+        self.assertAlmostEqual(summary["benchmark"]["avg_excess_return_pct"], 7.0)
+
+    def test_existing_legacy_summaries_refresh_benchmark_without_force(self) -> None:
+        self._seed_analysis(
+            query_id="q_shared_benchmark",
+            code="000001",
+            analysis_date=date(2024, 1, 1),
+            created_at=datetime(2024, 1, 1, 0, 0, 0),
+            operation_advice="买入",
+            trend_prediction="看多",
+            start_close=50.0,
+            forward_bars=[
+                StockDaily(code="000001", date=date(2024, 1, 2), open=51.0, high=52.0, low=50.0, close=51.0),
+                StockDaily(code="000001", date=date(2024, 1, 3), open=51.0, high=53.0, low=50.0, close=52.0),
+                StockDaily(code="000001", date=date(2024, 1, 4), open=52.0, high=54.0, low=51.0, close=53.0),
+            ],
+            phase="premarket",
+        )
+        service = BacktestService(self.db)
+        service.run_backtest(force=True, eval_window_days=3, min_age_days=0, limit=20)
+
+        # Simulate pre-feature summaries persisted before benchmark existed.
+        with self.db.get_session() as session:
+            for row in session.query(BacktestSummary).all():
+                diagnostics = json.loads(row.diagnostics_json) if row.diagnostics_json else {}
+                diagnostics.pop("benchmark", None)
+                row.diagnostics_json = json.dumps(diagnostics)
+            session.add_all([
+                StockDaily(code="sh000300", date=date(2024, 1, 1), open=200.0, high=201.0, low=199.0, close=200.0),
+                StockDaily(code="sh000300", date=date(2024, 1, 2), open=200.0, high=203.0, low=199.0, close=202.0),
+                StockDaily(code="sh000300", date=date(2024, 1, 3), open=202.0, high=205.0, low=201.0, close=204.0),
+                StockDaily(code="sh000300", date=date(2024, 1, 4), open=204.0, high=207.0, low=203.0, close=206.0),
+            ])
+            session.commit()
+
+        stats = service.run_backtest(
+            code=None,
+            force=False,
+            eval_window_days=3,
+            min_age_days=0,
+            limit=20,
+            include_benchmark=True,
+        )
+
+        self.assertEqual(stats["processed"], 0)
+        self.assertEqual(stats["saved"], 0)
+        overall = service.get_summary(scope="overall", code=None, eval_window_days=3)
+        stock_a = service.get_summary(scope="stock", code="600519", eval_window_days=3)
+        stock_b = service.get_summary(scope="stock", code="000001", eval_window_days=3)
+        for summary in (overall, stock_a, stock_b):
+            assert summary is not None
+            self.assertEqual(summary["benchmark"]["status"], "ok")
+            self.assertEqual(summary["benchmark"]["symbols"], ["sh000300"])
+        assert overall is not None
+        self.assertAlmostEqual(overall["benchmark"]["avg_benchmark_return_pct"], 3.0)
+
+    def test_suspension_aligns_benchmark_to_stock_end_date(self) -> None:
+        self._seed_analysis(
+            query_id="q_suspension",
+            code="601318",
+            analysis_date=date(2024, 1, 4),
+            created_at=datetime(2024, 1, 4, 0, 0, 0),
+            operation_advice="买入",
+            trend_prediction="看多",
+            start_close=100.0,
+            forward_bars=[
+                StockDaily(code="601318", date=date(2024, 1, 8), open=104.0, high=105.0, low=103.0, close=104.0),
+            ],
+            phase="postmarket",
+        )
+        with self.db.get_session() as session:
+            session.add_all([
+                StockDaily(code="sh000300", date=date(2024, 1, 4), open=100.0, high=101.0, low=99.0, close=100.0),
+                StockDaily(code="sh000300", date=date(2024, 1, 5), open=95.0, high=96.0, low=94.0, close=95.0),
+                StockDaily(code="sh000300", date=date(2024, 1, 8), open=110.0, high=111.0, low=109.0, close=110.0),
+            ])
+            session.commit()
+
+        service = BacktestService(self.db)
+        stats = service.run_backtest(
+            code="601318",
+            force=True,
+            eval_window_days=1,
+            min_age_days=0,
+            limit=10,
+            include_benchmark=True,
+        )
+        self.assertEqual(stats["completed"], 1)
+        summary = service.get_summary(scope="stock", code="601318", eval_window_days=1)
+        assert summary is not None
+        self.assertEqual(summary["benchmark"]["status"], "ok")
+        self.assertAlmostEqual(summary["benchmark"]["avg_benchmark_return_pct"], 10.0)
+        self.assertAlmostEqual(summary["benchmark"]["avg_excess_return_pct"], -6.0)
+
+    def test_other_window_summary_refreshes_after_shared_benchmark(self) -> None:
+        service = BacktestService(self.db)
+        for window in (1, 2):
+            service.run_backtest(force=True, eval_window_days=window, min_age_days=0, limit=20)
+        summary_2d = service.get_summary(scope="overall", code=None, eval_window_days=2)
+        assert summary_2d is not None
+        self.assertEqual(summary_2d["benchmark"]["status"], "unavailable")
+
+        with self.db.get_session() as session:
+            session.add_all([
+                StockDaily(code="sh000300", date=date(2024, 1, 1), open=200.0, high=201.0, low=199.0, close=200.0),
+                StockDaily(code="sh000300", date=date(2024, 1, 2), open=200.0, high=203.0, low=199.0, close=202.0),
+                StockDaily(code="sh000300", date=date(2024, 1, 3), open=202.0, high=205.0, low=201.0, close=204.0),
+                StockDaily(code="sh000300", date=date(2024, 1, 4), open=204.0, high=207.0, low=203.0, close=206.0),
+            ])
+            session.commit()
+
+        stats = service.run_backtest(
+            code=None,
+            force=False,
+            eval_window_days=2,
+            min_age_days=0,
+            limit=20,
+            include_benchmark=True,
+        )
+        self.assertEqual(stats["processed"], 0)
+        refreshed = service.get_summary(scope="overall", code=None, eval_window_days=2)
+        stock_refreshed = service.get_summary(scope="stock", code="600519", eval_window_days=2)
+        for summary in (refreshed, stock_refreshed):
+            assert summary is not None
+            self.assertEqual(summary["benchmark"]["status"], "ok")
+        assert refreshed is not None
+        self.assertAlmostEqual(refreshed["benchmark"]["avg_benchmark_return_pct"], 2.0)
+
+    def _seed_suspension_case(self) -> None:
+        self._seed_analysis(
+            query_id="q_suspension_regression",
+            code="601318",
+            analysis_date=date(2024, 1, 4),
+            created_at=datetime(2024, 1, 4, 0, 0, 0),
+            operation_advice="买入",
+            trend_prediction="看多",
+            start_close=100.0,
+            forward_bars=[
+                StockDaily(code="601318", date=date(2024, 1, 8), open=104.0, high=105.0, low=103.0, close=104.0),
+            ],
+            phase="postmarket",
+        )
+        with self.db.get_session() as session:
+            session.add_all([
+                StockDaily(code="sh000300", date=date(2024, 1, 4), open=100.0, high=101.0, low=99.0, close=100.0),
+                StockDaily(code="sh000300", date=date(2024, 1, 5), open=95.0, high=96.0, low=94.0, close=95.0),
+                StockDaily(code="sh000300", date=date(2024, 1, 8), open=110.0, high=111.0, low=109.0, close=110.0),
+            ])
+            session.commit()
+
+    def test_stored_eval_end_date_survives_missing_stock_bar(self) -> None:
+        self._seed_suspension_case()
+        service = BacktestService(self.db)
+        service.run_backtest(
+            code="601318",
+            force=True,
+            eval_window_days=1,
+            min_age_days=0,
+            limit=10,
+            include_benchmark=True,
+        )
+        with self.db.get_session() as session:
+            session.query(StockDaily).filter(
+                StockDaily.code == "601318",
+                StockDaily.date == date(2024, 1, 8),
+            ).delete()
+            session.commit()
+
+        dated = service.get_summary(
+            scope="overall",
+            code=None,
+            eval_window_days=1,
+            analysis_date_from=date(2024, 1, 4),
+            analysis_date_to=date(2024, 1, 4),
+        )
+        assert dated is not None
+        self.assertEqual(dated["benchmark"]["status"], "ok")
+        self.assertAlmostEqual(dated["benchmark"]["avg_benchmark_return_pct"], 10.0)
+        self.assertAlmostEqual(dated["benchmark"]["avg_excess_return_pct"], -6.0)
+
+    def test_zero_benchmark_end_close_excluded_from_metrics(self) -> None:
+        self._seed_suspension_case()
+        with self.db.get_session() as session:
+            row = session.query(StockDaily).filter(
+                StockDaily.code == "sh000300",
+                StockDaily.date == date(2024, 1, 8),
+            ).one()
+            row.close = 0.0
+            session.commit()
+
+        service = BacktestService(self.db)
+        service.run_backtest(
+            code="601318",
+            force=True,
+            eval_window_days=1,
+            min_age_days=0,
+            limit=10,
+            include_benchmark=True,
+        )
+        summary = service.get_summary(scope="stock", code="601318", eval_window_days=1)
+        assert summary is not None
+        self.assertEqual(summary["benchmark"]["status"], "unavailable")
+        self.assertIsNone(summary["benchmark"]["avg_benchmark_return_pct"])
+        self.assertIsNone(summary["benchmark"]["avg_excess_return_pct"])
+
+    def test_revised_benchmark_refreshes_stored_and_dynamic_summaries(self) -> None:
+        self._seed_suspension_case()
+        service = BacktestService(self.db)
+        service.run_backtest(
+            code="601318",
+            force=True,
+            eval_window_days=1,
+            min_age_days=0,
+            limit=10,
+            include_benchmark=True,
+        )
+        with self.db.get_session() as session:
+            row = session.query(StockDaily).filter(
+                StockDaily.code == "sh000300",
+                StockDaily.date == date(2024, 1, 8),
+            ).one()
+            row.close = 108.0
+            session.commit()
+
+        stats = service.run_backtest(
+            code="601318",
+            force=False,
+            eval_window_days=1,
+            min_age_days=0,
+            limit=10,
+            include_benchmark=True,
+        )
+        self.assertEqual(stats["processed"], 0)
+        stored = service.get_summary(scope="overall", code=None, eval_window_days=1)
+        dynamic = service.get_summary(
+            scope="overall",
+            code=None,
+            eval_window_days=1,
+            analysis_date_from=date(2024, 1, 4),
+            analysis_date_to=date(2024, 1, 4),
+        )
+        assert stored is not None and dynamic is not None
+        self.assertAlmostEqual(stored["benchmark"]["avg_benchmark_return_pct"], 8.0)
+        self.assertAlmostEqual(stored["benchmark"]["avg_excess_return_pct"], -4.0)
+        self.assertAlmostEqual(dynamic["benchmark"]["avg_benchmark_return_pct"], 8.0)
+        self.assertAlmostEqual(dynamic["benchmark"]["avg_excess_return_pct"], -4.0)
 
 
 if __name__ == "__main__":

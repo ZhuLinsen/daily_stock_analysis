@@ -21,6 +21,11 @@ from src.repositories.backtest_repo import BacktestRepository
 from src.repositories.stock_repo import StockRepository
 from src.schemas.decision_action import build_action_fields
 from src.schemas.decision_scale import extract_decision_guardrail_reason
+from src.services.backtest_benchmark import (
+    build_benchmark_metrics,
+    resolve_benchmark_for_code,
+    resolve_benchmark_window_dates,
+)
 from src.services.stock_code_utils import (
     normalize_code as normalize_backtest_code,
     resolve_daily_stock_identity,
@@ -30,7 +35,7 @@ from src.services.stock_code_utils import (
 from src.services.stock_list_parser import AnalysisTarget
 from src.services.stock_daily_start_resolver import resolve_stock_daily_start
 from src.services.stock_daily_window_resolver import resolve_stock_daily_window
-from src.storage import BacktestResult, BacktestSummary, DatabaseManager
+from src.storage import AnalysisHistory, BacktestResult, BacktestSummary, DatabaseManager
 from src.utils.data_processing import parse_json_field
 
 logger = logging.getLogger(__name__)
@@ -56,6 +61,7 @@ class BacktestService:
         analysis_date_from: Optional[date] = None,
         analysis_date_to: Optional[date] = None,
         limit: int = 200,
+        include_benchmark: bool = False,
     ) -> Dict[str, Any]:
         config = get_config()
 
@@ -220,12 +226,21 @@ class BacktestService:
                 else:
                     errors += 1
 
+                result_window_days = int(evaluation.get("eval_window_days") or eval_window_days)
+                eval_start_date = daily_window.start_bar.date
+                eval_end_date = (
+                    daily_window.forward_bars[result_window_days - 1].date
+                    if len(daily_window.forward_bars) >= result_window_days
+                    else None
+                )
                 results_to_save.append(
                     BacktestResult(
                         analysis_history_id=analysis.id,
                         code=analysis.code,
                         analysis_date=analysis_date,
-                        eval_window_days=int(evaluation.get("eval_window_days") or eval_window_days),
+                        eval_start_date=eval_start_date,
+                        eval_end_date=eval_end_date,
+                        eval_window_days=result_window_days,
                         engine_version=str(evaluation.get("engine_version") or engine_version),
                         eval_status=str(evaluation.get("eval_status") or "error"),
                         evaluated_at=datetime.now(),
@@ -277,6 +292,30 @@ class BacktestService:
                 expected_snapshots=expected_snapshots,
             )
 
+        benchmark_records: List[Dict[str, Any]] = []
+        benchmark_refresh_required = False
+        benchmark_full_refresh = False
+        if include_benchmark:
+            benchmark_records = self._load_benchmark_records(
+                code=None,
+                eval_window_days=int(eval_window_days),
+                engine_version=str(engine_version),
+            )
+            benchmark_fetched = self._fill_benchmark_data(
+                benchmark_records,
+                eval_window_days=int(eval_window_days),
+            )
+            has_local_benchmark_data = self._records_have_local_benchmark_data(benchmark_records)
+            summaries_missing_benchmark = self._summaries_missing_benchmark(
+                eval_window_days=int(eval_window_days),
+                engine_version=str(engine_version),
+                has_local_benchmark_data=has_local_benchmark_data,
+            )
+            benchmark_full_refresh = bool(benchmark_records) and (
+                benchmark_fetched or summaries_missing_benchmark or has_local_benchmark_data
+            )
+            benchmark_refresh_required = benchmark_full_refresh or bool(saved)
+
         has_matching_analysis = False
         aligned_existing_result_dates = 0
         aligned_codes: set[str] = set()
@@ -292,15 +331,22 @@ class BacktestService:
                 aligned_codes_out=aligned_codes,
             )
 
-        if saved or aligned_existing_result_dates:
+        if saved or aligned_existing_result_dates or benchmark_refresh_required:
             summary_codes = set(touched_codes) | aligned_codes
             if aligned_existing_result_dates and query_code:
                 summary_codes.add(query_code)
-            self._recompute_summaries(
-                touched_codes=sorted(summary_codes),
-                eval_window_days=int(eval_window_days),
-                engine_version=str(engine_version),
-            )
+            if benchmark_full_refresh:
+                summary_codes.update(
+                    str(record.get("code"))
+                    for record in benchmark_records
+                    if record.get("code")
+                )
+            if summary_codes or saved or aligned_existing_result_dates:
+                self._recompute_summaries(
+                    touched_codes=sorted(summary_codes),
+                    eval_window_days=int(eval_window_days),
+                    engine_version=str(engine_version),
+                )
         if not force and processed == 0:
             has_matching_analysis = self._has_matching_analysis_for_run(
                 code=query_code,
@@ -817,7 +863,7 @@ class BacktestService:
                 ]
                 phase_counts = self._phase_counts_from_contexts([snapshot for _, snapshot in filtered_pairs])
                 filtered_rows = [row for row, _ in filtered_pairs]
-                return self._build_dynamic_summary(
+                summary = self._build_dynamic_summary(
                     rows=filtered_rows,
                     scope=scope,
                     code=lookup_code,
@@ -827,14 +873,35 @@ class BacktestService:
                     phase_breakdown=phase_counts["phase_breakdown"],
                     raw_phase_counts=phase_counts["raw_phase_counts"],
                 )
-            rows = self.repo.list_results(
+                filtered_snapshots = {
+                    row.analysis_history_id: snapshot for row, snapshot in filtered_pairs
+                }
+                summary["benchmark"] = build_benchmark_metrics(
+                    filtered_rows,
+                    getattr(self, "stock_repo", None),
+                    snapshots_by_history_id=filtered_snapshots,
+                )
+                return summary
+            pairs = self.repo.list_results_with_context(
                 code=code,
                 eval_window_days=ew,
                 engine_version=engine_version,
                 analysis_date_from=analysis_date_from,
                 analysis_date_to=analysis_date_to,
             )
-            return self._build_dynamic_summary(
+            if isinstance(pairs, list):
+                rows = [row for row, _ in pairs]
+                snapshots = {row.analysis_history_id: snapshot for row, snapshot in pairs}
+            else:
+                rows = self.repo.list_results(
+                    code=code,
+                    eval_window_days=ew,
+                    engine_version=engine_version,
+                    analysis_date_from=analysis_date_from,
+                    analysis_date_to=analysis_date_to,
+                )
+                snapshots = {}
+            summary = self._build_dynamic_summary(
                 rows=rows,
                 scope=scope,
                 code=lookup_code,
@@ -842,6 +909,12 @@ class BacktestService:
                 engine_version=engine_version,
                 max_rows=self.MAX_DYNAMIC_SUMMARY_ROWS,
             )
+            summary["benchmark"] = build_benchmark_metrics(
+                rows,
+                getattr(self, "stock_repo", None),
+                snapshots_by_history_id=snapshots,
+            )
+            return summary
 
         summary = self.repo.get_summary(
             scope=scope,
@@ -1084,23 +1157,208 @@ class BacktestService:
         except Exception as exc:
             logger.warning(f"Failed to backfill daily data ({refill_code}): {exc}")
 
+    @staticmethod
+    def _record_value(record: Any, key: str) -> Any:
+        if isinstance(record, dict):
+            return record.get(key)
+        return getattr(record, key, None)
+
+    def _load_benchmark_records(
+        self,
+        *,
+        code: Optional[str],
+        eval_window_days: int,
+        engine_version: str,
+    ) -> List[Dict[str, Any]]:
+        """Load completed result records with resolved evaluation start dates."""
+        pairs = self.repo.list_results_with_context(
+            code=code,
+            eval_window_days=eval_window_days,
+            engine_version=engine_version,
+        )
+        records: List[Dict[str, Any]] = []
+        for row, snapshot in pairs:
+            if (row.eval_status or "") != "completed":
+                continue
+            start_date = getattr(row, "eval_start_date", None)
+            end_date = getattr(row, "eval_end_date", None)
+            if start_date is None or end_date is None:
+                resolved_start, resolved_end = resolve_benchmark_window_dates(
+                    code=row.code,
+                    analysis_date=row.analysis_date,
+                    engine_version=row.engine_version,
+                    context_snapshot=snapshot,
+                    eval_window_days=int(row.eval_window_days or 0),
+                    stock_repo=getattr(self, "stock_repo", None),
+                )
+                start_date = start_date or resolved_start
+                end_date = end_date or resolved_end
+            records.append({
+                "code": row.code,
+                "analysis_date": row.analysis_date,
+                "start_date": start_date,
+                "end_date": end_date,
+                "eval_window_days": row.eval_window_days,
+                "simulated_return_pct": row.simulated_return_pct,
+                "eval_status": row.eval_status,
+                "analysis_history_id": row.analysis_history_id,
+            })
+        return records
+
+    def _records_have_local_benchmark_data(self, records: List[Any]) -> bool:
+        stock_repo = getattr(self, "stock_repo", None)
+        if stock_repo is None:
+            return False
+        for record in records:
+            if (self._record_value(record, "eval_status") or "") != "completed":
+                continue
+            benchmark = resolve_benchmark_for_code(self._record_value(record, "code"))
+            if benchmark is None:
+                continue
+            symbol = benchmark["symbol"]
+            start_date = self._record_value(record, "start_date") or self._record_value(record, "analysis_date")
+            if start_date is None:
+                continue
+            end_date = self._record_value(record, "end_date")
+            if end_date is None:
+                continue
+            try:
+                start_bar = stock_repo.get_daily_on_date(code=symbol, target_date=start_date)
+                if start_bar is None:
+                    continue
+                if stock_repo.get_daily_on_date(code=symbol, target_date=end_date) is not None:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _summaries_missing_benchmark(
+        self,
+        *,
+        eval_window_days: int,
+        engine_version: str,
+        has_local_benchmark_data: bool = False,
+    ) -> bool:
+        with self.db.get_session() as session:
+            rows = session.execute(
+                select(BacktestSummary.diagnostics_json).where(
+                    and_(
+                        BacktestSummary.eval_window_days == eval_window_days,
+                        BacktestSummary.engine_version == engine_version,
+                    )
+                )
+            ).scalars().all()
+        if not rows:
+            return True
+        for raw in rows:
+            try:
+                diagnostics = json.loads(raw) if raw else {}
+            except (TypeError, ValueError):
+                return True
+            benchmark = diagnostics.get("benchmark") if isinstance(diagnostics, dict) else None
+            if not isinstance(benchmark, dict):
+                return True
+            if has_local_benchmark_data and benchmark.get("status") != "ok":
+                return True
+        return False
+
+    def _fill_benchmark_data(self, records: List[Any], *, eval_window_days: int) -> bool:
+        """Best-effort fetch of missing benchmark index bars for evaluated rows."""
+        ranges: Dict[str, List[date]] = {}
+        for record in records:
+            if (self._record_value(record, "eval_status") or "") != "completed":
+                continue
+            start_date = self._record_value(record, "start_date") or self._record_value(record, "analysis_date")
+            if start_date is None:
+                continue
+            end_date = self._record_value(record, "end_date")
+            if end_date is None:
+                continue
+            benchmark = resolve_benchmark_for_code(self._record_value(record, "code"))
+            if benchmark is None:
+                continue
+            bounds = ranges.setdefault(benchmark["symbol"], [start_date, end_date])
+            bounds[0] = min(bounds[0], start_date)
+            bounds[1] = max(bounds[1], end_date)
+
+        stock_repo = getattr(self, "stock_repo", None)
+        saved_any = False
+        for symbol, (start_date, end_date) in ranges.items():
+            if stock_repo is not None:
+                missing_local = False
+                for record in records:
+                    if (self._record_value(record, "eval_status") or "") != "completed":
+                        continue
+                    benchmark = resolve_benchmark_for_code(self._record_value(record, "code"))
+                    if benchmark is None or benchmark["symbol"] != symbol:
+                        continue
+                    record_start = self._record_value(record, "start_date") or self._record_value(record, "analysis_date")
+                    if record_start is None:
+                        continue
+                    record_end = self._record_value(record, "end_date")
+                    if record_end is None:
+                        continue
+                    try:
+                        start_bar = stock_repo.get_daily_on_date(code=symbol, target_date=record_start)
+                        if start_bar is None:
+                            missing_local = True
+                            break
+                        end_bar = stock_repo.get_daily_on_date(code=symbol, target_date=record_end)
+                        if end_bar is None:
+                            missing_local = True
+                            break
+                    except Exception:
+                        missing_local = True
+                        break
+                if not missing_local:
+                    continue
+            fetch_end = end_date + timedelta(days=max(int(eval_window_days) * 2, 30))
+            try:
+                from data_provider.base import DataFetcherManager
+
+                manager = DataFetcherManager()
+                df, source = manager.get_daily_data(
+                    stock_code=symbol,
+                    start_date=start_date.strftime("%Y-%m-%d"),
+                    end_date=fetch_end.strftime("%Y-%m-%d"),
+                    days=max(int(eval_window_days) * 2, 30),
+                )
+                if df is None or df.empty:
+                    continue
+                self.db.save_daily_data(df, code=symbol, data_source=source)
+                saved_any = True
+            except Exception as exc:
+                logger.warning(f"Failed to backfill benchmark daily data ({symbol}): {exc}")
+        return saved_any
+
     def _recompute_summaries(self, *, touched_codes: List[str], eval_window_days: int, engine_version: str) -> None:
         with self.db.get_session() as session:
             # overall
-            overall_rows = session.execute(
-                select(BacktestResult).where(
+            overall_pairs = session.execute(
+                select(BacktestResult, AnalysisHistory.context_snapshot)
+                .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
+                .where(
                     and_(
                         BacktestResult.eval_window_days == eval_window_days,
                         BacktestResult.engine_version == engine_version,
                     )
                 )
-            ).scalars().all()
+            ).all()
+            overall_rows = [row for row, _ in overall_pairs]
+            overall_snapshots = {
+                row.analysis_history_id: snapshot for row, snapshot in overall_pairs
+            }
             overall_data = BacktestEngine.compute_summary(
                 results=overall_rows,
                 scope="overall",
                 code=OVERALL_SENTINEL_CODE,
                 eval_window_days=eval_window_days,
                 engine_version=engine_version,
+            )
+            overall_data["benchmark_metrics"] = build_benchmark_metrics(
+                overall_rows,
+                self.stock_repo,
+                snapshots_by_history_id=overall_snapshots,
             )
             overall_summary = self._build_summary_model(overall_data)
             self.repo.upsert_summary(overall_summary)
@@ -1111,15 +1369,19 @@ class BacktestService:
                     continue
 
                 code_conditions = BacktestRepository._build_code_conditions(BacktestResult.code, normalized_code)
-                rows = session.execute(
-                    select(BacktestResult).where(
+                pairs = session.execute(
+                    select(BacktestResult, AnalysisHistory.context_snapshot)
+                    .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
+                    .where(
                         and_(
                             *code_conditions,
                             BacktestResult.eval_window_days == eval_window_days,
                             BacktestResult.engine_version == engine_version,
                         )
                     )
-                ).scalars().all()
+                ).all()
+                rows = [row for row, _ in pairs]
+                snapshots = {row.analysis_history_id: snapshot for row, snapshot in pairs}
                 data = BacktestEngine.compute_summary(
                     results=rows,
                     scope="stock",
@@ -1127,11 +1389,19 @@ class BacktestService:
                     eval_window_days=eval_window_days,
                     engine_version=engine_version,
                 )
+                data["benchmark_metrics"] = build_benchmark_metrics(
+                    rows,
+                    self.stock_repo,
+                    snapshots_by_history_id=snapshots,
+                )
                 summary = self._build_summary_model(data)
                 self.repo.upsert_summary(summary)
 
     @staticmethod
     def _build_summary_model(summary_data: Dict[str, Any]) -> BacktestSummary:
+        diagnostics = dict(summary_data.get("diagnostics") or {})
+        if isinstance(summary_data.get("benchmark_metrics"), dict):
+            diagnostics["benchmark"] = summary_data["benchmark_metrics"]
         return BacktestSummary(
             scope=summary_data.get("scope"),
             code=summary_data.get("code"),
@@ -1156,7 +1426,7 @@ class BacktestService:
             ambiguous_rate=summary_data.get("ambiguous_rate"),
             avg_days_to_first_hit=summary_data.get("avg_days_to_first_hit"),
             advice_breakdown_json=json.dumps(summary_data.get("advice_breakdown") or {}, ensure_ascii=False),
-            diagnostics_json=json.dumps(summary_data.get("diagnostics") or {}, ensure_ascii=False),
+            diagnostics_json=json.dumps(diagnostics, ensure_ascii=False),
         )
 
     @staticmethod
@@ -1243,6 +1513,7 @@ class BacktestService:
         advice_breakdown = json.loads(row.advice_breakdown_json) if row.advice_breakdown_json else {}
         diagnostics = json.loads(row.diagnostics_json) if row.diagnostics_json else {}
         quant_metrics = diagnostics.get("quant_metrics") if isinstance(diagnostics, dict) else None
+        benchmark = diagnostics.get("benchmark") if isinstance(diagnostics, dict) else None
         return {
             "scope": row.scope,
             "code": None if row.code == OVERALL_SENTINEL_CODE else row.code,
@@ -1269,6 +1540,7 @@ class BacktestService:
             "advice_breakdown": advice_breakdown if isinstance(advice_breakdown, dict) else {},
             "diagnostics": diagnostics if isinstance(diagnostics, dict) else {},
             "quant_metrics": quant_metrics if isinstance(quant_metrics, dict) else None,
+            "benchmark": benchmark if isinstance(benchmark, dict) else None,
         }
 
     @staticmethod
