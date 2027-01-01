@@ -144,10 +144,19 @@ class PushoverSender:
                     return True
                 else:
                     errors = result.get('errors', ['unknown error'])
-                    logger.error(f"Pushover returned error: {errors}")
+                    logger.error(
+                        "Pushover returned error: %s",
+                        sanitize_webhook_log_text(
+                            api_url,
+                            errors,
+                            response=response,
+                            extra_secrets=(api_token, user_key),
+                            max_len=300,
+                        ),
+                    )
                     return False
             else:
-                logger.error(f"Pushover request failed: HTTP {response.status_code}")
+                logger.error("Pushover request failed: HTTP %s", response.status_code)
                 logger.debug(
                     "Response body: %s",
                     sanitize_webhook_log_text(
@@ -157,7 +166,16 @@ class PushoverSender:
                 return False
                 
         except Exception as e:
-            logger.error(f"Failed to send Pushover message: {e}")
+            logger.error(
+                "Failed to send Pushover message: %s",
+                sanitize_webhook_log_text(
+                    api_url,
+                    e,
+                    exc=e,
+                    extra_secrets=(api_token, user_key),
+                    max_len=300,
+                ),
+            )
             return False
     
     def _send_pushover_chunked(

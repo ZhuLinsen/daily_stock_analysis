@@ -41,6 +41,10 @@ daily_stock_analysis/
 
 ## GitHub Actions Configuration
 
+Use the `DSA_ENV_FILE` Actions secret for multiline dotenv settings. Nonempty individual settings take priority. A runner-provided `STOCK_LIST` also takes priority over the file. The workflow applies its defaults last and forces `SCHEDULE_ENABLED=false` and `RUN_IMMEDIATELY=true` so a pasted local schedule setting can neither hang nor silently skip the one-shot job. Use `${NAME}` to reference an earlier setting. Webhook body placeholders are preserved for the notification sender. A quoted multiline `LITELLM_CONFIG_YAML` in that secret is written to a runner temp file (never under `reports/` or `logs/`, removed when the step ends) regardless of where `LITELLM_CONFIG` points. Keep credentials out of Variables.
+
+Both `main.py` and `webui.py` prefer an explicit process port over `.env` values. When both `API_PORT` and `WEBUI_PORT` are set at the same layer, Docker Compose, the health check, `main.py`, `server.py`, and `webui.py` all prefer `API_PORT` over `WEBUI_PORT` (default `8000`), and the Compose `server` health check also follows an overridden `--port` in `command`. Running `python server.py` reads bind settings from the process environment only and still defaults to all interfaces; `python webui.py` defaults to loopback; desktop settings retain the bind address.
+
 ### 1. Fork this Repository
 
 Click the `Fork` button in the upper right corner.
@@ -405,7 +409,7 @@ A Flex Web Service token can only download pre-configured Flex reports; it canno
 | `ENABLE_CHIP_DISTRIBUTION` | Enable chip distribution analysis. Run Status shows provider permissions, connection failures, cooldowns, missing configuration and incomplete data. Two consecutive connection failures pause that source for 60 seconds while alternatives remain available. When the analysis has a target trading day, missing or mismatched chip dates trigger a fallback to another source. If no date matches, the analysis continues without chip data. Agent tools reuse a successful prefetch for the same symbol and trading day within one analysis. After all available sources return no usable data, the same analysis defers tool retries for that symbol and session for 60 seconds. This does not delay other symbols, trading days or new runs. Run Status distinguishes disabled and index skips from failures and shows the trading date when the saved input matches the successful source. Disabling this unstable API is recommended for cloud deployment. GitHub Actions users must set `ENABLE_CHIP_DISTRIBUTION=true` in Repository Variables to enable; disabled by default in workflows. | `true` | Optional |
 | `ENABLE_CHIP_ESTIMATE` | Optional Shanghai and Shenzhen A-share fallback after direct sources fail. Requires chip analysis and a fixed session. Fetch 1460 calendar days of raw BaoStock bars and turnover. Extend to 2920 or 4380 days if unresolved mass exceeds 1% and older history may exist. Require complete sessions, a trading target bar, at least 60 active days and at most 10% unresolved mass. Align ex-rights prices and decay by subsequent turnover. Full-window prices follow daily triangles peaking at VWAP. Average cost weights daily VWAP directly. Compare with a separate 150-level OHLC-average model for up to 210 recent active sessions. Estimates cannot identify actual holdings. Cache per-symbol bars under `data/chip_history/` for 30 days, refreshing the latest week and missing tail on each run. Cache write errors do not prevent estimation. Enable both switches in Actions Variables for scheduled runs. | `false` | Optional |
 | `ENABLE_EASTMONEY_PATCH` | Eastmoney API patch: Recommended to set to `true` when Eastmoney APIs fail frequently (e.g., RemoteDisconnected, connection closed). Injects NID tokens and random User-Agents to reduce rate limiting probability. | `false` | Optional |
-| `REALTIME_SOURCE_PRIORITY` | Realtime quote priority (comma-separated). Actions leaves this empty when the Variable is unset, letting runtime select TickPlus / Tushare / free sources from configured keys. Explicit overrides are preserved; add `tickflow` explicitly to use TickFlow realtime quotes | See .env.example | Optional |
+| `REALTIME_SOURCE_PRIORITY` | Comma-separated realtime quote priority. Actions uses the first nonempty value from the individual Variable, the individual Secret, then `DSA_ENV_FILE`. If none is set, the runtime selects TickPlus, Tushare or free sources based on available keys. Include `tickflow` explicitly to use TickFlow realtime quotes. | See [configuration reference](env-reference.md) | Optional |
 | `ENABLE_FUNDAMENTAL_PIPELINE` | Master switch for fundamental aggregation; when disabled, returns `not_supported` block only, without altering the original analysis pipeline. | `true` | Optional |
 | `FUNDAMENTAL_STAGE_TIMEOUT_SECONDS` | Total latency budget for the fundamental stage (seconds) | `8.0` | Optional |
 | `FUNDAMENTAL_FETCH_TIMEOUT_SECONDS` | Timeout for a single capability source call; market-structure industry/concept rankings share this budget | `8.0` | Optional |
@@ -639,9 +643,9 @@ services:
   server:
     <<: *common
     container_name: stock-server
-    command: ["python", "main.py", "--serve-only", "--host", "0.0.0.0", "--port", "${API_PORT:-8000}"]
+    command: ["python", "main.py", "--serve-only", "--host", "0.0.0.0", "--port", "${API_PORT:-${WEBUI_PORT:-8000}}"]
     ports:
-      - "${API_PORT:-8000}:${API_PORT:-8000}"
+      - "${API_PORT:-${WEBUI_PORT:-8000}}:${API_PORT:-${WEBUI_PORT:-8000}}"
 ```
 
 ### `.env` and Volume Mapping
@@ -1036,7 +1040,7 @@ History detail, sync analysis responses, and completed task status responses sti
 
 P6 is a documentation and configuration-visibility closure only. It does not add pack runtime behavior, does not add a pack enable/disable feature flag, does not change `PACK_VERSION = "1.0"`, does not add API parameters, does not change the report JSON schema, and does not run a database migration. See the [AnalysisContextPack topic document](analysis-context-pack.md) for the full contract, field states, low-sensitivity visibility, redaction boundary, migration notes, and rollback path.
 
-`SAVE_CONTEXT_SNAPSHOT` is an existing environment variable; P6 only exposes it through `.env.example`, the config registry, and Web settings help. It defaults to `true`. When set to `false`, or when the CLI uses `--no-context-snapshot`, new history records no longer persist the full `analysis_history.context_snapshot`, including `enhanced_context`, `market_phase_summary`, `analysis_context_pack_overview`, diagnostic snapshots, and raw snapshot fields. This setting does not disable current-run `AnalysisContextPack` construction, does not remove the low-sensitivity `analysis_context_pack_summary` from prompts, and does not change report JSON schemas or API request parameters.
+`SAVE_CONTEXT_SNAPSHOT` is an existing environment variable; P6 only exposes it through the full environment reference (`docs/env-reference.md`), the config registry, and Web settings help. It defaults to `true`. When set to `false`, or when the CLI uses `--no-context-snapshot`, new history records no longer persist the full `analysis_history.context_snapshot`, including `enhanced_context`, `market_phase_summary`, `analysis_context_pack_overview`, diagnostic snapshots, and raw snapshot fields. This setting does not disable current-run `AnalysisContextPack` construction, does not remove the low-sensitivity `analysis_context_pack_summary` from prompts, and does not change report JSON schemas or API request parameters.
 
 There is no runtime pack master switch. Disabling the P3-P5 pack prompt summary, overview, or data-quality integration requires a release rollback or code rollback. Older history records without `analysis_context_pack_overview` / `data_quality` continue to return empty fields and remain readable.
 

@@ -229,6 +229,16 @@ class DiscordSender:
             try:
                 response = requests.post(url, **request_kwargs)
             except requests.exceptions.RequestException as e:
+                safe_err = sanitize_webhook_log_text(
+                    url,
+                    e,
+                    exc=e,
+                    extra_secrets=(
+                        self._discord_config.get('webhook_url'),
+                        self._discord_config.get('bot_token'),
+                    ),
+                    max_len=300,
+                )
                 if attempt < DISCORD_MAX_RETRIES:
                     delay = 2 ** attempt
                     logger.warning(
@@ -236,7 +246,7 @@ class DiscordSender:
                         channel_name,
                         attempt,
                         DISCORD_MAX_RETRIES,
-                        sanitize_webhook_log_text(url, e, exc=e, max_len=300),
+                        safe_err,
                         delay,
                     )
                     time.sleep(delay)
@@ -244,7 +254,7 @@ class DiscordSender:
                 logger.error(
                     "Discord %s request failed after retries: %s",
                     channel_name,
-                    sanitize_webhook_log_text(url, e, exc=e, max_len=300),
+                    safe_err,
                 )
                 return False
 
@@ -281,7 +291,16 @@ class DiscordSender:
                 "Discord %s send failed: %s %s",
                 channel_name,
                 response.status_code,
-                sanitize_webhook_log_text(url, response.text, response=response, max_len=300),
+                sanitize_webhook_log_text(
+                    url,
+                    response.text,
+                    response=response,
+                    extra_secrets=(
+                        self._discord_config.get('webhook_url'),
+                        self._discord_config.get('bot_token'),
+                    ),
+                    max_len=300,
+                ),
             )
             return False
 

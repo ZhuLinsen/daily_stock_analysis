@@ -87,9 +87,8 @@ RUN case "$(uname -m)" in aarch64|arm64) export OPENBLAS_CORETYPE="${OPENBLAS_CO
 ENV PYTHONUNBUFFERED=1
 ENV LOG_DIR=/app/logs
 ENV DATABASE_PATH=/app/data/stock_analysis.db
-# Web/API service
+# Web/API service (do not pre-set WEBUI_PORT/API_PORT in image ENV so runtime -e API_PORT or -e WEBUI_PORT takes precedence)
 ENV WEBUI_HOST=0.0.0.0
-ENV API_PORT=8000
 
 # 暴露 API 端口
 EXPOSE 8000
@@ -97,10 +96,9 @@ EXPOSE 8000
 # 数据卷（持久化数据）
 VOLUME ["/app/data", "/app/logs", "/app/reports"]
 
-# 健康检查（FastAPI 模式）
+# 健康检查（FastAPI 模式；优先探测主进程 --port，其次兼容 API_PORT 与 WEBUI_PORT，非 HTTP 定时模式保持通过）
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-    CMD curl -f http://localhost:8000/api/health || curl -f http://localhost:8000/health \
-    || python -c "import sys; sys.exit(0)"
+    CMD sh -c 'PORT="$(tr "\0" "\n" < "${DSA_HEALTHCHECK_PROC:-/proc}/1/cmdline" 2>/dev/null | awk '\''prev=="--port"{p=$0;prev="";next} $0=="--port"{prev="--port";next} /^--port=/{p=substr($0,8)} END{if(p~/^[0-9]+$/ && p+0>=1 && p+0<=65535) print p}'\'')"; PORT="${PORT:-${API_PORT:-${WEBUI_PORT:-8000}}}"; curl -f "http://localhost:${PORT}/api/health" || curl -f "http://localhost:${PORT}/health" || python -c "import sys; sys.exit(0)"'
 
 # 启动入口先修复 bind mount 目录权限，再降权为 dsa 执行应用；
 # 文档化 docker-compose exec 命令需显式使用 -u dsa，避免手动进程写入 root-owned 文件。

@@ -111,7 +111,8 @@ class WechatSender:
                     except Exception as e:
                         logger.error(
                             "Failed to send WeChat Work semantic chunk %d/%d: %s",
-                            i + 1, len(vm_chunks),
+                            i + 1,
+                            len(vm_chunks),
                             sanitize_webhook_log_text(self._wechat_url, e, exc=e, max_len=300),
                         )
                         all_ok = False

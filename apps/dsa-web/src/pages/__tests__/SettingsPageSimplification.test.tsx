@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { useEffect, useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -30,54 +30,51 @@ vi.mock('../../api/systemConfig', () => ({
   },
 }));
 
-vi.mock('../../components/settings', () => ({
-  AuthSettingsCard: () => <div>auth</div>,
-  ChangePasswordCard: () => <div>password</div>,
-  IntelligentImport: () => <div>import</div>,
-  LLMChannelEditor: ({ onDirtyChange }: { onDirtyChange?: (dirty: boolean) => void }) => {
-    const [baseUrl, setBaseUrl] = useState('https://saved.example/v1');
-    useEffect(() => {
-      return () => {
-        llmUnmountSpy();
-        onDirtyChange?.(false);
-      };
-    }, [onDirtyChange]);
-    return (
-      <div>
-        <input
-          aria-label="Mock Channel Base URL"
-          value={baseUrl}
-          onChange={(event) => {
-            setBaseUrl(event.target.value);
-            onDirtyChange?.(true);
-          }}
-        />
-      </div>
-    );
-  },
-  GenerationBackendStatusPanel: () => <div>gen-status</div>,
-  AgentBackendStatusPanel: () => <div>agent-status</div>,
-  NotificationTestPanel: () => <div>notify-test</div>,
-  SettingsAlert: ({ title, message }: { title: string; message: string }) => <div>{title}:{message}</div>,
-  SettingsCategoryNav: ({ categories, onSelect }: { categories: Array<{ category: string; title: string }>; onSelect: (c: string) => void }) => (
-    <nav>
-      {categories.map((cat) => (
-        <button key={cat.category} type="button" onClick={() => onSelect(cat.category)}>
-          {cat.title}
-        </button>
-      ))}
-    </nav>
-  ),
-  SettingsField: ({ item }: { item: { key: string } }) => <div data-testid={`field-${item.key}`}>{item.key}</div>,
-  SettingsLoading: () => <div>loading</div>,
-  SettingsPanelErrorBoundary: ({ children }: { children: React.ReactNode }) => <>{children}</>,
-  SettingsSectionCard: ({ title, children }: { title: string; children: React.ReactNode }) => (
-    <section>
-      <h2>{title}</h2>
-      {children}
-    </section>
-  ),
-}));
+vi.mock('../../components/settings', async () => {
+  const { SettingsCategoryNav } = await vi.importActual<typeof import('../../components/settings/SettingsCategoryNav')>(
+    '../../components/settings/SettingsCategoryNav',
+  );
+  return {
+    AuthSettingsCard: () => <div>auth</div>,
+    ChangePasswordCard: () => <div>password</div>,
+    IntelligentImport: () => <div>import</div>,
+    LLMChannelEditor: ({ onDirtyChange }: { onDirtyChange?: (dirty: boolean) => void }) => {
+      const [baseUrl, setBaseUrl] = useState('https://saved.example/v1');
+      useEffect(() => {
+        return () => {
+          llmUnmountSpy();
+          onDirtyChange?.(false);
+        };
+      }, [onDirtyChange]);
+      return (
+        <div>
+          <input
+            aria-label="Mock Channel Base URL"
+            value={baseUrl}
+            onChange={(event) => {
+              setBaseUrl(event.target.value);
+              onDirtyChange?.(true);
+            }}
+          />
+        </div>
+      );
+    },
+    GenerationBackendStatusPanel: () => <div>gen-status</div>,
+    AgentBackendStatusPanel: () => <div>agent-status</div>,
+    NotificationTestPanel: () => <div>notify-test</div>,
+    SettingsAlert: ({ title, message }: { title: string; message: string }) => <div>{title}:{message}</div>,
+    SettingsCategoryNav,
+    SettingsField: ({ item }: { item: { key: string } }) => <div data-testid={`field-${item.key}`}>{item.key}</div>,
+    SettingsLoading: () => <div>loading</div>,
+    SettingsPanelErrorBoundary: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+    SettingsSectionCard: ({ title, children }: { title: string; children: React.ReactNode }) => (
+      <section>
+        <h2>{title}</h2>
+        {children}
+      </section>
+    ),
+  };
+});
 
 function makeItem(key: string, category: string, description = '') {
   return {
@@ -433,5 +430,74 @@ describe('SettingsPage search and essential mode', () => {
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'FEISHU' } });
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: '' } });
     expect((screen.getByTestId('scheduler-enabled-checkbox') as HTMLInputElement).checked).toBe(true);
+  });
+
+  it('shares field visibility filtering with the real SettingsCategoryNav for AI prompt-cache fields in essential and all modes', () => {
+    useSystemConfigMock.mockReturnValue({
+      categories: [
+        { category: 'base', title: 'Base', description: '基础配置', displayOrder: 1, fields: [] },
+        { category: 'ai_model', title: 'AI Model', description: '模型配置', displayOrder: 2, fields: [] },
+      ],
+      itemsByCategory: {
+        base: [
+          makeItem('STOCK_LIST', 'base', '自选股列表'),
+          makeItem('LONGBRIDGE_STATIC_INFO_TTL_SECONDS', 'base', '长桥静态缓存秒数'),
+        ],
+        ai_model: [
+          { ...makeItem('LITELLM_CONFIG', 'ai_model', 'LiteLLM 配置文件'), value: './litellm.yaml', rawValueExists: true },
+          makeItem('LLM_PROMPT_CACHE_TELEMETRY_ENABLED', 'ai_model', '提示词缓存遥测'),
+          makeItem('LLM_PROMPT_CACHE_HINTS_ENABLED', 'ai_model', '提示词缓存提示'),
+          makeItem('LLM_PROMPT_CACHE_DIAGNOSTICS_LEVEL', 'ai_model', '提示词缓存诊断级别'),
+        ],
+      },
+      issueByKey: {},
+      activeCategory: 'ai_model',
+      setActiveCategory,
+      hasDirty: false,
+      dirtyCount: 0,
+      toast: null,
+      clearToast: vi.fn(),
+      isLoading: false,
+      isSaving: false,
+      loadError: null,
+      saveError: null,
+      retryAction: null,
+      load: vi.fn().mockResolvedValue(true),
+      retry: vi.fn(),
+      save: vi.fn(),
+      resetDraft: vi.fn(),
+      setDraftValue: vi.fn(),
+      getChangedItems: () => [],
+      refreshAfterExternalSave: vi.fn(),
+      configVersion: 'v1',
+      maskToken: '***',
+      llmModelProviders: [],
+    });
+
+    const router = createMemoryRouter([{ path: '/settings', element: <SettingsPage /> }], {
+      initialEntries: ['/settings'],
+    });
+    render(<RouterProvider router={router} />);
+
+    const nav = screen.getByRole('navigation');
+    const buttonsInEssential = within(nav).getAllByRole('button');
+    // base: 1 essential item (STOCK_LIST); ai_model: 1 visible item (LITELLM_CONFIG), 3 prompt-cache items hidden
+    expect(buttonsInEssential[0]).toHaveTextContent('1');
+    expect(buttonsInEssential[1]).toHaveTextContent('1');
+    expect(screen.getByTestId('field-LITELLM_CONFIG')).toBeInTheDocument();
+    expect(screen.queryByTestId('field-LLM_PROMPT_CACHE_TELEMETRY_ENABLED')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('field-LLM_PROMPT_CACHE_HINTS_ENABLED')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('field-LLM_PROMPT_CACHE_DIAGNOSTICS_LEVEL')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '全部设置' }));
+
+    const buttonsInAll = within(nav).getAllByRole('button');
+    // base: 2 items; ai_model: 4 items (LITELLM_CONFIG + 3 prompt-cache advanced items)
+    expect(buttonsInAll[0]).toHaveTextContent('2');
+    expect(buttonsInAll[1]).toHaveTextContent('4');
+    expect(screen.getByTestId('field-LITELLM_CONFIG')).toBeInTheDocument();
+    expect(screen.getByTestId('field-LLM_PROMPT_CACHE_TELEMETRY_ENABLED')).toBeInTheDocument();
+    expect(screen.getByTestId('field-LLM_PROMPT_CACHE_HINTS_ENABLED')).toBeInTheDocument();
+    expect(screen.getByTestId('field-LLM_PROMPT_CACHE_DIAGNOSTICS_LEVEL')).toBeInTheDocument();
   });
 });

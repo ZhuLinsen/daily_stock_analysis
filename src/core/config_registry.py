@@ -91,6 +91,17 @@ WEB_SETTINGS_HIDDEN_FROM_UI = {
     "MARKET_SENTIMENT_NARRATIVE_ENABLED",
 }
 
+DESKTOP_SETTINGS_HIDDEN_FROM_UI = {
+    # Hidden for Desktop usability: Electron manages the local server lifecycle,
+    # logs, and stream runtime or the knob does not apply to packaged desktop UX.
+    "WEBUI_PORT",
+    "WEBUI_ENABLED",
+    "WEBUI_AUTO_BUILD",
+    "LOG_DIR",
+    "FEISHU_STREAM_ENABLED",
+    "DINGTALK_STREAM_ENABLED",
+}
+
 _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     "STOCK_LIST": {
         "title": "Stock List",
