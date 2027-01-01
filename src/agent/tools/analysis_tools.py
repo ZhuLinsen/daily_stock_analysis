@@ -431,6 +431,7 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
         for row in base_df.to_dict(orient="records")
     ]
     completed_pool = base_df if all(keep_completed) else base_df.loc[keep_completed]
+    completed_pool.attrs = dict(attrs_backup)
     completed_df = completed_pool.tail(days).copy()
     completed_df.attrs = dict(attrs_backup)
     if len(completed_df) < 5:
@@ -448,10 +449,11 @@ def _handle_get_volume_analysis(stock_code: str, days: int = 30) -> dict:
     # Average volumes (exclude incomplete US intraday bar and stale partial bars from completed-day baselines).
     # Known missing volume in a window makes that window's average unavailable (no substitute older day).
     # Short-window (< 20 completed sessions) keeps the existing avg_vol_10 fallback when volumes are valid.
+    pool_volume = effective_volume_series(completed_pool)
     avg_vol_5 = _complete_window_mean(volume.tail(5))
     avg_vol_10 = _complete_window_mean(volume.tail(10))
-    if len(completed_df) >= 20:
-        avg_vol_20 = _complete_window_mean(volume.tail(20))
+    if len(completed_pool) >= 20:
+        avg_vol_20 = _complete_window_mean(pool_volume.tail(20))
     else:
         avg_vol_20 = None if bool(volume.isna().any()) else avg_vol_10
 
