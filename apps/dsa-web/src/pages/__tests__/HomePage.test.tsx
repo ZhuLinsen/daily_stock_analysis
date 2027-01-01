@@ -32,6 +32,7 @@ vi.mock('../../api/history', () => ({
     getDetail: vi.fn(),
     getNews: vi.fn().mockResolvedValue({ total: 0, items: [] }),
     getMarkdown: vi.fn().mockResolvedValue('# report'),
+    getShareImage: vi.fn(),
     getDiagnostics: vi.fn(),
     getRecordFlow: vi.fn(),
     getStockBarList: vi.fn().mockResolvedValue({ total: 0, items: [] }),
@@ -3832,7 +3833,7 @@ describe('HomePage', () => {
     expect(await screen.findByText('基础配置未完成')).toBeInTheDocument();
     expect(screen.getByText(/LLM 主渠道、自选股/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '去配置' }));
-    expect(navigateMock).toHaveBeenCalledWith('/settings');
+    expect(navigateMock).toHaveBeenCalledWith('/settings?category=ai_model');
   });
 
   it('navigates to chat with report context when asking a follow-up question', async () => {
@@ -4411,7 +4412,7 @@ describe('HomePage', () => {
     expect(screen.queryByRole('button', { name: /600519/ })).not.toBeInTheDocument();
 
     fireEvent.click(settingsButton);
-    expect(navigateMock).toHaveBeenCalledWith('/settings');
+    expect(navigateMock).toHaveBeenCalledWith('/settings?category=ai_model');
 
     fireEvent.click(screen.getByRole('button', { name: '预览示例报告' }));
     expect(await screen.findByText('当前为内置示例报告（非实时行情）')).toBeInTheDocument();
@@ -8060,5 +8061,289 @@ describe('HomePage', () => {
     });
 
     expect(await screen.findByText('自选批量分析完成后自动切换的茅台新报告 #206')).toBeInTheDocument();
+  });
+
+  it('deep-links all first-run setup CTAs to the nextStepKey category and falls back to /settings', async () => {
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+    vi.mocked(systemConfigApi.getSetupStatus).mockResolvedValueOnce({
+      isComplete: false,
+      readyForSmoke: false,
+      requiredMissingKeys: ['stock_list'],
+      nextStepKey: 'stock_list',
+      checks: [
+        {
+          key: 'llm_primary',
+          title: 'LLM 主渠道',
+          category: 'ai_model',
+          required: true,
+          status: 'configured',
+          message: '已配置主模型',
+        },
+        {
+          key: 'stock_list',
+          title: '自选股',
+          category: 'base',
+          required: true,
+          status: 'needs_action',
+          message: '缺少自选股',
+        },
+      ],
+    });
+
+    const { unmount } = render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '去配置' }));
+    expect(navigateMock).toHaveBeenLastCalledWith('/settings?category=base');
+
+    fireEvent.click(screen.getByRole('button', { name: '前往系统设置' }));
+    expect(navigateMock).toHaveBeenLastCalledWith('/settings?category=base');
+
+    fireEvent.click(screen.getByRole('button', { name: '预览示例报告' }));
+    expect(await screen.findByText('当前为内置示例报告（非实时行情）')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '前往系统设置' }));
+    expect(navigateMock).toHaveBeenLastCalledWith('/settings?category=base');
+    expect(navigateMock).toHaveBeenCalledTimes(3);
+
+    unmount();
+    navigateMock.mockReset();
+
+    vi.mocked(systemConfigApi.getSetupStatus).mockResolvedValueOnce({
+      isComplete: false,
+      readyForSmoke: false,
+      requiredMissingKeys: ['custom_step'],
+      nextStepKey: 'unmatched_step',
+      checks: [
+        {
+          key: 'llm_primary',
+          title: 'LLM 主渠道',
+          category: 'ai_model',
+          required: true,
+          status: 'needs_action',
+          message: '缺少主模型配置',
+        },
+      ],
+    });
+
+    render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '去配置' }));
+    expect(navigateMock).toHaveBeenCalledWith('/settings');
+  });
+
+  it('routes llm_agent model setup to ai_model and non-web-editable storage checks to base /settings', async () => {
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+    vi.mocked(systemConfigApi.getSetupStatus).mockResolvedValueOnce({
+      isComplete: false,
+      readyForSmoke: true,
+      requiredMissingKeys: ['llm_agent'],
+      nextStepKey: 'llm_agent',
+      checks: [
+        {
+          key: 'llm_agent',
+          title: 'Agent 渠道',
+          category: 'agent',
+          required: true,
+          status: 'needs_action',
+          message: 'Agent 工具调用需要 LiteLLM 模型配置；local CLI 主生成方式不会被自动继承。',
+        },
+      ],
+    });
+
+    const { unmount } = render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '去配置' }));
+    expect(navigateMock).toHaveBeenLastCalledWith('/settings?category=ai_model');
+
+    unmount();
+    navigateMock.mockReset();
+
+    vi.mocked(systemConfigApi.getSetupStatus).mockResolvedValueOnce({
+      isComplete: false,
+      readyForSmoke: true,
+      requiredMissingKeys: ['storage'],
+      nextStepKey: 'storage',
+      checks: [
+        {
+          key: 'storage',
+          title: '数据库 / 本地存储',
+          category: 'system',
+          required: true,
+          status: 'needs_action',
+          message: '数据库文件或所在目录不可写',
+        },
+      ],
+    });
+
+    render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '去配置' }));
+    expect(navigateMock).toHaveBeenLastCalledWith('/settings');
+  });
+
+  it('falls back to base /settings guidance when llm_agent fails due to hidden text-only AGENT_GENERATION_BACKEND', async () => {
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+    vi.mocked(systemConfigApi.getSetupStatus).mockResolvedValueOnce({
+      isComplete: false,
+      readyForSmoke: true,
+      requiredMissingKeys: ['llm_agent'],
+      nextStepKey: 'llm_agent',
+      checks: [
+        {
+          key: 'llm_agent',
+          title: 'Agent 渠道',
+          category: 'agent',
+          required: true,
+          status: 'needs_action',
+          message: 'Agent 工具调用暂不支持 codex_cli text-only backend。',
+        },
+      ],
+    });
+
+    render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '去配置' }));
+    expect(navigateMock).toHaveBeenLastCalledWith('/settings');
+  });
+
+  it('wires live market review share button to the history record matching completed taskId and clears on rerun or unmatched history', async () => {
+    const createObjectUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mr-share');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+    try {
+      vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+      let marketHistoryItems = [
+        {
+          ...marketReviewHistoryItem,
+          id: 999,
+          queryId: 'mr-concurrent-other',
+          createdAt: '2026-03-18T10:00:00Z',
+        },
+      ];
+      vi.mocked(historyApi.getList).mockImplementation(async (params) => {
+        if (params?.stockCode === 'MARKET') {
+          return {
+            total: marketHistoryItems.length,
+            page: 1,
+            limit: params.limit ?? 20,
+            items: marketHistoryItems,
+          };
+        }
+        return { total: 0, page: 1, limit: 20, items: [] };
+      });
+      vi.mocked(historyApi.getShareImage).mockResolvedValue(new Blob(['png'], { type: 'image/png' }));
+
+      vi.mocked(analysisApi.triggerMarketReview)
+        .mockResolvedValueOnce({
+          status: 'accepted',
+          sendNotification: true,
+          message: '大盘复盘任务已提交',
+          region: 'cn',
+          taskId: 'mr-live-42',
+        })
+        .mockResolvedValueOnce({
+          status: 'accepted',
+          sendNotification: true,
+          message: '大盘复盘任务已提交',
+          region: 'cn',
+          taskId: 'mr-unpersisted',
+        })
+        .mockResolvedValueOnce({
+          status: 'accepted',
+          sendNotification: true,
+          message: '大盘复盘任务已提交',
+          region: 'cn',
+          taskId: 'mr-rerun-failed',
+        });
+
+      vi.mocked(analysisApi.getStatus).mockImplementation(async (taskId: string) => {
+        if (taskId === 'mr-live-42') {
+          marketHistoryItems = [
+            {
+              ...marketReviewHistoryItem,
+              id: 999,
+              queryId: 'mr-concurrent-other',
+              createdAt: '2026-03-18T10:00:00Z',
+            },
+            {
+              ...marketReviewHistoryItem,
+              id: 42,
+              queryId: 'mr-live-42',
+              createdAt: '2026-03-18T09:59:00Z',
+            },
+          ];
+          return {
+            taskId: 'mr-live-42',
+            status: 'completed',
+            marketReviewReport: '实时大盘复盘正文 #42',
+          };
+        }
+        if (taskId === 'mr-unpersisted') {
+          return {
+            taskId: 'mr-unpersisted',
+            status: 'completed',
+            marketReviewReport: '未持久化的大盘复盘正文',
+          };
+        }
+        return {
+          taskId,
+          status: 'failed',
+          error: '复盘生成失败',
+        };
+      });
+
+      render(
+        <MemoryRouter>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      fireEvent.click(await screen.findByRole('button', { name: '大盘复盘' }));
+      expect(await screen.findByText('实时大盘复盘正文 #42')).toBeInTheDocument();
+
+      const shareButton = await screen.findByRole('button', { name: '分享' });
+      fireEvent.click(shareButton);
+      await waitFor(() => expect(historyApi.getShareImage).toHaveBeenCalledWith(42));
+      expect(historyApi.getShareImage).not.toHaveBeenCalledWith(999);
+
+      // Rerun whose taskId does not match any persisted history record hides Share instead of reusing id 999 or 42.
+      fireEvent.click(screen.getByRole('button', { name: '大盘复盘' }));
+      expect(await screen.findByText('未持久化的大盘复盘正文')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '分享' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '已生成' })).not.toBeInTheDocument();
+
+      // Rerun failure clears live report and association completely.
+      fireEvent.click(screen.getByRole('button', { name: '大盘复盘' }));
+      expect(await screen.findByText(/复盘生成失败/)).toBeInTheDocument();
+      expect(screen.queryByText('未持久化的大盘复盘正文')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '分享' })).not.toBeInTheDocument();
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+      anchorClickSpy.mockRestore();
+    }
   });
 });

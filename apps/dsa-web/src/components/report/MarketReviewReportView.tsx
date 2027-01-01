@@ -622,12 +622,31 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
     };
   }, [hasStructuredContent, providedContent, recordId, text.loadReportFailed]);
 
-  const contentKey = `${recordId ?? ''}\u0000${content}`;
-  const [prevContentKey, setPrevContentKey] = useState(contentKey);
-  if (prevContentKey !== contentKey) {
-    setPrevContentKey(contentKey);
-    setCopyFeedback(null);
+  const [copyScopeState, setCopyScopeState] = useState<{
+    epoch: number;
+    recordId: number | undefined;
+    content: string;
+  }>({
+    epoch: 0,
+    recordId,
+    content,
+  });
+  if (copyScopeState.recordId !== recordId || copyScopeState.content !== content) {
+    const isRecordIdBackfillOnly =
+      copyScopeState.content === content
+      && copyScopeState.recordId === undefined
+      && recordId !== undefined;
+    const nextEpoch = isRecordIdBackfillOnly ? copyScopeState.epoch : copyScopeState.epoch + 1;
+    setCopyScopeState({
+      epoch: nextEpoch,
+      recordId,
+      content,
+    });
+    if (!isRecordIdBackfillOnly) {
+      setCopyFeedback(null);
+    }
   }
+  const contentKey = String(copyScopeState.epoch);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -747,8 +766,8 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
   return (
     <div className={`animate-fade-in space-y-4 pb-8 ${className}`}>
       <Card variant="gradient" padding="md" className="home-report-hero text-left">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between">
+          <div className="min-w-0 sm:flex-1">
             <div className="mb-2 inline-flex items-center gap-2 text-xs font-semibold text-secondary-text">
               <BarChart3 className="h-4 w-4" aria-hidden="true" />
               <span>MARKET REVIEW</span>
@@ -764,7 +783,7 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
             <ShareImageButton
               recordId={recordId}
               reportTitle={displayTitle}

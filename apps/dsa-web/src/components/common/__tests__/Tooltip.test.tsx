@@ -100,4 +100,71 @@ describe('Tooltip', () => {
       Object.defineProperty(window, 'innerHeight', { configurable: true, value: originalInnerHeight });
     }
   });
+
+  it('recomputes floating coordinates when disabled flips from true to false while focused', async () => {
+    const originalInnerWidth = window.innerWidth;
+    const originalInnerHeight = window.innerHeight;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 800 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 600 });
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.getAttribute('role') === 'tooltip') {
+        return {
+          top: 0,
+          left: 0,
+          right: 120,
+          bottom: 32,
+          width: 120,
+          height: 32,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return {
+        top: 400,
+        left: 180,
+        right: 260,
+        bottom: 440,
+        width: 80,
+        height: 40,
+        x: 180,
+        y: 400,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+
+    try {
+      const { rerender } = render(
+        <Tooltip content="Retry share image" disabled>
+          <button type="button">Retry</button>
+        </Tooltip>,
+      );
+
+      const retryButton = screen.getByRole('button', { name: 'Retry' });
+      fireEvent.focus(retryButton);
+      expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+      rerender(
+        <Tooltip content="Retry share image" disabled={false}>
+          <button type="button">Retry</button>
+        </Tooltip>,
+      );
+
+      const tooltip = await screen.findByRole('tooltip');
+      await waitFor(() => {
+        expect(Number.parseFloat(tooltip.style.top)).toBe(358);
+        expect(Number.parseFloat(tooltip.style.left)).toBe(160);
+      });
+    } finally {
+      rectSpy.mockRestore();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalInnerWidth });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: originalInnerHeight });
+    }
+  });
 });

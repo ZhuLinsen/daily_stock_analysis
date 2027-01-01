@@ -285,6 +285,7 @@ export interface TestLLMChannelResponse {
 
 export type NotificationTestChannel =
   | 'wechat'
+  | 'wecom_aibot'
   | 'feishu'
   | 'dingtalk'
   | 'telegram'

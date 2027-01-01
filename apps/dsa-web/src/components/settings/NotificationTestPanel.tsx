@@ -15,6 +15,7 @@ import { SettingsSectionCard } from './SettingsSectionCard';
 function getChannelOptions(language: 'zh' | 'en'): Array<{ value: NotificationTestChannel; label: string }> {
   return [
     { value: 'wechat', label: language === 'en' ? 'WeCom' : '企业微信' },
+    { value: 'wecom_aibot', label: language === 'en' ? 'WeCom AI Bot' : '企微智能机器人' },
     { value: 'feishu', label: language === 'en' ? 'Feishu Webhook' : '飞书 Webhook' },
     { value: 'dingtalk', label: language === 'en' ? 'DingTalk' : '钉钉' },
     { value: 'telegram', label: 'Telegram' },
@@ -165,6 +166,14 @@ export const NotificationTestPanel: React.FC<NotificationTestPanelProps> = ({
           onBlur={() => setTimeoutSeconds(String(clampTimeout(timeoutSeconds)))}
         />
       </div>
+
+      {channel === 'wecom_aibot' ? (
+        <InlineAlert
+          variant="info"
+          title={t('settings.notificationTestWecomAibotTitle')}
+          message={t('settings.notificationTestWecomAibotHint')}
+        />
+      ) : null}
 
       <label className="block">
         <span className="mb-2 block text-sm font-medium text-foreground">{t('settings.notificationTestBody')}</span>

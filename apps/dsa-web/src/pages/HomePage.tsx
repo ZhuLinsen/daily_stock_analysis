@@ -598,6 +598,7 @@ const HomePage: React.FC = () => {
   const [isSubmittingMarketReview, setIsSubmittingMarketReview] = useState(false);
   const [marketReviewNotice, setMarketReviewNotice] = useState<MarketReviewNotice>(null);
   const [marketReviewError, setMarketReviewError] = useState<ParsedApiError | null>(null);
+  const [marketReviewCompletedTaskId, setMarketReviewCompletedTaskId] = useState<string | null>(null);
   const [marketReviewReport, setMarketReviewReport] = useState<string | null>(null);
   const [marketReviewPayload, setMarketReviewPayload] = useState<MarketReviewPayload | null>(null);
   const [marketReviewRegionOverride, setMarketReviewRegionOverride] = useState<MarketReviewRegion[] | undefined>();
@@ -1107,6 +1108,34 @@ const HomePage: React.FC = () => {
     setStrategyMenuOpen(true);
   }, [strategyMenuOpen]);
   const setupNeedsAction = setupStatus ? !setupStatus.isComplete : false;
+  const setupSettingsHref = useMemo(() => {
+    const nextStepKey = setupStatus?.nextStepKey?.trim();
+    if (!nextStepKey || !Array.isArray(setupStatus?.checks)) {
+      return '/settings';
+    }
+    const matchedCheck = setupStatus.checks.find((check) => check.key === nextStepKey);
+    if (!matchedCheck || matchedCheck.key === 'storage') {
+      return '/settings';
+    }
+    if (matchedCheck.key === 'llm_primary') {
+      return '/settings?category=ai_model';
+    }
+    if (matchedCheck.key === 'llm_agent') {
+      const needsHiddenAgentBackendReset = /text-only backend/i.test(matchedCheck.message ?? '');
+      return needsHiddenAgentBackendReset ? '/settings' : '/settings?category=ai_model';
+    }
+    const category = matchedCheck.category?.trim();
+    return category ? `/settings?category=${encodeURIComponent(category)}` : '/settings';
+  }, [setupStatus]);
+  const liveMarketReviewRecordId = useMemo(() => {
+    const completedTaskId = marketReviewCompletedTaskId?.trim();
+    if (!marketReviewReport || !completedTaskId) {
+      return undefined;
+    }
+    return marketReviewHistoryItems.find(
+      (item) => (item.queryId ?? '').trim() === completedTaskId,
+    )?.id;
+  }, [marketReviewCompletedTaskId, marketReviewHistoryItems, marketReviewReport]);
   const sampleReport = useMemo(() => getSampleAnalysisReport(uiLanguage), [uiLanguage]);
   const showSamplePreview = samplePreviewOpen && !selectedReport && !marketReviewReport;
   const setupMissingLabels = useMemo(() => {
@@ -1326,6 +1355,7 @@ const HomePage: React.FC = () => {
 
   const clearMarketReviewState = useCallback(() => {
     stopMarketReviewPolling();
+    setMarketReviewCompletedTaskId(null);
     setMarketReviewReport(null);
     setMarketReviewPayload(null);
     setMarketReviewNotice(null);
@@ -2205,6 +2235,7 @@ const HomePage: React.FC = () => {
   const pollMarketReviewStatus = useCallback(
     async (taskId: string) => {
       stopMarketReviewPolling();
+      setMarketReviewCompletedTaskId(null);
       const pollSessionId = marketReviewPollSessionRef.current;
       marketReviewPollSeqRef.current = 0;
       marketReviewAppliedSeqRef.current = 0;
@@ -2229,6 +2260,7 @@ const HomePage: React.FC = () => {
             return true;
           }
           stopMarketReviewPolling();
+          setMarketReviewCompletedTaskId(null);
           setMarketReviewReport(null);
           setMarketReviewPayload(null);
           setMarketReviewNotice({
@@ -2270,6 +2302,7 @@ const HomePage: React.FC = () => {
                 : Math.max(maxProgress, responseProgress);
             }
 
+            setMarketReviewCompletedTaskId(null);
             setMarketReviewReport(null);
             setMarketReviewPayload(null);
             const progress = responseProgress !== null
@@ -2313,9 +2346,11 @@ const HomePage: React.FC = () => {
           if (status.status === 'completed') {
             stopMarketReviewPolling();
             const marketReviewText = typeof status.marketReviewReport === 'string'
-              ? status.marketReviewReport
+              ? status.marketReviewReport.trim()
               : '';
-            setMarketReviewReport(marketReviewText ? marketReviewText.trim() : null);
+            const normalizedTaskId = taskId.trim();
+            setMarketReviewCompletedTaskId(marketReviewText && normalizedTaskId ? normalizedTaskId : null);
+            setMarketReviewReport(marketReviewText || null);
             setMarketReviewPayload(status.marketReviewPayload ?? null);
             setMarketReviewNotice({
               variant: 'success',
@@ -2330,6 +2365,7 @@ const HomePage: React.FC = () => {
 
           if (status.status === 'failed') {
             stopMarketReviewPolling();
+            setMarketReviewCompletedTaskId(null);
             setMarketReviewReport(null);
             setMarketReviewPayload(null);
             setMarketReviewError(
@@ -2349,6 +2385,7 @@ const HomePage: React.FC = () => {
           }
 
           stopMarketReviewPolling();
+          setMarketReviewCompletedTaskId(null);
           setMarketReviewReport(null);
           setMarketReviewPayload(null);
           setMarketReviewNotice({
@@ -2366,6 +2403,7 @@ const HomePage: React.FC = () => {
           const parsed = getParsedApiError(err);
           if (attemptLimitReached && inFlightRequests === 0) {
             stopMarketReviewPolling();
+            setMarketReviewCompletedTaskId(null);
             setMarketReviewReport(null);
             setMarketReviewPayload(null);
             setMarketReviewError(parsed);
@@ -2410,6 +2448,7 @@ const HomePage: React.FC = () => {
       });
       stopMarketReviewPolling();
       setMarketReviewNotice(null);
+      setMarketReviewCompletedTaskId(null);
       setMarketReviewReport(null);
       setMarketReviewPayload(null);
       setMarketReviewNotice({
@@ -3045,7 +3084,7 @@ const HomePage: React.FC = () => {
                   type="button"
                   variant="secondary"
                   size="sm"
-                  onClick={() => navigate('/settings')}
+                  onClick={() => navigate(setupSettingsHref)}
                 >
                   {t('home.goSettings')}
                 </Button>
@@ -3123,6 +3162,7 @@ const HomePage: React.FC = () => {
               <MarketReviewReportView
                 content={marketReviewReport}
                 payload={marketReviewPayload}
+                recordId={liveMarketReviewRecordId}
                 reportLanguage={liveMarketReviewLanguage}
                 className="mb-3"
               />
@@ -3253,7 +3293,7 @@ const HomePage: React.FC = () => {
                           type="button"
                           variant="primary"
                           size="sm"
-                          onClick={() => navigate('/settings')}
+                          onClick={() => navigate(setupSettingsHref)}
                         >
                           {t('home.openSettings')}
                         </Button>
@@ -3290,7 +3330,7 @@ const HomePage: React.FC = () => {
                       type="button"
                       variant="primary"
                       size="md"
-                      onClick={() => navigate('/settings')}
+                      onClick={() => navigate(setupSettingsHref)}
                     >
                       {t('home.openSettings')}
                     </Button>
