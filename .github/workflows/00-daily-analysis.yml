@@ -529,15 +529,24 @@ jobs:
           from src.llm.backend_registry import LOCAL_CLI_GENERATION_BACKEND_IDS
           cfg = Config._load_from_env()
           ready = bool(cfg.llm_model_list or cfg.litellm_model or (cfg.generation_backend in LOCAL_CLI_GENERATION_BACKEND_IDS))
-          print('1' if ready else '0', 'native')
+          print('1' if ready else '0', 'native', cfg.llm_models_source, len(cfg.llm_channels))
           ")
-          read -r AI_CONFIGURED TRANSPORT_LABEL <<< "$LLM_PROBE_OUTPUT"
+          read -r AI_CONFIGURED TRANSPORT_LABEL MODEL_SOURCE CHANNEL_COUNT <<< "$LLM_PROBE_OUTPUT"
           if [ "$AI_CONFIGURED" -eq 1 ]; then
             echo "  AI 模型:        ✅ 已配置（传输模式: $TRANSPORT_LABEL）"
           else
             echo "  AI 模型:        ❌ 未配置（请至少配置一个 AI API Key 或完整 LLM_CHANNELS）"
           fi
-          echo "  渠道 / YAML:    $([ -n "$LLM_CHANNELS" ] && echo '✅ 渠道模式已配置' || ([ -n "$LITELLM_CONFIG" ] && echo '✅ YAML 已配置' || echo '⚪ 未配置'))"
+          if [ "$MODEL_SOURCE" = "litellm_config" ]; then
+            echo "  渠道 / YAML:    ✅ 已加载 YAML（优先于 LLM_CHANNELS）"
+          elif [ "$MODEL_SOURCE" = "llm_channels" ]; then
+            echo "  渠道 / YAML:    ✅ 已加载 $CHANNEL_COUNT 个渠道，请检查上方是否有跳过的渠道"
+          elif [ -n "$LLM_CHANNELS" ] || [ -n "$LITELLM_CONFIG" ]; then
+            echo "  渠道 / YAML:    ⚠️ 未加载有效路由。请检查模型、密钥映射和 YAML 引用。"
+            echo "  自定义渠道可迁移到 primary、secondary、custom，见 docs/LLM_CONFIG_GUIDE.md 第 3 节。"
+          else
+            echo "  渠道 / YAML:    ⚪ 未配置"
+          fi
           echo "  OpenAI / 中转:  $([ -n "$OPENAI_API_KEY" ] || [ -n "$OPENAI_API_KEYS" ] || { [ -n "$LLM_CHANNELS" ] && { [ -n "$LLM_CUSTOM_API_KEY" ] || [ -n "$LLM_CUSTOM_API_KEYS" ]; }; } && echo '✅ 已配置' || echo '⚪ 未配置')"
           echo "  Gemini Key:     $([ -n "$GEMINI_API_KEY" ] || [ -n "$GEMINI_API_KEYS" ] && echo '✅ 已配置' || echo '⚪ 未配置')"
           echo "  DeepSeek Key:   $([ -n "$DEEPSEEK_API_KEY" ] || [ -n "$DEEPSEEK_API_KEYS" ] && echo '✅ 已配置' || echo '⚪ 未配置')"
