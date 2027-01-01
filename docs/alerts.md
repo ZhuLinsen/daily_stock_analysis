@@ -321,7 +321,7 @@ P6 将可展示目标与可持久化目标分离：
 
 | `alert_type` | 参数 | 观察值 | 触发语义 |
 | --- | --- | --- | --- |
-| `portfolio_stop_loss` | `mode=near` 或 `mode=breach`，默认 `near` | 受影响标的最大 `loss_pct` | `near` 和 `breach` 分别按全部持仓的 `near_count` 和 `triggered_count` 计数。按未舍入跌幅降序展示最多 20 条明细，每账户每轮最多触发一次 |
+| `portfolio_stop_loss` | `mode=near` 或 `mode=breach`，默认 `near` | 受影响标的最大 `loss_pct`（全部持仓缺价时为 `null`） | `near` 和 `breach` 分别按全部持仓的 `near_count` 和 `triggered_count` 计数，按未舍入跌幅降序展示最多 20 条明细；跳过 `price_available=false` 的缺价持仓并在 diagnostics 写入 `evaluated_count` / `unavailable_count`，全部持仓缺价时标记 `record_status=degraded` 且 `data_available=false`；每账户每轮最多触发一次 |
 | `portfolio_concentration` | - | `concentration.top_weight_pct` | `top_weight_pct >= portfolio_risk_concentration_alert_pct` |
 | `portfolio_drawdown` | - | `drawdown.max_drawdown_pct` | 复用 `PortfolioRiskService` 的 `drawdown.alert`；`current_drawdown_pct` 写 diagnostics |
 | `portfolio_price_stale` | - | stale/missing 价格持仓数量 | 任一 position `price_stale=true` 或 `price_available=false` |

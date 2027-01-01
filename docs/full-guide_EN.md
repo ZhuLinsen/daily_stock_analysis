@@ -1883,7 +1883,7 @@ A: Check if Actions is enabled, and if cron expression is correct (note it's UTC
 
 ### Backdated sales
 
-The ledger validates a manual or CSV sale against holdings on the trade date and all later sales in the same transaction. A backdated sale that would invalidate an existing later sale is rolled back. The manual API returns `409 portfolio_oversell` and includes the date of the affected sale. CSV counts the rejected row in `failed_count`.
+The ledger validates a manual or CSV sale against holdings on the trade date and all later sales in the same transaction; deleting a `buy` trade, deleting a forward `split_adjustment`, or recording an effective reverse `split_adjustment` (`split_ratio < 1`) likewise validates events at or after that mutation without being blocked by unrelated earlier historical oversells. If a mutation would create or worsen an oversell at or after that point, the transaction rolls back: trade and corporate-action endpoints (`POST /trades`, `DELETE /trades/{trade_id}`, `POST /corporate-actions`, `DELETE /corporate-actions/{action_id}`) return `409 portfolio_oversell` with the affected sale date, while CSV counts rejected rows in `failed_count`. Stop-loss risk evaluation skips positions with `price_available=false`, evaluates exact pre-rounding cost and price ratios (including valid positive quotes that round to `0.0` in public snapshots), and records `evaluated_count` / `unavailable_count`.
 
 ### Portfolio view preference persistence on `/portfolio`
 
@@ -1945,7 +1945,7 @@ When `AGENT_EVENT_MONITOR_ENABLED=true`, schedule mode runs the alert worker eve
 | `macd_cross` | `bullish_cross` / `bearish_cross` | `fast_period`, `slow_period`, `signal_period` | DIF/DEA edge golden/death cross |
 | `kdj_cross` | `bullish_cross` / `bearish_cross` | `period`, `k_period`, `d_period` | K/D edge golden/death cross |
 | `cci_threshold` | `above` / `below` | `period`, `threshold` | CCI edge-crosses a threshold |
-| `portfolio_stop_loss` | `mode=near` or `mode=breach` | - | Account-level stop loss. Loss uses the exact ratio of remaining cost to quantity, including when the average cost is a repeating decimal. Positions at or above the proximity threshold count toward near. Of those, positions at or above the stop-loss threshold count toward breach. When the proximity ratio is at most 1, near includes every position that reaches the stop-loss threshold. |
+| `portfolio_stop_loss` | `mode=near` or `mode=breach` | - | Account-level stop loss. Loss uses the exact ratio of remaining cost to quantity and pre-rounding quote price (including positive quotes that round to `0.0` in public snapshots), including when the average cost is a repeating decimal. Positions with `price_available=false` are skipped (`evaluated_count` / `unavailable_count` recorded, and `degraded` when all held positions lack quotes). Positions at or above the proximity threshold count toward near; of those, positions at or above the stop-loss threshold count toward breach. When the proximity ratio is at most 1, near includes every position that reaches the stop-loss threshold. |
 | `portfolio_concentration` | - | - | Account-level symbol concentration |
 | `portfolio_drawdown` | - | - | Account-level maximum drawdown alert |
 | `portfolio_price_stale` | - | - | Stale or missing portfolio prices |

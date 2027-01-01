@@ -45,6 +45,8 @@ class _FakePortfolioService:
                             "avg_cost": 1500.0,
                             "last_price": 1600.0,
                             "market_value_base": 16000.0,
+                            "_raw_avg_cost": 1500.0,
+                            "_raw_last_price": 1600.0,
                         },
                         {
                             "symbol": "000001",
@@ -89,6 +91,9 @@ class _FakeRiskService:
                 "near_alert": True,
                 "triggered_count": 1,
                 "near_count": 2,
+                "evaluated_count": 1,
+                "unavailable_count": 1,
+                "unavailable_symbols": ["000001"],
                 "items": [{"symbol": "600519", "loss_pct": 9.8}],
             },
         }
@@ -103,12 +108,17 @@ class TestGetPortfolioSnapshotTool(unittest.TestCase):
         self.assertIn("snapshot", result)
         self.assertIn("risk", result)
         self.assertEqual(result["risk"]["status"], "ok")
+        self.assertEqual(result["risk"]["stop_loss"]["evaluated_count"], 1)
+        self.assertEqual(result["risk"]["stop_loss"]["unavailable_count"], 1)
+        self.assertEqual(result["risk"]["stop_loss"]["unavailable_symbols"], ["000001"])
 
         account = result["snapshot"]["accounts"][0]
         self.assertIn("top_positions", account)
         self.assertNotIn("positions", account)
         self.assertEqual(account["position_count"], 2)
         self.assertEqual(account["top_positions"][0]["symbol"], "600519")
+        for pos in account["top_positions"]:
+            self.assertFalse(any(str(k).startswith("_raw_") for k in pos))
 
     @patch("src.services.portfolio_service.PortfolioService", _FakePortfolioService)
     @patch("src.services.portfolio_risk_service.PortfolioRiskService", _FakeRiskService)
@@ -122,6 +132,8 @@ class TestGetPortfolioSnapshotTool(unittest.TestCase):
         self.assertEqual(result["status"], "ok")
         account = result["snapshot"]["accounts"][0]
         self.assertIn("positions", account)
+        for pos in account["positions"]:
+            self.assertFalse(any(str(k).startswith("_raw_") for k in pos))
         self.assertNotIn("risk", result)
 
         invalid = _handle_get_portfolio_snapshot(as_of="2026/03/15")

@@ -189,7 +189,12 @@ def _compact_portfolio_snapshot(snapshot: dict, include_positions: bool = False,
     for account in snapshot.get("accounts", []) or []:
         if not isinstance(account, dict):
             continue
-        positions = list(account.get("positions") or [])
+        positions = [
+            {k: v for k, v in item.items() if not str(k).startswith("_raw_")}
+            if isinstance(item, dict)
+            else item
+            for item in (account.get("positions") or [])
+        ]
         positions = sorted(
             positions,
             key=lambda item: float((item or {}).get("market_value_base") or 0.0),
@@ -268,6 +273,9 @@ def _compact_portfolio_risk(risk: dict, top_n: int = 10) -> dict:
             "near_alert": stop_loss.get("near_alert", False),
             "triggered_count": stop_loss.get("triggered_count", 0),
             "near_count": stop_loss.get("near_count", 0),
+            "evaluated_count": stop_loss.get("evaluated_count", 0),
+            "unavailable_count": stop_loss.get("unavailable_count", 0),
+            "unavailable_symbols": list(stop_loss.get("unavailable_symbols") or [])[:top_n],
             "items": stop_items,
         },
     }
