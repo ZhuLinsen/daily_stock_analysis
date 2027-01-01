@@ -1947,6 +1947,7 @@ FastAPI 提供 RESTful API 服务，支持配置管理和触发分析。
 > 单独发送股票全名时，如果目录中的纯大写字母代码会被解析成另一个代码（如 `USBPRH` 变为 `BPRH`），聊天会先请你澄清，保留当前问股对象。
 > “不分析贵州茅台，分析五粮液”只会选中五粮液。
 > 支持用 Analyze AAPL 或 Please analyze AAPL in depth 明确指定问股对象。
+> 问股时，目录中唯一对应一只股票的完整别名会作为整体识别。例如，输入 `分析 Samsung SDI` 选中三星 SDI（`006400.KS`），单独输入 `分析 Samsung` 仍选中三星电子（`005930.KS`）。
 
 > Skill 会话状态：顶层 `skills` 是请求选择的唯一来源。省略／`null` 沿用已保存选择，未选择时使用运行时配置默认；显式 `[]` 保存清空并使用内置默认，不启用配置中的非空 Skill。非空列表按现有 catalog 清理去重，混合条目保留有效项，全无效则继承且不写空状态。`context.skills/strategies` 被移除。接受事务同时写消息、显式 Skill 与股票，成功才发 accepted；detail 的 `session_state.selected_skill_ids` 仍分别返回未选择 `null`、清空 `[]` 或已保存列表。Web 区分保存值与待提交草稿；未操作的追问省略选择，冲突不把草稿冒充已保存。删除会话同时删除状态。
 > 说明：`POST /api/v1/backtest/run` 新增 `analysis_date_from` / `analysis_date_to`（`YYYY-MM-DD`）请求参数用于按历史分析日期筛选候选；若 `analysis_date_from > analysis_date_to`，接口返回 400 `invalid_params`。
