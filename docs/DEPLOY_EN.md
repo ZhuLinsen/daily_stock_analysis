@@ -160,6 +160,8 @@ vim .env  # Fill in configuration
 
 ### 4. Run
 
+In `main.py`, the legacy flags `--webui` and `--webui-only` are deprecated 1:1 aliases for `--serve` and `--serve-only`, respectively. The standalone `webui.py` launcher is a foreground ASGI compatibility entrypoint and is **not** a 1:1 equivalent of `python main.py --serve-only`: it falls back to `API_HOST`/`API_PORT` when `WEBUI_HOST`/`WEBUI_PORT` are unset, does not override `SCHEDULE_RUN_IMMEDIATELY` (`main.py --serve-only` forces it to `false` when scheduling is enabled), runs Uvicorn in the foreground so `SIGTERM` triggers lifespan shutdown cleanup (`main.py` runs Uvicorn in a daemon thread and does not forward `SIGTERM`), and still binds and listens when `GITHUB_ACTIONS=true` (`main.py` skips Web startup). Keep `webui.py` if your deployment depends on any of these behaviors.
+
 ```bash
 # Single run
 python main.py

@@ -5,6 +5,31 @@ import os
 import src.webui_frontend as webui_frontend
 
 
+def test_standalone_webui_preserves_api_bindings_and_documents_differences(monkeypatch, capsys, caplog):
+    import webui
+
+    monkeypatch.delenv("WEBUI_HOST", raising=False)
+    monkeypatch.delenv("WEBUI_PORT", raising=False)
+    monkeypatch.setenv("API_HOST", "127.0.0.2")
+    monkeypatch.setenv("API_PORT", "8888")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setattr("src.config.setup_env", lambda: None)
+    monkeypatch.setattr("src.logging_config.setup_logging", lambda **kwargs: None)
+    calls = []
+    monkeypatch.setattr("uvicorn.run", lambda app, **kw: calls.append((app, kw)))
+    with caplog.at_level(logging.INFO, logger="webui"):
+        assert webui.main() == 0
+    assert calls[0][1]["host"] == "127.0.0.2"
+    assert calls[0][1]["port"] == 8888
+    output = capsys.readouterr().out
+    assert "独立前台 ASGI 兼容入口" in output
+    assert "已弃用" not in output
+    assert "deprecated" not in caplog.text.lower()
+    for token in ("API_HOST/API_PORT", "SCHEDULE_RUN_IMMEDIATELY", "SIGTERM", "GITHUB_ACTIONS"):
+        assert token in output
+        assert token in caplog.text
+
+
 def _prepare_fake_repo(tmp_path, monkeypatch):
     repo_root = tmp_path / "repo"
     module_path = repo_root / "src" / "webui_frontend.py"
