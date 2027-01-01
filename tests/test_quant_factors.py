@@ -264,7 +264,9 @@ class TestAtrAndMfi:
     def test_mfi_ignores_rounding_of_equal_typical_prices(self):
         # Both bars add up to 29.77, but their typical prices differ in the last digit as floats.
         first, second = EQUAL_TYPICAL_PRICES
-        assert sum(first) / 3.0 != sum(second) / 3.0
+        # Not sum(): it compensates rounding since Python 3.12 and gives 29.77 for both.
+        first_tp, second_tp = ((high + low + close) / 3.0 for high, low, close in EQUAL_TYPICAL_PRICES)
+        assert first_tp != second_tp
         rows = [first, second] * 15
         # Only the last bar moves, and it moves down.
         rows[-1] = tuple(round(price - 1.0, 2) for price in second)
