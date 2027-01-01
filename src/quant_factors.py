@@ -4,7 +4,8 @@
 Quantitative Multi-Factor Analysis Engine
 ===================================
 
-Pure-numpy/pandas institutional factor computation over daily OHLCV history:
+Institutional factor computation over daily OHLCV history (numpy/pandas; ATR and MFI
+through TA-Lib when installed, with an equivalent numpy fallback):
 1. Volatility & Channel: Bollinger Bands (20, 2), Donchian Channels (20d/10d),
    ATR(14), 20-day annualized Historical Volatility (HV20), VCP contraction ratio
 2. Oscillators & Trend Strength: KDJ(9, 3, 3), Wilder ADX(14) / +DI(14) / -DI(14)
@@ -24,6 +25,11 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
+
+try:
+    import talib
+except ImportError:  # pragma: no cover - exercised via fallback tests
+    talib = None
 
 
 def _finite_float(value: Any, decimals: int = 4) -> Optional[float]:
@@ -277,6 +283,33 @@ def _wilder_smooth(values: np.ndarray, period: int) -> np.ndarray:
     return out
 
 
+def _wilder_atr(high: np.ndarray, low: np.ndarray, close: np.ndarray, tr: np.ndarray, period: int) -> np.ndarray:
+    """Wilder ATR. Like ADX below, it leaves out bar 0, which has no previous close."""
+    if talib is not None:
+        return talib.ATR(high, low, close, timeperiod=period)
+    return np.concatenate(([np.nan], _wilder_smooth(tr[1:], period) / period))
+
+
+def _last_mfi(
+    high: np.ndarray, low: np.ndarray, close: np.ndarray, volume: np.ndarray, period: int
+) -> Optional[float]:
+    """MFI of the last bar, or None when no bar of its window carried money flow."""
+    high, low, close, volume = (values[-(period + 1):] for values in (high, low, close, volume))
+    typical_price = (high + low + close) / 3.0
+    # Equal typical prices can differ in the last digits after the division: that is not a move.
+    moved = np.abs(np.diff(typical_price)) > 1e-14 * (typical_price[1:] + typical_price[:-1])
+    money_flow = np.where(moved, typical_price[1:] * volume[1:], 0.0)
+    total = float(np.sum(money_flow))
+    if total <= 0:
+        return None
+    if talib is not None:
+        mfi = float(talib.MFI(high, low, close, volume, timeperiod=period)[-1])
+    else:
+        mfi = 100.0 * (float(np.sum(money_flow[np.diff(typical_price) > 0])) / total)
+    # An exact 55 computed as 55.00000000000001 would change mfi_status.
+    return round(mfi, 10)
+
+
 def compute_quant_factors(df: pd.DataFrame, code: str) -> QuantFactorResult:
     """
     Compute Bollinger, Donchian, ATR/VCP, KDJ, ADX, OBV/VWAP/MFI, and Momentum/Risk factors.
@@ -408,17 +441,14 @@ def compute_quant_factors(df: pd.DataFrame, code: str) -> QuantFactorResult:
         high - low,
         np.maximum(np.abs(high - prev_close), np.abs(low - prev_close)),
     )
-    atr_series = pd.Series(tr).ewm(alpha=1.0 / 14.0, adjust=False, min_periods=14).mean()
-    atr_14 = float(atr_series.iloc[-1]) if np.isfinite(atr_series.iloc[-1]) else float(np.mean(tr[-14:]))
-    result.atr_14 = max(0.0, atr_14)
+    atr_arr = _wilder_atr(high, low, close, tr, 14)
+    result.atr_14 = float(atr_arr[-1])
     result.atr_pct = (result.atr_14 / curr_close * 100.0) if curr_close > 0 else 0.0
     result.atr_stop_loss_long = max(0.0, curr_close - 2.0 * result.atr_14)
     result.atr_take_profit_2r = curr_close + 4.0 * result.atr_14
 
     if n >= 21:
-        raw_prev_atr = atr_series.iloc[-2]
-        prev_atr = float(raw_prev_atr) if np.isfinite(raw_prev_atr) else float(np.mean(tr[-15:-1]))
-        prev_atr = max(0.0, prev_atr)
+        prev_atr = float(atr_arr[-2])
         prior_peak_20 = float(np.max(high[n - 21:n - 1]))
         trailing_stop = max(0.0, prior_peak_20 - 2.0 * prev_atr)
         result.atr_trailing_stop_long = trailing_stop
@@ -595,18 +625,8 @@ def compute_quant_factors(df: pd.DataFrame, code: str) -> QuantFactorResult:
                 result.vwap_bias_pct = (curr_close / vwap_20 - 1.0) * 100.0
 
         # MFI(14) over trailing 14 price transitions
-        tp_15 = typical_price[-15:]
-        vol_15 = volume[-15:]
-        raw_mf = tp_15[1:] * vol_15[1:]
-        tp_delta = np.diff(tp_15)
-        pos_mf = float(np.sum(np.where(tp_delta > 0, raw_mf, 0.0)))
-        neg_mf = float(np.sum(np.where(tp_delta < 0, raw_mf, 0.0)))
-        if pos_mf + neg_mf > 0:
-            if neg_mf <= 1e-12:
-                mfi_14 = 100.0
-            else:
-                mf_ratio = pos_mf / neg_mf
-                mfi_14 = 100.0 - (100.0 / (1.0 + mf_ratio))
+        mfi_14 = _last_mfi(high, low, close, volume, 14)
+        if mfi_14 is not None:
             result.mfi_14 = mfi_14
             if mfi_14 >= 80.0:
                 result.mfi_status = "overbought"
