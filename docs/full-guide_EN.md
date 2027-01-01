@@ -882,6 +882,8 @@ The `--stocks` override, per-run reload in scheduled mode, skipping stock analys
 
 ### GitHub Actions Schedule
 
+One-shot CLI runs and the daily workflow exit with code `1` when targets remain after trading-day filtering but no stock analysis succeeds. A generated or reused market review is still delivered as configured. Check earlier data, model channel and timeout errors. Partial success keeps the available results and logs a warning. Review-only runs, closed-market skips and `--dry-run` are exempt from this stock check.
+
 Edit `.github/workflows/00-daily-analysis.yml`:
 
 ```yaml

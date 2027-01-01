@@ -938,6 +938,8 @@ python main.py --portfolio ibkr
 
 ### GitHub Actions 定时
 
+单次 CLI 和每日分析工作流在交易日过滤后仍有待分析标的、但个股结果为零时返回退出码 `1`。即使生成或复用了大盘复盘，也会标记本轮失败，复盘仍按原配置推送。请回看日志中的行情、模型渠道与超时错误。部分成功会记录警告，仍保留成功结果。仅复盘、正常休市跳过和 `--dry-run` 不触发这项失败判定。
+
 编辑 `.github/workflows/00-daily-analysis.yml`:
 
 ```yaml

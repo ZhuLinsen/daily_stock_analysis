@@ -1531,9 +1531,23 @@ def run_full_analysis(
             _LAST_ANALYSIS_FAILURE_REASON = "no_report"
             logger.error(
                 "No report generated in this run: "
-                "neither expected stock analysis nor market review produced results."
+                "neither expected stock analysis nor market review produced results. "
+                "Check earlier data, LLM channel and timeout errors."
             )
             return _return_with_auto_backtest(False)
+
+        # A successful (or reused) review must not mask a failed stock batch.
+        # Defer failure so the review is still delivered and auto-backtest runs.
+        if expected_stock_report and not results:
+            _LAST_ANALYSIS_FAILURE_REASON = "stock_analysis_failed"
+            logger.error(
+                "Stock analysis produced no results for %d requested targets despite an available market review. "
+                "Check earlier data, LLM channel and timeout errors.",
+                len(stock_codes),
+            )
+            deferred_failure_result = False
+        elif expected_stock_report and len(results) < len(stock_codes):
+            logger.warning("Partial stock analysis: %d of %d targets succeeded.", len(results), len(stock_codes))
 
         # Issue #190: 合并推送（个股+大盘复盘）
         if merge_notification and (results or market_report) and not args.no_notify:
@@ -2846,6 +2860,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "no_report",
                         "empty_stock_list",
                         "report_save_failed",
+                        "stock_analysis_failed",
                     }:
                         return 1
         else:
