@@ -389,6 +389,8 @@ def _render_stock_block(s: Any, ui: Dict[str, str]) -> str:
         detail_lines.append(f"{_inline_esc(n.label)}：{_inline_esc(n.value)}")
     if getattr(s, "empty_news_disclosure", ""):
         detail_lines.append(_inline_esc(s.empty_news_disclosure))
+    if getattr(s, "degraded_dimensions_disclosure", ""):
+        detail_lines.append(_inline_esc(s.degraded_dimensions_disclosure))
     for sec in list(getattr(s, "context_sections", ()) or ()):
         sec_lines = [
             _inline_esc(sub)
@@ -579,9 +581,11 @@ def render_telegram_html_chunks(
             cur_summary_len = 0
             summary_budget = max(1, min(max_utf16, max(120, max_utf16 - 128)))
             for s in stocks:
+                news = _inline_esc(getattr(s, "empty_news_disclosure", ""))
                 line = (
                     f"{_inline_esc(s.signal_emoji)} <b>{_inline_esc(s.name)}</b> ({_inline_esc(s.code)}) · <b>{_inline_esc(s.signal_text)}</b>"
                     + (f" · <b>{s.sentiment_score}</b>" if s.sentiment_score is not None else "")
+                    + (f"\n{news}" if news else "")
                 )
                 ln_len = utf16_len(line)
                 add_len = ln_len + (1 if cur_summary else 0)

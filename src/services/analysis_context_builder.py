@@ -17,11 +17,19 @@ from src.schemas.analysis_context_pack import (
     ContextFieldStatus,
     DataQuality,
 )
+from src.services.stock_list_parser import classify_cn_index_or_etf_target
 
 
 _REALTIME_OVERLAY_WARNING = "intraday_realtime_overlay"
 _REALTIME_FALLBACK_WARNING = "realtime_provider_fallback"
+_QUOTE_DISABLED_REASON = "realtime_quote_disabled"
+_CHIP_DISABLED_REASON = "chip_distribution_disabled"
 _FUNDAMENTAL_FAILED_REASON = "fundamental_pipeline_failed"
+_FUNDAMENTAL_TIMEOUT_WARNING = "fundamental_timeout"
+_FUNDAMENTAL_SUBBLOCK_FAILED_WARNING = "fundamental_subblock_failed"
+_CAPITAL_FLOW_TIMEOUT_WARNING = "capital_flow_timeout"
+_CAPITAL_FLOW_ONLY_WARNING = "capital_flow_only_degraded"
+_STRUCTURAL_PARTIAL_ONLY_WARNING = "structural_partial_only"
 _QUALITY_BLOCK_WEIGHTS: Dict[str, int] = {
     "quote": 25,
     "daily_bars": 25,
@@ -94,6 +102,9 @@ class AnalysisContextBuilder:
         data_quality_warnings.extend(technical_warnings)
         blocks["chip"] = _build_chip_block(artifacts)
         blocks["fundamentals"] = _build_fundamentals_block(artifacts)
+        capital_flow_block = _build_capital_flow_block(artifacts)
+        if capital_flow_block is not None:
+            blocks["capital_flow"] = capital_flow_block
         blocks["news"] = _build_news_block(artifacts)
         portfolio_block = _build_portfolio_block(artifacts)
         if portfolio_block is not None:
@@ -120,14 +131,19 @@ class AnalysisContextBuilder:
 def _build_quote_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisContextBlock:
     quote = _to_dict(artifacts.realtime_quote)
     if not quote:
+        disabled = bool((artifacts.metadata or {}).get("quote_disabled"))
+        missing_reason = _QUOTE_DISABLED_REASON if disabled else "realtime_quote_missing"
+        warnings = [_QUOTE_DISABLED_REASON] if disabled else []
         return AnalysisContextBlock(
             status=ContextFieldStatus.MISSING,
             items={
                 "quote": AnalysisContextItem(
                     status=ContextFieldStatus.MISSING,
-                    missing_reason="realtime_quote_missing",
+                    missing_reason=missing_reason,
+                    warnings=list(warnings),
                 )
             },
+            warnings=warnings,
         )
 
     source = _source_text(quote.get("source"))
@@ -323,23 +339,28 @@ def _build_chip_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisContextBl
     chip = _to_dict(artifacts.chip_data)
     if not chip:
         not_supported = bool((artifacts.metadata or {}).get("chip_not_supported"))
+        disabled = bool((artifacts.metadata or {}).get("chip_disabled")) and not not_supported
         status = (
             ContextFieldStatus.NOT_SUPPORTED
             if not_supported
             else ContextFieldStatus.MISSING
         )
+        missing_reason = (
+            "chip_not_supported"
+            if not_supported
+            else (_CHIP_DISABLED_REASON if disabled else "chip_distribution_missing")
+        )
+        warnings = [_CHIP_DISABLED_REASON] if disabled else []
         return AnalysisContextBlock(
             status=status,
             items={
                 "chip_distribution": AnalysisContextItem(
                     status=status,
-                    missing_reason=(
-                        "chip_not_supported"
-                        if not_supported
-                        else "chip_distribution_missing"
-                    ),
+                    missing_reason=missing_reason,
+                    warnings=list(warnings),
                 )
             },
+            warnings=warnings,
         )
 
     source = _source_text(chip.get("source"))
@@ -386,6 +407,54 @@ def _build_fundamentals_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisC
     session_date = _resolve_analysis_session_date(artifacts)
     upcoming_dividends = _extract_upcoming_dividends(context, reference_date=session_date)
     warnings = _build_upcoming_dividend_warnings(upcoming_dividends)
+    if raw_status == "failed" and _has_non_capital_flow_timeout_marker(context):
+        warnings.append(_FUNDAMENTAL_TIMEOUT_WARNING)
+    elif raw_status == "partial":
+        if coverage:
+            non_cf_statuses = [
+                str(val or "").strip().lower()
+                for key, val in coverage.items()
+                if key != "capital_flow"
+            ]
+            cf_cov_status = str(coverage.get("capital_flow") or "").strip().lower()
+            cf_mapping = context.get("capital_flow") if isinstance(context.get("capital_flow"), Mapping) else None
+            cf_stock_flow_degraded = (
+                cf_cov_status in {"failed", "partial", "missing"}
+                or (
+                    cf_mapping is not None
+                    and "data" in cf_mapping
+                    and cf_cov_status in {"ok", "available"}
+                    and not _has_stock_level_capital_flow(cf_mapping.get("data"))
+                )
+            )
+            if non_cf_statuses and all(st in {"ok", "available", "not_supported"} for st in non_cf_statuses):
+                if cf_stock_flow_degraded:
+                    warnings.append(_CAPITAL_FLOW_ONLY_WARNING)
+                elif not cf_cov_status or cf_cov_status in {"ok", "available", "not_supported"}:
+                    warnings.append(_STRUCTURAL_PARTIAL_ONLY_WARNING)
+            elif (
+                _is_cn_etf_artifact(artifacts.code, artifacts.market)
+                and "failed" not in non_cf_statuses
+                and not _has_timeout_error_marker(
+                    (context.get("valuation") or {}).get("errors")
+                    if isinstance(context.get("valuation"), Mapping)
+                    else None
+                )
+            ):
+                warnings.append(_STRUCTURAL_PARTIAL_ONLY_WARNING)
+
+        if (
+            _CAPITAL_FLOW_ONLY_WARNING not in warnings
+            and _STRUCTURAL_PARTIAL_ONLY_WARNING not in warnings
+        ):
+            if coverage and any(
+                str(val or "").strip().lower() == "failed"
+                for key, val in coverage.items()
+                if key != "capital_flow"
+            ):
+                warnings.append(_FUNDAMENTAL_SUBBLOCK_FAILED_WARNING)
+            if _has_non_capital_flow_timeout_marker(context):
+                warnings.append(_FUNDAMENTAL_TIMEOUT_WARNING)
     metadata = {
         "status": raw_status or None,
         "coverage": coverage,
@@ -436,6 +505,201 @@ def _build_fundamentals_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisC
         source=source,
         warnings=warnings,
         metadata=metadata,
+    )
+
+
+def _has_timeout_error_marker(errors: Any) -> bool:
+    if not isinstance(errors, (list, tuple)):
+        return False
+    for item in errors:
+        if not isinstance(item, str):
+            continue
+        lowered = item.lower()
+        if "timeout" in lowered or "timed out" in lowered:
+            return True
+    return False
+
+
+def _has_non_capital_flow_timeout_marker(context: Mapping[str, Any]) -> bool:
+    cf_error_prefixes = (
+        "capital_flow:",
+        "stock_individual_fund_flow:",
+        "stock_sector_fund_flow_rank:",
+    )
+    non_cf_keys = ("valuation", "growth", "earnings", "institution", "dragon_tiger", "boards")
+    has_sub_blocks = any(isinstance(context.get(key), Mapping) for key in non_cf_keys)
+    collected: List[Any] = []
+    if has_sub_blocks:
+        for key in non_cf_keys:
+            sub = context.get(key)
+            if not isinstance(sub, Mapping):
+                continue
+            sub_status = str(sub.get("status") or "").strip().lower()
+            if sub_status in {"failed", "partial"} and isinstance(sub.get("errors"), (list, tuple)):
+                collected.extend(
+                    err
+                    for err in (sub.get("errors") or ())
+                    if not (isinstance(err, str) and err.strip().lower().startswith(cf_error_prefixes))
+                )
+    elif isinstance(context.get("errors"), (list, tuple)):
+        collected.extend(
+            err
+            for err in (context.get("errors") or ())
+            if not (isinstance(err, str) and err.strip().lower().startswith(cf_error_prefixes))
+        )
+    return _has_timeout_error_marker(collected)
+
+
+def _has_finite_numeric_value(mapping: Mapping[str, Any]) -> bool:
+    for val in mapping.values():
+        if isinstance(val, bool):
+            continue
+        if isinstance(val, (int, float)) and math.isfinite(float(val)):
+            return True
+    return False
+
+
+def _has_stock_level_capital_flow(data: Any) -> bool:
+    if not isinstance(data, Mapping) or not data:
+        return False
+    if "latest" in data or "rows" in data:
+        latest = data.get("latest")
+        rows = data.get("rows")
+        if isinstance(latest, Mapping) and _has_finite_numeric_value(latest):
+            return True
+        if isinstance(latest, (int, float)) and not isinstance(latest, bool) and math.isfinite(float(latest)):
+            return True
+        if isinstance(rows, list) and any(
+            isinstance(row, Mapping) and _has_finite_numeric_value(row) for row in rows
+        ):
+            return True
+        return False
+    if "stock_flow" in data or "sector_rankings" in data:
+        stock_flow = data.get("stock_flow")
+        return isinstance(stock_flow, Mapping) and _has_finite_numeric_value(stock_flow)
+    return True
+
+
+def _is_cn_etf_artifact(code: str, market: Optional[str]) -> bool:
+    _, is_cn_etf = classify_cn_index_or_etf_target(code, market)
+    return is_cn_etf
+
+
+def _has_independent_capital_flow_evidence(
+    cf_mapping: Optional[Mapping[str, Any]],
+    raw_cf_status: str,
+) -> bool:
+    if raw_cf_status in {"ok", "available", "partial"}:
+        return True
+    if raw_cf_status != "failed" or not isinstance(cf_mapping, Mapping):
+        return False
+    raw_errors = cf_mapping.get("errors")
+    if isinstance(raw_errors, (list, tuple)) and any(
+        isinstance(err, str)
+        and err.strip().lower().startswith(
+            ("capital_flow:", "stock_individual_fund_flow:", "stock_sector_fund_flow_rank:")
+        )
+        for err in raw_errors
+    ):
+        return True
+    raw_chain = cf_mapping.get("source_chain")
+    if isinstance(raw_chain, (list, tuple)) and any(
+        isinstance(step, Mapping)
+        and str(step.get("provider") or "").strip() not in {"", "fundamental_pipeline"}
+        for step in raw_chain
+    ):
+        return True
+    return False
+
+
+def _build_capital_flow_block(
+    artifacts: PipelineAnalysisArtifacts,
+) -> Optional[AnalysisContextBlock]:
+    context = artifacts.fundamental_context if isinstance(artifacts.fundamental_context, dict) else None
+    if not context:
+        return None
+    raw_overall = str(context.get("status") or "").strip().lower()
+
+    cf_payload = context.get("capital_flow")
+    cf_mapping = cf_payload if isinstance(cf_payload, Mapping) else None
+    coverage = context.get("coverage") if isinstance(context.get("coverage"), Mapping) else {}
+    if cf_mapping is None and "capital_flow" not in coverage:
+        return None
+
+    raw_cf_status = ""
+    if cf_mapping is not None and cf_mapping.get("status") is not None:
+        raw_cf_status = str(cf_mapping.get("status") or "").strip().lower()
+    elif "capital_flow" in coverage:
+        raw_cf_status = str(coverage.get("capital_flow") or "").strip().lower()
+    if not raw_cf_status:
+        return None
+    if raw_overall == "failed" and not _has_independent_capital_flow_evidence(cf_mapping, raw_cf_status):
+        return None
+
+    status = _fundamental_status(raw_cf_status)
+    effective_raw_status = raw_cf_status
+    raw_cf_errors = (
+        [
+            err
+            for err in (cf_mapping.get("errors") or ())
+            if isinstance(err, str) and err.strip()
+        ]
+        if cf_mapping is not None and isinstance(cf_mapping.get("errors"), (list, tuple))
+        else []
+    )
+    stock_cf_errors = [
+        err
+        for err in raw_cf_errors
+        if not err.strip().lower().startswith("stock_sector_fund_flow_rank:")
+    ]
+    if (
+        cf_mapping is not None
+        and "data" in cf_mapping
+        and not _has_stock_level_capital_flow(cf_mapping.get("data"))
+    ):
+        if status in {ContextFieldStatus.AVAILABLE, ContextFieldStatus.PARTIAL}:
+            if stock_cf_errors:
+                status = ContextFieldStatus.FETCH_FAILED
+                effective_raw_status = "failed"
+            else:
+                status = ContextFieldStatus.MISSING
+                effective_raw_status = "missing"
+        elif status == ContextFieldStatus.FETCH_FAILED and raw_cf_errors and not stock_cf_errors:
+            # Only sector_rankings errored while stock_individual_fund_flow returned empty with no error.
+            status = ContextFieldStatus.MISSING
+            effective_raw_status = "missing"
+
+    source = _source_from_chain(cf_mapping.get("source_chain")) if cf_mapping is not None else None
+    warnings: List[str] = []
+    if (
+        status == ContextFieldStatus.FETCH_FAILED
+        and _has_timeout_error_marker(stock_cf_errors)
+    ):
+        warnings.append(_CAPITAL_FLOW_TIMEOUT_WARNING)
+
+    if effective_raw_status == "failed":
+        missing_reason = "capital_flow_failed"
+    elif effective_raw_status == "not_supported":
+        missing_reason = "capital_flow_not_supported"
+    elif status == ContextFieldStatus.MISSING:
+        missing_reason = "capital_flow_missing"
+    else:
+        missing_reason = None
+
+    return AnalysisContextBlock(
+        status=status,
+        items={
+            "status": AnalysisContextItem(
+                status=status,
+                value=effective_raw_status,
+                source=source,
+                missing_reason=missing_reason,
+                warnings=list(warnings),
+            )
+        },
+        source=source,
+        warnings=warnings,
+        metadata={"auxiliary": True, "quality_weighted": False},
     )
 
 

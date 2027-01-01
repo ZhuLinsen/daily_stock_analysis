@@ -376,6 +376,10 @@ def _build_stock_elements(s: Any, ui: Dict[str, str], *, show_stock_heading: boo
     if empty_news:
         detail_elems.append({"tag": "markdown", "content": f"<font color='orange'>{empty_news}</font>"})
 
+    degraded_dims = " ".join(_esc_md(getattr(s, "degraded_dimensions_disclosure", "")).splitlines()).strip()
+    if degraded_dims:
+        detail_elems.append({"tag": "markdown", "content": f"<font color='orange'>{degraded_dims}</font>"})
+
     for sec in list(getattr(s, "context_sections", ()) or ()):
         sec_lines = [f"**{_esc_md(sec.title)}**"] + [
             f"• {_esc_md(ln)}" for ln in (getattr(sec, "lines", ()) or ()) if ln
@@ -810,6 +814,7 @@ def build_feishu_cards_v2(
         summary_elems: List[Dict[str, Any]] = []
         for s in stocks:
             one = _esc_md(getattr(s, "one_sentence", "")).strip()
+            news = " ".join(_esc_md(getattr(s, "empty_news_disclosure", "")).splitlines()).strip()
             code_span = _inline_code(getattr(s, "code", ""))
             code_part = f" ({code_span})" if code_span else ""
             summary_elems.append({
@@ -820,6 +825,7 @@ def build_feishu_cards_v2(
                     f"· {_esc_md(getattr(s, 'signal_text', ''))}"
                     + (f" · {ui['score']} {s.sentiment_score}" if s.sentiment_score is not None else "")
                     + (f"\n  <font color='grey'>{one}</font>" if one else "")
+                    + (f"\n  <font color='orange'>{news}</font>" if news else "")
                 ),
             })
         if not summary_elems:

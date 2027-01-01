@@ -53,6 +53,13 @@ _CASHFLOW_OP_KEYS = (
 )
 
 
+def _exc_tag(exc: BaseException) -> str:
+    exc_name = type(exc).__name__
+    if isinstance(exc, TimeoutError) and "timeout" not in exc_name.lower():
+        return f"TimeoutError({exc_name})"
+    return exc_name
+
+
 def _safe_float(value: Any) -> Optional[float]:
     if value is None:
         return None
@@ -194,7 +201,7 @@ class YfinanceFundamentalAdapter:
             if not isinstance(info, dict):
                 info = {}
         except Exception as exc:
-            result["errors"].append(f"info:{type(exc).__name__}:{exc}")
+            result["errors"].append(f"info:{_exc_tag(exc)}:{exc}")
             info = {}
 
         # Financial statements (income/cashflow) are reported in `financialCurrency`;
@@ -226,7 +233,7 @@ class YfinanceFundamentalAdapter:
         try:
             income_df = ticker.quarterly_income_stmt
         except Exception as exc:
-            result["errors"].append(f"quarterly_income_stmt:{type(exc).__name__}")
+            result["errors"].append(f"quarterly_income_stmt:{_exc_tag(exc)}")
             income_df = None
         if income_df is not None and not income_df.empty:
             try:
@@ -246,7 +253,7 @@ class YfinanceFundamentalAdapter:
         try:
             cashflow_df = ticker.quarterly_cashflow
         except Exception as exc:
-            result["errors"].append(f"quarterly_cashflow:{type(exc).__name__}")
+            result["errors"].append(f"quarterly_cashflow:{_exc_tag(exc)}")
             cashflow_df = None
         if cashflow_df is not None and not cashflow_df.empty:
             operating_cash_flow_latest = _latest_value(_pick_row(cashflow_df, _CASHFLOW_OP_KEYS))
@@ -293,7 +300,7 @@ class YfinanceFundamentalAdapter:
         try:
             div_series = ticker.dividends
         except Exception as exc:
-            result["errors"].append(f"dividends:{type(exc).__name__}")
+            result["errors"].append(f"dividends:{_exc_tag(exc)}")
             div_series = None
         if div_series is not None and not div_series.empty:
             # yfinance 1.2.x returns Ticker.dividends as a single-column DataFrame, not a
@@ -329,7 +336,7 @@ class YfinanceFundamentalAdapter:
                     if event_ts >= cutoff:
                         ttm_events.append(item)
             except Exception as exc:
-                result["errors"].append(f"dividend_window:{type(exc).__name__}")
+                result["errors"].append(f"dividend_window:{_exc_tag(exc)}")
                 ttm_events = []
         else:
             ttm_events = []

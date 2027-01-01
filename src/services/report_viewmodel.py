@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from src.analysis_context_pack_overview import non_news_degraded_dimensions_disclosure
 from src.report_language import (
     get_chip_unavailable_reason,
     get_localized_stock_name,
@@ -155,6 +156,7 @@ class StockReportViewModel:
     dividend: Tuple[MetricVM, ...] = ()
     # Structured optional context blocks (phase_decision, strategy_synthesis, history)
     context_sections: Tuple[ContextSectionVM, ...] = ()
+    degraded_dimensions_disclosure: str = ""
 
 
 @dataclass(frozen=True)
@@ -672,6 +674,8 @@ def build_stock_viewmodel(
     if empty_news_fn is not None:
         disclosure = _text(empty_news_fn(result, lang))
 
+    degraded_disclosure = _text(non_news_degraded_dimensions_disclosure(result, lang))
+
     context_sections = _build_context_sections(dashboard, history_rows, labels, lang)
 
     return StockReportViewModel(
@@ -721,6 +725,7 @@ def build_stock_viewmodel(
         financials=tuple(financials),
         dividend=tuple(dividend),
         context_sections=context_sections,
+        degraded_dimensions_disclosure=degraded_disclosure,
     )
 
 

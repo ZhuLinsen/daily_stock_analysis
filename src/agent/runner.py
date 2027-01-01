@@ -28,6 +28,12 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from src.agent.llm_adapter import LLMToolAdapter
 from src.agent.dashboard_payload import sanitize_agent_dashboard_payload
+from src.agent.data_evidence import (
+    AgentDataEvidenceAccumulator,
+    get_current_data_evidence,
+    reset_data_evidence_scope,
+    set_data_evidence_accumulator,
+)
 from src.agent.news_evidence import (
     NewsEvidenceAccumulator,
     get_current_news_evidence,
@@ -1483,12 +1489,25 @@ def _execute_tools(
     # Fast path: a single eligible tool with no resolved timeout runs inline (no thread).
     if len(eligible_entries) == 1 and not (eligible_entries[0][3] and eligible_entries[0][3] > 0):
         leader_idx, tc, prepared, _ = eligible_entries[0]
+        parent_inline_data = get_current_data_evidence()
+        staged_inline_data: Optional[AgentDataEvidenceAccumulator] = None
+        inline_data_token = None
+        if parent_inline_data is not None:
+            staged_inline_data = AgentDataEvidenceAccumulator()
+            inline_data_token = set_data_evidence_accumulator(staged_inline_data)
+        try:
+            inline_obs = _exec_prepared(prepared)
+        finally:
+            if inline_data_token is not None:
+                reset_data_evidence_scope(inline_data_token)
         raw_str, model_str, ok = _commit_observation(
             tc,
             prepared,
             timed_out=False,
-            obs=_exec_prepared(prepared),
+            obs=inline_obs,
         )
+        if ok and parent_inline_data is not None and staged_inline_data is not None:
+            parent_inline_data.merge_from(staged_inline_data)
         _replay_followers(leader_idx, raw_str, model_str, ok)
         return results
 
@@ -1497,11 +1516,13 @@ def _execute_tools(
     pool = stock_child_thread_pool(pool_size, "agent-tool", abandon_workers_when=abandoned_tools)
     stock_token = get_current_stock_cancellation()
     parent_news_evidence = get_current_news_evidence()
+    parent_data_evidence = get_current_data_evidence()
     worker_lock = threading.Lock()
     active_timed_out_workers = [0]
     futures: Dict[Any, Tuple[int, Any, _PreparedToolCall]] = {}
     cancel_of: Dict[Any, threading.Event] = {}
     staged_news_of: Dict[Any, NewsEvidenceAccumulator] = {}
+    staged_data_of: Dict[Any, AgentDataEvidenceAccumulator] = {}
     deadline_of: Dict[Any, List[Optional[float]]] = {}
     worker_state_of: Dict[Any, Dict[str, bool]] = {}
     timeout_of: Dict[Any, float] = {}
@@ -1535,6 +1556,10 @@ def _execute_tools(
             if parent_news_evidence is not None:
                 staged_news = NewsEvidenceAccumulator()
                 ctx.run(set_news_evidence_accumulator, staged_news)
+            staged_data: Optional[AgentDataEvidenceAccumulator] = None
+            if parent_data_evidence is not None:
+                staged_data = AgentDataEvidenceAccumulator()
+                ctx.run(set_data_evidence_accumulator, staged_data)
             deadline_holder: List[Optional[float]] = [None]
             w_state = {"started": False, "exited": False, "abandoned": False}
             if stock_token is not None:
@@ -1551,6 +1576,8 @@ def _execute_tools(
             cancel_of[fut] = cancel_event
             if staged_news is not None:
                 staged_news_of[fut] = staged_news
+            if staged_data is not None:
+                staged_data_of[fut] = staged_data
             timeout_of[fut] = per_tool_timeout or 0.0
             deadline_of[fut] = deadline_holder
             worker_state_of[fut] = w_state
@@ -1613,6 +1640,9 @@ def _execute_tools(
                 timed_out=False,
                 obs=obs_item,
             )
+            staged_data = staged_data_of.get(fut_item)
+            if ok and parent_data_evidence is not None and staged_data is not None:
+                parent_data_evidence.merge_from(staged_data)
             _replay_followers(leader_idx, raw_str, model_str, ok)
 
         while pending:

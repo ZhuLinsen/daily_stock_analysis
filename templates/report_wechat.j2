@@ -33,6 +33,9 @@
 {% if e.empty_news_disclosure %}
 {{ e.empty_news_disclosure }}
 {% endif %}
+{% if e.degraded_dimensions_disclosure %}
+{{ e.degraded_dimensions_disclosure }}
+{% endif %}
 {% if intel.get('earnings_outlook') %}
 📊 {{ labels.earnings_outlook_label }}: {{ intel.earnings_outlook[:60] }}
 {% endif %}
