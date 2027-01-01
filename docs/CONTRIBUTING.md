@@ -17,9 +17,11 @@
 ### Issue 跟进与自动清理
 
 普通 Issue 连续 30 天无活动后会收到提醒，再过 14 天仍无进展才会自动关闭。补充正文、回复或更新评论均可继续跟进。
-带有 `bug`、`enhancement`、`help wanted`、`good first issue`、`security` 或 `pinned` 标签的 Issue，以及开放 PR 在标题或正文中引用的同仓 Issue，均豁免。请在 PR 中写明关联编号，例如 `Refs #123`。
+在 GitHub 上置顶的 Issue、带有 `bug`、`enhancement`、`help wanted`、`good first issue`、`security` 或 `pinned` 标签的 Issue，以及开放 PR 在标题或正文中引用的同仓 Issue，均豁免。请在 PR 中写明关联编号，例如 `Refs #123`。
 
-维护者手动运行 **Stale Issues & PRs** 时默认只预览。选中 `apply_changes` 才会写入。每日定时任务会实际执行。
+维护者手动运行 **Stale Issues & PRs** 时默认只预览。选中 `apply_changes` 才会写入。每日定时任务会实际执行。日志分别列出置顶、开放 PR 关联及需要检查活跃度的 Issue。
+
+如需给自动打标启用前的 PR 补标签，请在默认分支手动运行 **PR Labeler**，填写一个开放 PR 的编号 `pr_number`。先在运行摘要确认拟增删的标签，再勾选 `apply_changes` 重新计算并应用。工作流只管理 `size/S`、`size/M`、`size/L` 和 `size/XL` 四档规模，保留自定义规模标签。
 
 ## 🔧 提交代码
 
