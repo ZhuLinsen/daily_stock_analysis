@@ -252,6 +252,15 @@ class TestGenerationBackendRequest(BaseModel):
     mask_token: str = "******"
     timeout_seconds: Optional[float] = Field(default=None, ge=1.0, le=3600.0)
 
+    @field_validator("timeout_seconds", mode="before")
+    @classmethod
+    def _reject_bool_timeout(cls, value: Any) -> Any:
+        # bool is an int subclass: without this guard True would be coerced
+        # to 1.0 and silently become a 1-second timeout (#2966 review).
+        if isinstance(value, bool):
+            raise ValueError("timeout_seconds must be a number, not a boolean")
+        return value
+
 
 class TestGenerationBackendResponse(BaseModel):
     """Generation backend smoke-test result."""

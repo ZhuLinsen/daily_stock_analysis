@@ -179,6 +179,11 @@ def _parse_smoke_timeout(value: Optional[float], *, backend_id: str) -> int:
         return spec.default
     if isinstance(value, float) and not value.is_integer():
         raise _numeric_config_error(backend_id=backend_id, spec=spec, value=value, reason="invalid_integer")
+    # The API schema declares timeout_seconds as float, so an integer sent by
+    # the client (e.g. 30) arrives here as 30.0. Normalize integer-valued
+    # floats before validation, which parses the string form as an int.
+    if isinstance(value, float):
+        value = int(value)
     error = _validate_int_config_value(backend_id=backend_id, value=value, spec=spec)
     if error is not None:
         raise error

@@ -1529,6 +1529,27 @@ class SystemConfigApiTestCase(unittest.TestCase):
             self.assertEqual(non_desktop_resp.status_code, 200)
             self.assertNotIn(DESKTOP_HEALTH_PROOF_HEADER, non_desktop_resp.headers)
 
+    def test_generation_backend_smoke_timeout_entry_rejects_bool_and_accepts_int(self) -> None:
+        from pydantic import ValidationError
+        captured_timeouts = []
+        def _capture_run_smoke(_service, request) -> None:
+            captured_timeouts.append(request.timeout_seconds)
+        self._rewrite_env("GENERATION_BACKEND=codex_cli", "GENERATION_FALLBACK_BACKEND=")
+        with patch("src.services.generation_backend_status_service.GenerationBackendStatusService._run_smoke", new=_capture_run_smoke):
+            for invalid in (True, False):
+                with self.assertRaises(ValidationError):
+                    TestGenerationBackendRequest(mode="text", timeout_seconds=invalid)
+            self.assertEqual(captured_timeouts, [])
+            for raw_timeout, expected in ((30, 30), (30.0, 30), (None, 300)):
+                request = TestGenerationBackendRequest(backend_id="codex_cli", mode="text", timeout_seconds=raw_timeout)
+                payload = system_config.test_generation_backend(request=request, service=self.service).model_dump()
+                self.assertTrue(payload["success"], payload)
+                self.assertEqual(captured_timeouts[-1], expected)
+            payload = system_config.test_generation_backend(request=TestGenerationBackendRequest(backend_id="codex_cli", mode="text", timeout_seconds=30.5), service=self.service).model_dump()
+            self.assertFalse(payload["success"])
+            self.assertEqual(payload["status"]["last_error_code"], "unsafe_config")
+            self.assertEqual(captured_timeouts, [30, 30, 300])
+
 
 if __name__ == "__main__":
     unittest.main()
