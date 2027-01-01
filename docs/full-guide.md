@@ -1213,6 +1213,14 @@ Issue #1742 在个股分析报告的 `dashboard.signal_attribution` 中新增信
 - **双底突破严格确认**：要求两个经左右各 2 根有效 K 线确认的局部低点（间距 ≥ 5 根、低点价差严格 < 3%、两低点间颈线高出较高低点严格 > 3%），仅在首次以**收盘价严格站上颈线**（且不早于第二低点确认完成、突破前未创更低低点）的最近 2 个已完成交易日内输出，不重复顺延旧突破。
 - **报告与 API 契约**：报告最多展示 2 条高优先级形态，仅持久化 4 个受控机器字段（`pattern_id`、`direction`、`strength`、`confirmed_date`），所有中/英/韩展示文案均由白名单目录生成；API 通过可选 `report.details.candlestick_patterns` 暴露，历史回放与 `SAVE_CONTEXT_SNAPSHOT=false` 均兼容，无形态或旧记录静默不展示，无需新增任何配置开关或告警规则。
 
+#### 个股商品期货与业务联动（Issue #2824）
+
+开启 `CROSS_ASSET_CONTEXT_ENABLED=true` 后，普通个股分析会说明铜、黄金、白银或 WTI 原油的行情与公司业务可能有什么关系。默认关闭。以铜价上涨为例，矿企要核对销售价格，冶炼厂要看加工费，线缆厂则要看原料成本和订单调价周期。
+
+- **关联依据** 优先采用分析时点已公开且有来源和日期的业务资料，其次参考维护的年报映射。仅有行业标签时，`industry_only` 只提示可能相关。未识别出关联时省略这段。港股可复用富途返回的公司档案。只有股票名称、代码等基础信息时，无法据此判断公司业务。
+- **缓存和开关** 同市场、交易日、截止时间可以复用同一份行情。每只股票单独生成 `CrossAssetContext.sector_links`。港股基本面缓存区分开关状态，关闭后新分析不会沿用开启时补入的档案。
+- **如何复核** 报告区分行情事实、公司关联、待核实条件和反例。换月不可比、缺数、真实持平分别标记。与技术趋势冲突时列出双方时点和待复查的假设，不自动调整评级。历史报告沿用生成时保存在 `raw_result.commodity_links` 和 `context_snapshot` 中的证据。
+
 #### 告警、持仓和历史联动（Issue #1386 P6）
 
 P6 将既有 `market_phase_summary` 与 `analysis_context_pack_overview` 复用到告警、持仓、历史、回测和通知链路，不新增 phase/pack 协议，也不做数据库迁移。告警触发记录仍使用现有 `diagnostics` 文本字段；当 diagnostics 可 JSON 化时，worker 会在 `status=triggered` 记录中合并写入 `analysis_visibility.market_phase_summary`、`analysis_visibility.analysis_context_pack_overview` 和 `analysis_visibility.source`。旧纯文本 diagnostics 继续保留原文，Alert API 派生字段为空且 `analysis_visibility_source=legacy_text`。

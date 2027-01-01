@@ -44,6 +44,37 @@ CrossAssetWindowState = Literal[
     "stale",
     "calendar_unknown",
 ]
+CommodityLinkRole = Literal[
+    "upstream_miner",
+    "upstream_producer",
+    "midstream_smelter",
+    "midstream_refiner",
+    "downstream_cable_fabricator",
+    "downstream_processor",
+    "downstream_consumer",
+    "integrated_producer_processor",
+    "industry_only",
+]
+CommodityLinkExposure = Literal[
+    "revenue_dominant",
+    "processing_spread",
+    "cost_dominant",
+    "mixed_integrated",
+    "undetermined",
+]
+CommodityEvidenceTier = Literal[
+    "business_disclosure",
+    "curated_mapping",
+    "industry_label",
+]
+CommodityPriceState = Literal[
+    "up",
+    "down",
+    "flat",
+    "non_comparable",
+    "missing",
+]
+CommodityPrimaryWindow = Literal["5d", "1d", "none"]
 
 # The six asset groups of the cross-asset-v1 contract.
 CROSS_ASSET_GROUPS = ("indices", "fx", "rates", "commodities", "crypto", "volatility")
@@ -184,12 +215,29 @@ class CrossAssetItem(_CrossAssetModel):
 
 
 class SectorLink(_CrossAssetModel):
-    """Why this analysis should watch a given external asset."""
+    """Why this analysis should watch a given external asset (Issue #1910 / #2824)."""
 
     asset: str
     asset_name: Optional[str] = None
     group: str
     link_reason: str = ""
+
+    # Additive per-stock commodity linkage evidence (Issue #2824)
+    role: Optional[CommodityLinkRole] = None
+    exposure: Optional[CommodityLinkExposure] = None
+    directional_inference_allowed: bool = False
+    diversified_business: bool = False
+    evidence_tier: Optional[CommodityEvidenceTier] = None
+    evidence_source: Optional[str] = None
+    evidence_date: Optional[str] = None
+    market_fact: str = ""
+    price_state: Optional[CommodityPriceState] = None
+    primary_window: Optional[CommodityPrimaryWindow] = None
+    company_linkage: str = ""
+    pending_verification: str = ""
+    counter_evidence: str = ""
+    conflict_note: Optional[str] = None
+    limitations: List[str] = Field(default_factory=list)
 
     @field_validator("group")
     @classmethod
@@ -197,6 +245,53 @@ class SectorLink(_CrossAssetModel):
         if value not in CROSS_ASSET_GROUPS:
             raise ValueError(f"group must be one of {CROSS_ASSET_GROUPS}")
         return value
+
+    @field_validator("evidence_date")
+    @classmethod
+    def _evidence_date_must_be_iso(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_iso_date_str(value, field_name="evidence_date")
+
+    def has_structured_linkage(self) -> bool:
+        return bool(
+            self.role is not None
+            or self.evidence_tier is not None
+            or self.market_fact
+            or self.company_linkage
+            or self.pending_verification
+            or self.counter_evidence
+            or self.conflict_note
+            or self.limitations
+        )
+
+    def to_safe_dict(self) -> Dict[str, Any]:
+        base: Dict[str, Any] = {
+            "asset": self.asset,
+            "asset_name": self.asset_name,
+            "group": self.group,
+            "link_reason": self.link_reason,
+        }
+        if not self.has_structured_linkage():
+            return base
+        base.update(
+            {
+                "role": self.role,
+                "exposure": self.exposure,
+                "directional_inference_allowed": self.directional_inference_allowed,
+                "diversified_business": self.diversified_business,
+                "evidence_tier": self.evidence_tier,
+                "evidence_source": self.evidence_source,
+                "evidence_date": self.evidence_date,
+                "market_fact": self.market_fact,
+                "price_state": self.price_state,
+                "primary_window": self.primary_window,
+                "company_linkage": self.company_linkage,
+                "pending_verification": self.pending_verification,
+                "counter_evidence": self.counter_evidence,
+                "conflict_note": self.conflict_note,
+                "limitations": list(self.limitations),
+            }
+        )
+        return base
 
 
 class CrossAssetGroupQuality(_CrossAssetModel):
@@ -236,6 +331,7 @@ class CrossAssetContext(_CrossAssetModel):
     crypto: Dict[str, CrossAssetItem] = Field(default_factory=dict)
     volatility: Dict[str, CrossAssetItem] = Field(default_factory=dict)
     sector_links: List[SectorLink] = Field(default_factory=list)
+    stock_linkage_evaluated: bool = False
     impact_summary: str = ""
     risk_tags: List[str] = Field(default_factory=list)
     data_quality: CrossAssetDataQuality = Field(default_factory=CrossAssetDataQuality)
@@ -313,19 +409,13 @@ class CrossAssetContext(_CrossAssetModel):
             "risk_appetite": self.risk_appetite,
             "impact_summary": self.impact_summary,
             "risk_tags": list(self.risk_tags),
-            "sector_links": [
-                {
-                    "asset": link.asset,
-                    "asset_name": link.asset_name,
-                    "group": link.group,
-                    "link_reason": link.link_reason,
-                }
-                for link in self.sector_links
-            ],
+            "sector_links": [link.to_safe_dict() for link in self.sector_links],
             "data_quality": redact_sensitive_mapping(
                 self.data_quality.model_dump(mode="json")
             ),
         }
+        if self.stock_linkage_evaluated:
+            payload["stock_linkage_evaluated"] = True
         if self.cutoff_at is not None:
             payload["cutoff_at"] = _format_utc_iso(self.cutoff_at)
         for group in CROSS_ASSET_GROUPS:
