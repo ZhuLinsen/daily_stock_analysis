@@ -14,6 +14,18 @@ import pandas as pd
 from src.core import trading_calendar
 
 
+def test_xshg_calendar_covers_2027_holidays_and_reopening():
+    # Actual dependency data. A missing year can silently treat holidays as open.
+    # https://www.sse.com.cn/disclosure/dealinstruc/closed/c/c_20261224_10842072.shtml
+    holiday = datetime(2027, 1, 1, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    assert not trading_calendar.is_market_open("cn", holiday.date())
+    assert trading_calendar.infer_market_phase("cn", holiday) == trading_calendar.MarketPhase.NON_TRADING
+    assert trading_calendar.get_completed_trading_date("cn", current_time=holiday) == date(2026, 12, 31)
+    assert trading_calendar.get_next_trading_date("cn", holiday.date()) == date(2027, 1, 4)
+    assert trading_calendar.get_next_trading_date("cn", date(2027, 2, 4)) == date(2027, 2, 15)
+    assert trading_calendar.get_next_trading_date("cn", date(2027, 9, 30)) == date(2027, 10, 8)
+
+
 def test_trading_dates_preserve_session_labels_with_utc_timezone():
     sessions = pd.to_datetime(["2024-02-08", "2024-02-19"], utc=True)
     calendar = SimpleNamespace(sessions_in_range=lambda start, end: sessions)
