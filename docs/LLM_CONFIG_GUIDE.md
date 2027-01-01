@@ -207,6 +207,31 @@ model_list:
 
 **GitHub Actions**：`.github/workflows/00-daily-analysis.yml` 已内置常用渠道（含 `custom`、`modelflare`、`deepseek`、`aihubmix`、`openai`、`anthropic`、`gemini`、`x6ai`、`openrouter`、`requesty`、`dashscope`、`zhipu`、`moonshot`、`minimax`、`volcengine`、`siliconflow`、`ollama` 等）及 `AZURE_*`、`COHERE_API_KEY`、`VERTEXAI_*`、`LITELLM_CONFIG_YAML` 映射。所有 `*_API_KEY` / `*_API_KEYS` 必须放在 **Repository Secrets**，非敏感配置可放 **Variables**。
 
+### GitHub Actions 自定义渠道迁移（以 NVIDIA 的 nv1、nv2、nv3 为例）
+
+本地 `.env` 可以自定义渠道名。每日分析工作流只把已映射的变量传给分析进程，单独创建 `LLM_NV1_API_KEY` 等 Secret 不会自动注入。若看到 `no API key configured, skipped`，可在原 fork 的 Actions 配置中按下列方式迁移，无需改工作流。密钥仅放在 Repository Secrets，以下模型名占位符请换成账号实际可用的完整模型 ID。
+
+**三把密钥共用同一组模型**。将三个密钥用英文逗号连接，存为一个 `LLM_CUSTOM_API_KEYS` Secret。清除同一渠道过时的单密钥配置，在 Variables 中分别设置以下值。
+
+```dotenv
+LLM_CHANNELS=custom
+LLM_CUSTOM_PROTOCOL=openai
+LLM_CUSTOM_BASE_URL=https://integrate.api.nvidia.com/v1
+LLM_CUSTOM_MODELS=<vendor>/<model-id>
+```
+
+**各密钥使用不同模型或地址**。设置 `LLM_CHANNELS=primary,secondary,custom`，将原配置按下表迁移。若已有渠道占用这些名称，请先检查现有路由，保留仍需使用的渠道。每个渠道分别设置 `_PROTOCOL=openai`、`_BASE_URL` 和 `_MODELS`，不要只改密钥名。
+
+| 原前缀 | 新前缀 | 新 Secret | YAML 中的 api_key |
+|---|---|---|---|
+| `LLM_NV1_` | `LLM_PRIMARY_` | `LLM_PRIMARY_API_KEY` | `os.environ/LLM_PRIMARY_API_KEY` |
+| `LLM_NV2_` | `LLM_SECONDARY_` | `LLM_SECONDARY_API_KEY` | `os.environ/LLM_SECONDARY_API_KEY` |
+| `LLM_NV3_` | `LLM_CUSTOM_` | `LLM_CUSTOM_API_KEY` | `os.environ/LLM_CUSTOM_API_KEY` |
+
+**使用 YAML 时**，有效的 `LITELLM_CONFIG` 优先于渠道配置。若继续用 YAML，请在 `LITELLM_CONFIG_YAML` 中按表替换每个部署的密钥引用，例如将 `api_key: "os.environ/LLM_NV1_API_KEY"` 改为 `api_key: "os.environ/LLM_PRIMARY_API_KEY"`。每个部署引用一把密钥，不要把逗号连接的密钥串当成单个 `api_key`。若改用渠道模式，请清除旧的 `LITELLM_CONFIG` 和 `LITELLM_CONFIG_YAML` 设置。核对显式指定的 `LITELLM_MODEL` 和回退模型仍匹配当前路由。
+
+**验证**。手动运行一只股票，检查“渠道 / YAML”显示加载的渠道数量或 YAML 来源，确认没有目标渠道被跳过，再看个股成功数。配置加载成功只代表本地路由可用。若仍有 404、空响应或超时，请另查模型权限、地址及服务状态。排查时不要贴密钥或完整配置。
+
 ---
 
 ## 4. 看图模型（Vision）配置

@@ -247,7 +247,7 @@ def test_daily_analysis_runs_native_probe_without_optional_litellm_install(tmp_p
     empty_env_file = tmp_path / "empty.env"
     empty_env_file.write_text("", encoding="utf-8")
 
-    def _run_real_probe(env_overrides: dict[str, str]) -> tuple[str, str]:
+    def _run_real_probe(env_overrides: dict[str, str]) -> tuple[str, str, str, str]:
         env = {
             key: val
             for key, val in os.environ.items()
@@ -286,8 +286,8 @@ def test_daily_analysis_runs_native_probe_without_optional_litellm_install(tmp_p
         raw_lines = res.stdout.splitlines()
         assert len(raw_lines) == 1, f"Expected exact single-line probe output for Bash read, got: {res.stdout!r}"
         parts = raw_lines[0].split()
-        assert len(parts) == 2, f"Unexpected probe output: {res.stdout!r}"
-        return parts[0], parts[1]
+        assert len(parts) == 4, f"Unexpected probe output: {res.stdout!r}"
+        return parts[0], parts[1], parts[2], parts[3]
 
     # Standard native OpenAI-compatible relay -> ready=1, mode=native.
     assert _run_real_probe({
@@ -296,17 +296,53 @@ def test_daily_analysis_runs_native_probe_without_optional_litellm_install(tmp_p
         "LLM_CUSTOM_BASE_URL": "https://relay.example/v1",
         "LLM_CUSTOM_API_KEY": "sk-relay",
         "LLM_CUSTOM_MODELS": "gpt-4o-mini",
-    }) == ("1", "native")
+    }) == ("1", "native", "llm_channels", "1")
+
+    # A fallback model can be configured even when no requested channel loaded.
+    assert _run_real_probe({
+        "LLM_CHANNELS": "nv1,nv2,nv3",
+        "LITELLM_MODEL": "openai/example",
+    }) == ("1", "native", "legacy_env", "0")
+
+    # Workflows only expose explicitly mapped variables. Check both migration layouts.
+    mapped = _load_daily_analysis_env()
+    for slots in (["custom"], ["primary", "secondary", "custom"]):
+        env = {"LLM_CHANNELS": ",".join(slots)}
+        for slot in slots:
+            prefix = f"LLM_{slot.upper()}_"
+            key = prefix + ("API_KEYS" if len(slots) == 1 else "API_KEY")
+            assert mapped[key] == f"${{{{ secrets.{key} }}}}"
+            env[key] = "test-a,test-b,test-c" if len(slots) == 1 else f"test-{slot}"
+            for suffix, value in {
+                "BASE_URL": "https://integrate.api.nvidia.com/v1",
+                "PROTOCOL": "openai",
+                "MODELS": f"vendor/{slot}-model",
+            }.items():
+                assert f"vars.{prefix}{suffix}" in mapped[prefix + suffix]
+                env[prefix + suffix] = value
+        assert _run_real_probe(env) == ("1", "native", "llm_channels", str(len(slots)))
+
+    yaml_path = tmp_path / "models.yaml"
+    yaml_path.write_text(
+        "model_list:\n  - model_name: alias\n    litellm_params:\n"
+        "      model: openai/vendor/model\n      api_base: https://integrate.api.nvidia.com/v1\n"
+        "      api_key: os.environ/LLM_PRIMARY_API_KEY\n", encoding="utf-8",
+    )
+    assert _run_real_probe({
+        "LLM_CHANNELS": "nv1",
+        "LITELLM_CONFIG": str(yaml_path),
+        "LLM_PRIMARY_API_KEY": "test-primary",
+    }) == ("1", "native", "litellm_config", "0")
 
     # Native Azure/Vertex env vars -> ready=1, mode=native.
     assert _run_real_probe({
         "LITELLM_MODEL": "azure/gpt-4o",
         "AZURE_API_KEY": "az-key",
         "AZURE_API_BASE": "https://my-resource.openai.azure.com",
-    }) == ("1", "native")
+    }) == ("1", "native", "legacy_env", "0")
 
     # Unconfigured env -> ready=0, mode=native.
-    assert _run_real_probe({}) == ("0", "native")
+    assert _run_real_probe({}) == ("0", "native", "legacy_env", "0")
 
     # Probe failure must fail loud with non-zero exit & visible stderr.
     broken_env = dict(os.environ)
