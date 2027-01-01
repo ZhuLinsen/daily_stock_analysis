@@ -1373,6 +1373,48 @@ class MainScheduleModeTestCase(unittest.TestCase):
         run_full_analysis.assert_not_called()
         run_review.assert_called_once()
 
+    def test_actions_review_cannot_mask_total_stock_failure(self) -> None:
+        codes = ["600519", "600036"]
+        config = self._make_config(
+            stock_list=codes, market_review_enabled=True, daily_market_context_enabled=False,
+            single_stock_notify=False, merge_email_notification=True, analysis_delay=0,
+        )
+        for filtered, dry_run, successes, expected_exit in (
+            (codes, False, [], 1),
+            (codes, False, ["600519"], 0),
+            (codes, False, codes, 0),
+            (codes, True, [], 0),
+            ([], False, [], 0),  # Only the review market is open.
+        ):
+            with (
+                self.subTest(filtered=filtered, dry_run=dry_run, successes=successes),
+                patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}),
+                patch("main.parse_arguments", return_value=self._make_args(dry_run=dry_run)),
+                patch("main.get_config", return_value=config),
+                patch("main.setup_logging"),
+                patch("main._refresh_stock_index_cache_for_analysis"),
+                patch("main._resolve_market_review_viewmodel", return_value=None),
+                patch("main._compute_trading_day_filter", return_value=(filtered, "cn", False)),
+                patch("src.core.pipeline.StockAnalysisPipeline") as pipeline_cls,
+                patch("main._run_market_review_with_shared_lock", return_value=SimpleNamespace(report="review")),
+                patch("src.feishu_doc.FeishuDocManager") as feishu,
+                patch("main.record_analysis_run_marker") as marker,
+                patch("main._run_auto_backtest") as backtest,
+            ):
+                feishu.return_value.is_configured.return_value = False
+                pipeline = pipeline_cls.return_value
+                pipeline.run.return_value = [MagicMock(code=code, sentiment_score=75) for code in successes]
+                pipeline.notifier.generate_aggregate_report.return_value = "dashboard"
+                self.assertEqual(main.main(), expected_exit)
+                self.assertEqual(
+                    main._LAST_ANALYSIS_FAILURE_REASON, "stock_analysis_failed" if expected_exit else None,
+                )
+                backtest.assert_called_once_with(config)
+                if expected_exit:
+                    marker.assert_not_called()
+                    pipeline.notifier.send.assert_called_once()
+                    self.assertIn("review", pipeline.notifier.send.call_args.args[0])
+
     def test_standalone_run_returns_nonzero_when_startup_analysis_reports_failure(self) -> None:
         args = self._make_args()
         config = self._make_config(run_immediately=True)

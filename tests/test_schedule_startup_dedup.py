@@ -1541,8 +1541,9 @@ class RealRunClosureMarkerTestCase(unittest.TestCase):
             config=config,
         )
 
-        # Upstream lenient semantics preserved: review success still True.
-        self.assertTrue(result)
+        # The review can still be delivered, but the stock batch failed (#2953).
+        self.assertFalse(result)
+        self.assertEqual(main._LAST_ANALYSIS_FAILURE_REASON, "stock_analysis_failed")
         self.assertFalse(
             marker_path.exists(),
             "startup dedup marker must NOT be recorded when every stock "
