@@ -12,6 +12,7 @@ A股自选股智能分析系统 - 配置管理模块
 
 import json
 import logging
+import math
 import os
 import re
 from functools import lru_cache
@@ -314,7 +315,12 @@ def parse_env_float(
     minimum: Optional[float] = None,
     maximum: Optional[float] = None,
 ) -> float:
-    """Parse a float env value with warning + fallback semantics."""
+    """Parse a finite float env value with warning + fallback semantics.
+
+    Finite values outside bounds are clamped. NaN and unbounded +/-Infinity fall
+    back to ``default``; +/-Infinity with a matching bound keeps the existing
+    clamping behavior.
+    """
     raw_value = value
     if raw_value is None or not str(raw_value).strip():
         parsed = float(default)
@@ -348,6 +354,14 @@ def parse_env_float(
             maximum,
         )
         parsed = maximum
+    if not math.isfinite(parsed):
+        logger.warning(
+            "%s=%r is not a finite number; falling back to %s",
+            field_name,
+            raw_value,
+            default,
+        )
+        parsed = float(default)
     return parsed
 
 

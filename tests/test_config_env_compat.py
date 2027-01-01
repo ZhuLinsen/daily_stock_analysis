@@ -1172,6 +1172,110 @@ class ConfigEnvCompatibilityTestCase(unittest.TestCase):
         self.assertTrue(llm_errors)
         self.assertIn("MODELFLARE_KEY", llm_errors[0].message)
 
+    def test_parse_env_float_nonfinite_values_fall_back_or_keep_bounded_clamps(self):
+        from src.config import parse_env_float
+
+        cases = [
+            ("NaN", 0.0, 50.0, 2.0, "falling back"),
+            ("Infinity", 0.0, None, 2.0, "falling back"),
+            ("-Infinity", None, 50.0, 2.0, "falling back"),
+            ("Infinity", 0.0, 50.0, 50.0, "clamping"),
+            ("-Infinity", 0.0, 50.0, 0.0, "clamping"),
+        ]
+        for value, minimum, maximum, expected, message in cases:
+            with self.subTest(
+                value=value, minimum=minimum, maximum=maximum, expected=expected
+            ), self.assertLogs("src.config", level="WARNING") as logs:
+                parsed = parse_env_float(
+                    value,
+                    2.0,
+                    field_name="TEST_FIELD",
+                    minimum=minimum,
+                    maximum=maximum,
+                )
+            self.assertEqual(parsed, expected)
+            self.assertTrue(any(message in line for line in logs.output))
+
+    def test_parse_env_float_preserves_legal_default_and_finite_bound_behavior(self):
+        from src.config import parse_env_float
+
+        self.assertEqual(
+            parse_env_float("60", 2.0, field_name="TEST_FIELD", minimum=0.0, maximum=None),
+            60.0,
+        )
+        self.assertEqual(
+            parse_env_float("60", 2.0, field_name="TEST_FIELD", minimum=0.0, maximum=50.0),
+            50.0,
+        )
+        self.assertEqual(
+            parse_env_float("not-a-number", 2.0, field_name="TEST_FIELD", minimum=0.0),
+            2.0,
+        )
+        self.assertEqual(
+            parse_env_float(None, 2.0, field_name="TEST_FIELD", minimum=0.0),
+            2.0,
+        )
+
+    @patch("src.config.setup_env")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_nonfinite_etf_switch_buffer_falls_back_and_keeps_incumbent(
+        self, _mock_parse_yaml, _mock_setup_env
+    ) -> None:
+        import math
+
+        import pandas as pd
+
+        from src.core.etf_rotation import select_holdings
+        from src.services.etf_rotation_service import params_from_config
+
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "600519",
+                "ETF_ROTATION_TOP_N": "1",
+                "ETF_ROTATION_SWITCH_BUFFER_PCT": "NaN",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        self.assertEqual(config.etf_rotation_switch_buffer_pct, 2.0)
+        params = params_from_config(config)
+        self.assertTrue(math.isfinite(params.switch_buffer_pct))
+        self.assertEqual(
+            select_holdings(pd.Series({"A": 0.090, "B": 0.105}), ("A",), params),
+            ("A",),
+        )
+
+    @patch("src.config.setup_env")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_nonfinite_timeout_and_delay_fields_use_existing_safe_defaults(
+        self, _mock_parse_yaml, _mock_setup_env
+    ) -> None:
+        from src.agent.factory import _build_category_timeout_map
+
+        env = {
+            "STOCK_LIST": "600519",
+            "GEMINI_REQUEST_DELAY": "Infinity",
+            "ANALYSIS_DELAY": "NaN",
+            "SQLITE_WRITE_RETRY_BASE_DELAY": "Infinity",
+            "GEMINI_TEMPERATURE": "NaN",
+            "AGENT_DATA_TOOL_TIMEOUT_S": "Infinity",
+            "AGENT_SEARCH_TOOL_TIMEOUT_S": "NaN",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            config = Config._load_from_env()
+
+        self.assertEqual(config.gemini_request_delay, 2.0)
+        self.assertEqual(config.analysis_delay, 0.0)
+        self.assertEqual(config.sqlite_write_retry_base_delay, 0.1)
+        self.assertEqual(config.gemini_temperature, 0.7)
+        self.assertEqual(config.agent_data_tool_timeout_s, 0.0)
+        self.assertEqual(config.agent_search_tool_timeout_s, 0.0)
+        category_timeouts = _build_category_timeout_map(config)
+        self.assertNotIn("data", category_timeouts)
+        self.assertNotIn("search", category_timeouts)
+
 
 if __name__ == "__main__":
     unittest.main()
