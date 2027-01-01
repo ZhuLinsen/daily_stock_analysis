@@ -1,4 +1,4 @@
-const { app, BrowserWindow, clipboard, dialog, ipcMain, shell, nativeTheme } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, shell, nativeTheme } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -56,7 +56,8 @@ const isMac = process.platform === 'darwin';
 const appRootDev = path.resolve(__dirname, '..', '..');
 const GITHUB_OWNER = 'ZhuLinsen';
 const GITHUB_REPO = 'daily_stock_analysis';
-const RELEASES_PAGE_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases`;
+const PROJECT_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}`;
+const RELEASES_PAGE_URL = `${PROJECT_URL}/releases`;
 const LATEST_RELEASE_API_URL = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
 const DESKTOP_UPDATE_BACKUP_DIR = '.dsa-desktop-update-backup';
@@ -3177,14 +3178,18 @@ function setDesktopUpdateState(nextState) {
   return desktopUpdateState;
 }
 
-async function maybePromptDesktopUpdate(state) {
+function desktopText(zh, en) {
+  return app.getLocale().toLowerCase().startsWith('zh') ? zh : en;
+}
+
+async function maybePromptDesktopUpdate(state, { manual = false } = {}) {
   if (!state || state.status !== UPDATE_STATUS.UPDATE_AVAILABLE) {
     return;
   }
   if (state.updateMode === UPDATE_MODE.AUTO) {
     return;
   }
-  if (!state.latestVersion || state.latestVersion === lastNotifiedUpdateVersion) {
+  if (!state.latestVersion || (!manual && state.latestVersion === lastNotifiedUpdateVersion)) {
     return;
   }
   if (!mainWindow || mainWindow.isDestroyed()) {
@@ -3195,17 +3200,23 @@ async function maybePromptDesktopUpdate(state) {
   const currentVersion = state.currentVersion || resolveDesktopVersion() || '当前版本';
   const result = await dialog.showMessageBox(mainWindow, {
     type: 'info',
-    buttons: ['稍后', '前往下载'],
+    buttons: [desktopText('稍后', 'Later'), desktopText('前往下载', 'Download')],
     defaultId: 1,
     cancelId: 0,
-    title: '发现新版本',
-    message: `检测到桌面端新版本 ${state.latestVersion}`,
-    detail: `当前版本 ${currentVersion}。新版本将跳转到 GitHub Releases 下载页，不会静默下载或自动安装。`,
+    title: desktopText('发现新版本', 'Update Available'),
+    message: desktopText(`检测到桌面端新版本 ${state.latestVersion}`, `DSA ${state.latestVersion} is available`),
+    detail: desktopText(
+      `当前版本 ${currentVersion}。点击“前往下载”将在浏览器中打开 GitHub 发布页，需手动安装。`,
+      `Current version: ${currentVersion}. Download opens GitHub Releases for manual installation.`
+    ),
     noLink: true,
   });
 
   if (result.response === 1) {
-    await openSafeExternalUrl(sanitizeReleaseUrl(state.releaseUrl));
+    const url = sanitizeReleaseUrl(state.releaseUrl);
+    if (!await openSafeExternalUrl(url)) {
+      dialog.showErrorBox(desktopText('请手动打开下载页', 'Open the download page manually'), url);
+    }
   }
 }
 
@@ -3282,11 +3293,11 @@ async function installDownloadedUpdate() {
   }
 }
 
-async function maybePromptInstallDownloadedUpdate(state) {
+async function maybePromptInstallDownloadedUpdate(state, { manual = false } = {}) {
   if (!state || state.status !== UPDATE_STATUS.UPDATE_DOWNLOADED || state.updateMode !== UPDATE_MODE.AUTO) {
     return;
   }
-  if (!state.latestVersion || state.latestVersion === lastPromptedInstallVersion) {
+  if (!state.latestVersion || (!manual && state.latestVersion === lastPromptedInstallVersion)) {
     return;
   }
   if (!mainWindow || mainWindow.isDestroyed()) {
@@ -3296,12 +3307,12 @@ async function maybePromptInstallDownloadedUpdate(state) {
   lastPromptedInstallVersion = state.latestVersion;
   const result = await dialog.showMessageBox(mainWindow, {
     type: 'info',
-    buttons: ['稍后', '立即重启安装'],
+    buttons: [desktopText('稍后', 'Later'), desktopText('立即重启安装', 'Restart and Install')],
     defaultId: 1,
     cancelId: 0,
-    title: '更新已下载',
-    message: `桌面端新版本 ${state.latestVersion} 已下载`,
-    detail: '重启应用后会自动完成安装。未保存的设置草稿请先保存。',
+    title: desktopText('更新已下载', 'Update Downloaded'),
+    message: desktopText(`桌面端新版本 ${state.latestVersion} 已下载`, `DSA ${state.latestVersion} has been downloaded`),
+    detail: desktopText('重启应用后会自动完成安装。未保存的设置草稿请先保存。', 'Save your changes before restarting to install the update.'),
     noLink: true,
   });
 
@@ -3453,6 +3464,15 @@ async function performElectronUpdaterCheck({ manual = false } = {}) {
 }
 
 async function performDesktopUpdateCheck({ manual = false, notify = false } = {}) {
+  // Keep a pending download or installation intact across all manual entry points.
+  if (manual && desktopUpdateState.updateMode === UPDATE_MODE.AUTO && [
+    UPDATE_STATUS.UPDATE_AVAILABLE,
+    UPDATE_STATUS.DOWNLOADING,
+    UPDATE_STATUS.UPDATE_DOWNLOADED,
+    UPDATE_STATUS.INSTALLING,
+  ].includes(desktopUpdateState.status)) {
+    return desktopUpdateState;
+  }
   if (canUseElectronAutoUpdater()) {
     return performElectronUpdaterCheck({ manual, notify });
   }
@@ -4368,6 +4388,115 @@ ipcMain.handle('desktop:set-portfolio-preferences', (event, payload) => {
   return writeDesktopPortfolioPreferences(payload);
 });
 
+async function checkForUpdatesFromMenu() {
+  const win = mainWindow;
+  const title = desktopText('检查更新', 'Check for Updates');
+  if (!win || win.isDestroyed() || desktopStartupState?.stage !== STARTUP_STAGE.READY || lastStartupRestoreFailed) {
+    return dialog.showMessageBox({
+      type: 'info', title,
+      message: desktopText('请在客户端成功启动后再检查更新。', 'Finish starting DSA before checking for updates.'),
+    });
+  }
+  if (desktopUpdateState.status === UPDATE_STATUS.UPDATE_DOWNLOADED) {
+    return maybePromptInstallDownloadedUpdate(desktopUpdateState, { manual: true });
+  }
+
+  const state = await performDesktopUpdateCheck({ manual: true });
+  if (win !== mainWindow || win.isDestroyed()) return;
+  // A download that finished during the check already triggered its own prompt.
+  if (state.status === UPDATE_STATUS.UPDATE_DOWNLOADED) return;
+  if (state.status === UPDATE_STATUS.UPDATE_AVAILABLE && state.updateMode === UPDATE_MODE.MANUAL) {
+    return maybePromptDesktopUpdate(state, { manual: true });
+  }
+  const messages = {
+    [UPDATE_STATUS.CHECKING]: desktopText('正在检查更新…', 'Checking for updates…'),
+    [UPDATE_STATUS.UP_TO_DATE]: desktopText('已是最新版本。', 'DSA is up to date.'),
+    [UPDATE_STATUS.UPDATE_AVAILABLE]: desktopText('发现新版本，正在后台下载。', 'An update is downloading in the background.'),
+    [UPDATE_STATUS.DOWNLOADING]: desktopText('正在后台下载更新。', 'Downloading the update in the background.'),
+    [UPDATE_STATUS.INSTALLING]: desktopText('正在重启并安装更新。', 'Restarting to install the update.'),
+  };
+  const details = [`DSA v${resolveDesktopVersion()}`];
+  if (state.status === UPDATE_STATUS.DOWNLOADING || state.status === UPDATE_STATUS.UPDATE_AVAILABLE) {
+    if (state.latestVersion) details.push(`→ v${state.latestVersion}`);
+    if (state.downloadPercent != null) details.push(`(${Math.floor(state.downloadPercent)}%)`);
+  }
+  return dialog.showMessageBox(win, {
+    title,
+    type: state.status === UPDATE_STATUS.ERROR ? 'warning' : 'info',
+    message: messages[state.status] || desktopText('检查更新失败，请稍后重试或查看日志。', 'Update check failed. Try again later or check the logs.'),
+    detail: details.join(' '),
+  });
+}
+
+function installApplicationMenu() {
+  const label = desktopText;
+  const nativeItem = (role, zh, en) => ({ role, label: label(zh, en) });
+  const helpItem = (title, open, fallback) => ({
+    label: title,
+    async click() {
+      try {
+        if (await open()) return;
+      } catch (error) {
+        logLine(`[menu] failed to open help resource: ${redactDiagnosticText(String(error))}`);
+      }
+      const message = label('无法自动打开，请手动访问下方地址。', 'Could not open automatically. Open this location manually.');
+      dialog.showErrorBox(title, `${message}\n${fallback()}`);
+    },
+  });
+
+  const link = (title, url) => helpItem(title, () => openSafeExternalUrl(url), () => url);
+  const template = isMac
+    ? [{ role: 'appMenu' }, { role: 'fileMenu' }, { role: 'editMenu' }]
+    : [{
+      label: label('编辑(&E)', '&Edit'),
+      submenu: [
+        nativeItem('undo', '撤销', 'Undo'),
+        nativeItem('redo', '重做', 'Redo'),
+        { type: 'separator' },
+        nativeItem('cut', '剪切', 'Cut'),
+        nativeItem('copy', '复制', 'Copy'),
+        nativeItem('paste', '粘贴', 'Paste'),
+        nativeItem('selectAll', '全选', 'Select All'),
+      ],
+    }];
+  template.push({
+    label: isMac ? label('视图', 'View') : label('视图(&V)', '&View'),
+    submenu: [
+      nativeItem('reload', '刷新页面', 'Reload'),
+      nativeItem('forceReload', '强制刷新', 'Force Reload'),
+      ...(!app.isPackaged ? [nativeItem('toggleDevTools', '开发者工具', 'Toggle Developer Tools')] : []),
+      { type: 'separator' },
+      nativeItem('resetZoom', '恢复默认缩放', 'Actual Size'),
+      nativeItem('zoomIn', '放大', 'Zoom In'),
+      nativeItem('zoomOut', '缩小', 'Zoom Out'),
+      { type: 'separator' },
+      nativeItem('togglefullscreen', '切换全屏', 'Toggle Full Screen'),
+      ...(!isMac ? [nativeItem('close', '关闭窗口', 'Close Window')] : []),
+    ],
+  });
+  if (isMac) template.push({ role: 'windowMenu' });
+  template.push({
+    role: 'help',
+    label: isMac ? label('帮助', 'Help') : label('帮助(&H)', '&Help'),
+    submenu: [
+      ...(!isMac ? [{
+        label: label('关于 DSA', 'About DSA'),
+        click: () => dialog.showMessageBox({
+          title: label('关于 DSA', 'About DSA'),
+          message: 'Daily Stock Analysis',
+          detail: `v${resolveDesktopVersion()}`,
+        }),
+      }] : []),
+      { label: label('检查更新…', 'Check for Updates…'), click: checkForUpdatesFromMenu },
+      { type: 'separator' },
+      link(label('使用指南', 'User Guide'), `${PROJECT_URL}/blob/main/docs/${label('full-guide.md', 'full-guide_EN.md')}`),
+      helpItem(label('打开日志目录', 'Open Logs Folder'), async () => (await openDesktopLogsDir()).ok, resolveLogsDirPath),
+      link(label('反馈问题', 'Report an Issue'), `${PROJECT_URL}/issues/new/choose`),
+    ],
+  });
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 async function createWindow() {
   desktopBackendOrigin = '';
   let restoreResult = null;
@@ -4428,6 +4557,7 @@ async function createWindow() {
   logStartup('createWindow started');
 
   mainWindow = new BrowserWindow({
+    autoHideMenuBar: !isMac,
     width: 1200,
     height: 800,
     minWidth: 960,
@@ -4566,7 +4696,10 @@ async function handleAppBeforeQuit(
   return false;
 }
 
-app.whenReady().then(createWindow);
+app.whenReady().then(() => {
+  installApplicationMenu();
+  return createWindow();
+});
 
 app.on('activate', () => {
   if (BrowserWindow.getAllWindows().length === 0) {
@@ -4588,6 +4721,7 @@ app.on('before-quit', (event) => {
 });
 
 module.exports = {
+  installApplicationMenu,
   ALLOWED_EXTERNAL_PROTOCOLS,
   DEFAULT_REQUEST_TIMEOUT_MS,
   DESKTOP_QUIT_SIGKILL_AFTER_MS,
