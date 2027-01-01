@@ -151,23 +151,22 @@ export function buildFxRefreshFeedback(
     };
   }
 
-  const summary = isEnglish
-    ? `Updated ${data.updatedCount}, stale ${data.staleCount}, failed ${data.errorCount}.`
-    : `更新 ${data.updatedCount} 对，仍过期 ${data.staleCount} 对，失败 ${data.errorCount} 对。`;
   if (data.staleCount > 0) {
+    // A cached direct or inverse quote may still make the valuation current.
+    const pairs = data.staleCount === 1 ? 'pair' : 'pairs';
     return {
       tone: 'warning',
       text: isEnglish
-        ? `Refresh attempted, but some pairs still use stale/fallback rates. ${summary}`
-        : `已尝试刷新，但仍有部分货币对使用 stale/fallback 汇率。${summary}`,
+        ? `Updated ${data.updatedCount}, failed ${data.errorCount}. For ${data.staleCount} ${pairs}, quotes were available but this refresh saved no rate for the requested date.`
+        : `本次刷新已更新 ${data.updatedCount} 对，${data.staleCount} 对有可用报价但未保存查询日汇率，失败 ${data.errorCount} 对。`,
     };
   }
 
   return {
     tone: 'warning',
     text: isEnglish
-      ? `Online refresh did not fully succeed. ${summary}`
-      : `在线刷新未完全成功。${summary}`,
+      ? `Online refresh did not fully succeed. Updated ${data.updatedCount}, failed ${data.errorCount}.`
+      : `在线刷新未完全成功。更新 ${data.updatedCount} 对，失败 ${data.errorCount} 对。`,
   };
 }
 

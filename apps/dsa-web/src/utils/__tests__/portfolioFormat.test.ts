@@ -136,7 +136,7 @@ describe('portfolioFormat', () => {
       errorCount: 1,
     })).toEqual({
       tone: 'warning',
-      text: 'Refresh attempted, but some pairs still use stale/fallback rates. Updated 1, stale 1, failed 1.',
+      text: 'Updated 1, failed 1. For 1 pair, quotes were available but this refresh saved no rate for the requested date.',
     });
   });
 });

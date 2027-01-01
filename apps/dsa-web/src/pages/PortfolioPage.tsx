@@ -394,7 +394,7 @@ function getPortfolioRiskAvailability(
       && hasNumberField(drawdown, 'seriesPoints')
       && drawdown.seriesPoints > 1
       && hasBooleanField(drawdown, 'fxStale')
-      && drawdown.fxStale === false
+      && (drawdown.fxFallback === false || (drawdown.fxFallback === undefined && !drawdown.fxStale))
       && hasBooleanField(drawdown, 'alert'),
     stopLoss: priceCoverageAvailable
       && hasNumberField(stopLoss, 'triggeredCount')
