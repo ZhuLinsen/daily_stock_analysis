@@ -4,9 +4,10 @@
 import importlib.util
 import sys
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
+import exchange_calendars as xcals
 import pandas as pd
 
 
@@ -502,9 +503,8 @@ class TestTushareFetcherFollowUps(unittest.TestCase):
         ):
             self.assertIsNone(fetcher.get_main_indices("cn"))
 
-    def test_get_main_indices_rejects_missing_pct_chg_and_survives_calendar_out_of_range(self) -> None:
-        """OR-COR-12caffd3 & OR-COR-202c5b45: missing pct_chg triggers fallback; out-of-range calendar keeps valid Dec 31 close."""
-        # Case 1 (OR-COR-12caffd3): missing pct_chg must not fabricate 0.0%
+    def test_get_main_indices_rejects_missing_pct_chg(self) -> None:
+        """OR-COR-12caffd3: missing pct_chg must not fabricate 0.0%."""
         fetcher = self._make_fetcher()
 
         def missing_pct_chg_side_effect(*, ts_code: str, start_date: str, end_date: str) -> pd.DataFrame:
@@ -550,13 +550,18 @@ class TestTushareFetcherFollowUps(unittest.TestCase):
         self.assertIsNotNone(flat_indices)
         self.assertEqual(flat_indices[0]["change_pct"], 0.0)
 
-        # Case 2 (OR-COR-202c5b45): on 2027-01-02 (outside exchange-calendars 4.13.2 range) with empty trade_cal, keep 2026-12-31 bar
+    def test_get_main_indices_survives_calendar_out_of_range(self) -> None:
+        """OR-COR-202c5b45: keep the latest bar when neither calendar covers the request."""
+        # Fixed dates can silently re-enter XSHG coverage after a calendar update.
+        last_session = xcals.get_calendar("XSHG").last_session
+        now = datetime.combine(last_session.date(), datetime.min.time()) + timedelta(days=2, hours=16)
+        fetcher = self._make_fetcher()
         fetcher._api.trade_cal.return_value = pd.DataFrame()
         fetcher._api.index_daily.side_effect = lambda **kw: (
             pd.DataFrame(
                 [
                     {
-                        "trade_date": "20261231",
+                        "trade_date": last_session.strftime("%Y%m%d"),
                         "close": 3100.0,
                         "pre_close": 3080.0,
                         "change": 20.0,
@@ -567,11 +572,13 @@ class TestTushareFetcherFollowUps(unittest.TestCase):
             if kw["ts_code"] == "000001.SH"
             else pd.DataFrame()
         )
-        with patch.object(fetcher, "_get_china_now", return_value=datetime(2027, 1, 2, 16, 0)), patch.object(
+        with patch.object(fetcher, "_get_china_now", return_value=now), patch.object(
             fetcher, "_check_rate_limit"
         ):
             out_of_range_indices = fetcher.get_main_indices("cn")
 
+        fetcher._api.trade_cal.assert_called_once()
+        self.assertEqual(fetcher._api.trade_cal.call_args.kwargs["end_date"], now.strftime("%Y%m%d"))
         self.assertIsNotNone(out_of_range_indices)
         self.assertEqual(len(out_of_range_indices), 1)
         self.assertEqual(out_of_range_indices[0]["current"], 3100.0)
